@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Step 22: open the target again for its users (HAI-1309).
 #   22-open-target.sh [settings-file]
-# Refuses (nothing changed) while step 07's hibernate.search.indexing.listeners.enabled=false line is still in
+# Refuses (nothing changed) while step 08's hibernate.search.indexing.listeners.enabled=false line is still in
 # TARGET_RUNTIME_PROPERTIES (step 20 not done). Then asks one question per earlier step (anything but yes stops with
 # nothing changed). Then un-retires only the users retired by
-# this migration: reason 'Temp - migrating data' (step 05) and 'Migrating from <SOURCE_NAME>' (copied from the source
+# this migration: reason 'Temp - migrating data' (step 06) and 'Migrating from <SOURCE_NAME>' (copied from the source
 # by step 15). Users retired for any other reason stay retired. Checks innodb_flush_log_at_trx_commit.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

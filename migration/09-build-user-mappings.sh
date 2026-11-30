@@ -5,7 +5,7 @@
 # providers (uuid, username, email, retired and retire reason only: no password hashes cross) and runs the
 # matching queries; the laptop only splits what the target prints into the files in $WORKDIR/mappings/.
 # Only temporary tables are created (they vanish with the session), so nothing is confirmed or changed.
-# Retired state: a source user retired by 03 ('Migrating from <SOURCE_NAME>') and a target user retired by 05
+# Retired state: a source user retired by 03 ('Migrating from <SOURCE_NAME>') and a target user retired by 06
 # ('Temp - migrating data') count as not retired.
 # Manual decisions (conflicts, unmatched users) go in user_mappings.manual.csv / provider_mappings.manual.csv in
 # $WORKDIR/mappings/ (same line format as the importer files). 09 never writes them; it merges them into the generated
@@ -130,4 +130,4 @@ echo "Files in $map_dir: user_mappings.csv provider_mappings.csv (+ UnknownProvi
 echo "Read review-email-conflicts.csv (nothing is mapped for those) and fyi-retired-differs.csv; unmatched users are created by the import."
 echo "Put your own decisions in user_mappings.manual.csv / provider_mappings.manual.csv (never edit the generated files: every run of 09 rewrites them)."
 
-next_step "10-build-concept-name-mappings.sh" "run this on the day after steps 03 and 05 (so the lists are current); for a 2nd or later site the earlier import is already in, so its users match too; read the review lists"
+next_step "10-build-concept-name-mappings.sh" "run this on the day after steps 03 and 06 (so the lists are current); for a 2nd or later site the earlier import is already in, so its users match too; read the review lists"

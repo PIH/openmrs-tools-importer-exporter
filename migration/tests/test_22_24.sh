@@ -135,7 +135,7 @@ test_open_target_flush_warning_before_confirm() { _seed22; _l22env
   [ ${#w} -lt ${#c} ] || { echo "warning not before first confirm"; exit 1; }
   r=${out%%\[43\]*}; [ ${#r} -lt ${#c} ] || { echo "reminders not before confirm"; exit 1; }
 }
-# I4: the 16 question, and no opening while 07's indexing line is still in the runtime properties (20 not done).
+# I4: the 16 question, and no opening while 08's indexing line is still in the runtime properties (20 not done).
 test_open_target_asks_about_password_hashes() { _seed22; _l22env
   out=$(printf 'n\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
   assert_contains "$out" "16: have the password hashes been copied after the last 15 run?"

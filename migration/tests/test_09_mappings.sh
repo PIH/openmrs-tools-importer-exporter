@@ -122,7 +122,7 @@ test_counts_and_footer() { _clear9
   assert_contains "$out" "users matched by username: 1"; assert_contains "$out" "users matched by email: 1"
   assert_contains "$out" "user conflicts: 0"; assert_contains "$out" "unmatched users: 1"
   assert_contains "$out" "retired differs (FYI): 0"; assert_contains "$out" "providers matched: 0"
-  assert_contains "$out" "day after steps 03 and 05"
+  assert_contains "$out" "day after steps 03 and 06"
 }
 test_no_hash_columns_cross() { _clear9
   _add9 src_db 1 alice a@x.org 0; testdb.sh sql src_db "update users set password='PWHASH-1',salt='SALT-1'"

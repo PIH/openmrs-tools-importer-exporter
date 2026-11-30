@@ -14,7 +14,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/lib.sh"
 load_settings "${1:-}"
 step_header 13 "export from the source server"
-require_settings SOURCE_SERVER_DIR NODE_IMAGE SOURCE_DOCKER SOURCE_NAME
+require_settings SOURCE_SERVER_DIR NODE_IMAGE SOURCE_DOCKER SOURCE_NAME DOSSIER_PREFIX
 
 q_dir=$(printf '%q' "$SOURCE_SERVER_DIR")
 q_exports=$(printf '%q' "$SOURCE_SERVER_DIR/exports")
@@ -36,6 +36,22 @@ if tmux_running src export; then
   echo
   echo "Nothing started. Run this script again to see progress; start step 14 when the session is gone."
   exit 0
+fi
+
+# The dossier number sequence 08 copied must still match: if the source moved on, someone could still register
+# patients there (04 not run, or run before 03), and the target would hand out those dossier numbers again.
+seq_sql="select next_sequence_value from idgen_seq_id_gen where prefix=$(sql_quote "$DOSSIER_PREFIX")"
+src_seq=$(src_sql "$seq_sql" | head -n 1)
+tgt_seq=$(tgt_sql "$seq_sql" | head -n 1)
+if [ "$src_seq" != "$tgt_seq" ]; then
+  echo "Dossier sequence (prefix $DOSSIER_PREFIX) differs: source next_sequence_value '$src_seq', target '$tgt_seq'."
+  if [ "$MIGRATION_MODE" = real ]; then
+    echo "The source handed out dossier numbers after 08 copied the sequence. Find out who can still use the source (run 03 and 04 again), then run 08 again before exporting. Nothing started." >&2
+    exit 2
+  fi
+  echo "WARNING (test mode, the source is not locked): continuing. In real mode this stops the export."
+else
+  echo "Dossier sequence (prefix $DOSSIER_PREFIX) matches on both sides: $src_seq."
 fi
 
 # Review warnings in the export log against the two report CSVs (every warning is in exactly one of them):

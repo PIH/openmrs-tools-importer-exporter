@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Step 07: prepare the target: copy the dossier number sequence, switch off search indexing, restart.
-#   07-prepare-target.sh [settings-file]
+# Step 08: prepare the target: copy the dossier number sequence, switch off search indexing, restart.
+#   08-prepare-target.sh [settings-file]
 # Three parts, each shown and confirmed; saying no to one stops the script.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 load_settings "${1:-}"
-step_header 07 "prepare target"
+step_header 08 "prepare target"
 require_settings SOURCE_MYSQL_CONTAINER SOURCE_DB TARGET_MYSQL_CONTAINER TARGET_DB DOSSIER_PREFIX \
   TARGET_RUNTIME_PROPERTIES TARGET_RESTART_CMD TARGET_WAIT_URL
 
@@ -58,4 +58,4 @@ echo "--- Part 3: restart the target"
 tgt_cmd_write "$TARGET_RESTART_CMD"
 wait_for_target
 
-next_step "08-check-no-sessions.sh" "that the target's login page loads and the dossier sequence is $src_seq"
+next_step "09-build-user-mappings.sh" "that the target's login page loads and the dossier sequence is $src_seq"

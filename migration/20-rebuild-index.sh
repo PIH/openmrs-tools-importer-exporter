@@ -3,7 +3,7 @@
 #   20-rebuild-index.sh [settings-file]
 # Refuses (nothing changed) while tmux session import-users, import-patients or verify runs on the target, and unless
 # 17 and 19 have finished (logs/import-patients.done and logs/verify.done in TARGET_SERVER_DIR).
-# 1. removes hibernate.search.indexing.listeners.enabled=false (added by step 07) from TARGET_RUNTIME_PROPERTIES,
+# 1. removes hibernate.search.indexing.listeners.enabled=false (added by step 08) from TARGET_RUNTIME_PROPERTIES,
 # 2. restarts the target and waits until it answers,
 # 3. asks for the migrating user's OpenMRS password and rebuilds the index with a synchronous POST
 #    searchindexupdate (returns when done; the password goes to curl on stdin, never into a command line).
@@ -30,7 +30,7 @@ q() { printf "'%s'" "$1"; }
 file=$(q "$TARGET_RUNTIME_PROPERTIES")
 prop=hibernate.search.indexing.listeners.enabled=false
 
-# 1 + 2. Remove the property and restart (nothing to do if step 07's line is not there).
+# 1 + 2. Remove the property and restart (nothing to do if step 08's line is not there).
 echo "--- Part 1: indexing property in $TARGET_RUNTIME_PROPERTIES"
 rc=0; target_property_line "$prop" || rc=$?
 if [ "$rc" = 2 ]; then
