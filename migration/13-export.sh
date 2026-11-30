@@ -4,8 +4,9 @@
 # Runs the importer's export scripts in a docker container inside tmux session "export" on the source
 # (it only reads the source through REST and writes JSON under <SOURCE_SERVER_DIR>/exports), with the
 # console output copied to <SOURCE_SERVER_DIR>/logs/export-console.log. Run it again while the session
-# is running to see progress (it starts nothing then). Run it again after it finished to retry the
-# failures only (the exporter skips what is already exported), or to clear everything and start over.
+# is running to see progress (it starts nothing then). Run it again after it ended: it says whether the export
+# finished (logs/export.done) or stopped early, and offers to retry the failures only (the exporter skips what is
+# already exported) or to clear everything and start over.
 # Before the first start it saves object counts of the source and target databases (and per-table
 # counts of the target) in $WORKDIR/counts/ for the verification step; existing files are kept.
 set -euo pipefail
@@ -20,6 +21,8 @@ q_dir=$(printf '%q' "$SOURCE_SERVER_DIR")
 q_exports=$(printf '%q' "$SOURCE_SERVER_DIR/exports")
 q_logs=$(printf '%q' "$SOURCE_SERVER_DIR/logs")
 q_console=$(printf '%q' "$SOURCE_SERVER_DIR/logs/export-console.log")
+# Written when all four exporters ran to the end (like 17's and 19's markers); a run that stops early leaves none.
+q_done=$(printf '%q' "$SOURCE_SERVER_DIR/logs/export.done")
 
 # Last "Export summary" lines (the console log, else any log file) and the number of exported json files per type
 # (the exporters write <uuid>_user.json, _provider.json, _patient.json, _relationship.json flat in exports/).
@@ -34,7 +37,7 @@ if tmux_running src export; then
   echo "The export is running (tmux session 'export' on the source server; attach with: tmux attach -t export)."
   show_progress
   echo
-  echo "Nothing started. Run this script again to see progress; start step 14 when the session is gone."
+  echo "Nothing started. Run this script again to see progress; it says when the export has finished."
   exit 0
 fi
 
@@ -93,18 +96,34 @@ suffix_csvs() {
 
 # Previous run: exports or logs present.
 if run_on src "[ -n \"\$(ls -A $q_exports $q_logs 2>/dev/null)\" ]"; then
-  echo "Found exports and/or logs from an earlier export run:"
+  finished=0
+  if run_on src "[ -f $q_done ]"; then
+    finished=1
+    echo "The export has finished: all four exporters ran to the end (tmux session 'export' has ended). Summary:"
+  else
+    echo "The export is not running and did not finish (no finished marker): it stopped early or was stopped."
+    echo "Read the console log ($SOURCE_SERVER_DIR/logs/export-console.log) for the cause. Summary so far:"
+  fi
   show_progress
   review_check
   suffix_csvs
   echo
-  answer=$(ask "r = re-run (retries only the failures), c = clear exports and logs and start fresh, anything else = stop [r/c]:")
+  if [ "$finished" = 1 ]; then
+    answer=$(ask "r = re-run (retries only the failures), c = clear exports and logs and start fresh, anything else = the export is done [r/c]:")
+  else
+    answer=$(ask "r = re-run (retries only the failures), c = clear exports and logs and start fresh, anything else = stop [r/c]:")
+  fi
   case "$answer" in
     r|R) ;;
     c|C)
       # Counts below stay valid: they describe the databases, not the exports.
       src_work_write "rm -rf $q_exports $q_logs && mkdir -p $q_exports $q_logs" ;;
-    *) echo "Stopping, nothing changed."; exit 1 ;;
+    *)
+      if [ "$finished" = 1 ]; then
+        next_step "14-copy-exports.sh" "no failures in the Export summary lines above (or run this script again and answer r to retry them)"
+        exit 0
+      fi
+      echo "Stopping, nothing changed."; exit 1 ;;
   esac
 fi
 
@@ -144,7 +163,10 @@ echo "Counts in $counts: $(wc -l < "$counts/source-before.txt" | tr -d ' ') sour
 
 # $(id -u) and $(id -g) expand on the server (tmux runs the command there). The server dir is mounted at the same path so the host paths in the importer .env (exports, logs, lists) exist in the container.
 node_cmd="$SOURCE_DOCKER run --rm --user \"\$(id -u):\$(id -g)\" -e HOME=/tmp --network host -v $q_dir:$q_dir -w $q_dir/repo/src $NODE_IMAGE sh -c 'node exportUsers.js && node exportProviders.js && node exportPatients.js && node exportRelationships.js'"
-start_in_tmux src export work "mkdir -p $q_logs && { $node_cmd; } 2>&1 | tee -a $q_console"
+start_in_tmux src export work "mkdir -p $q_logs && rm -f $q_done && { $node_cmd && touch $q_done; } 2>&1 | tee -a $q_console"
 
-echo "Started. Run this script again to see progress, or: tmux attach -t export (on the source server)."
-next_step "14-copy-exports.sh" "the export session has ended (run this script to see it), no failures in the Export summary lines (or re-run to retry them)"
+echo "Started. The export is running in the background now (tmux session 'export' on the source server); this script does not wait for it."
+echo "Run this script again to see progress (exported files per type); it says when the export has finished."
+echo "To watch it live: tmux attach -t export on the source server (Ctrl-b d leaves it running)."
+echo
+echo "Next: 13-export.sh again until it reports that the export has finished, then 14-copy-exports.sh"
