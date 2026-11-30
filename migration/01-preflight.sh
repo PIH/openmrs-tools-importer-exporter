@@ -50,6 +50,25 @@ for side in src tgt; do
     if [ "$n" = 1 ]; then ok "SOURCE_FACILITY_UUID on $name" "$SOURCE_FACILITY_UUID"; else problem "SOURCE_FACILITY_UUID on $name" "$SOURCE_FACILITY_UUID is not a location on the $name database"; fi
   fi
 
+  # The importer and steps 20-21 log in to REST as the migrating user with username and password only: with two-factor
+  # authentication on, every call fails with 401 (the export or import "runs" but writes nothing).
+  if [ -z "${MIGRATING_USERNAME:-}" ]; then
+    problem MIGRATING_USERNAME "not set"
+  else
+    q_user=$(sql_quote "$MIGRATING_USERNAME")
+    n=$(sql_on "$side" "select count(*) from users where username = $q_user" 2>/dev/null) || n=""
+    if [ "$n" != 1 ]; then
+      problem "$MIGRATING_USERNAME on $name" "user not found on the $name database (MIGRATING_USERNAME)"
+    else
+      tfa=$(sql_on "$side" "select ifnull(max(up.property_value), '') from users u join user_property up on up.user_id = u.user_id where u.username = $q_user and up.property = 'authentication.secondaryType'" 2>/dev/null) || tfa="?"
+      case "$tfa" in
+        '') ok "2FA off for $MIGRATING_USERNAME on $name" "no second authentication method" ;;
+        '?') problem "2FA for $MIGRATING_USERNAME on $name" "could not read user_property" ;;
+        *) problem "2FA for $MIGRATING_USERNAME on $name" "two-factor authentication is on ($tfa): the importer logs in with username and password only, so every REST call fails with 401. Turn it off before 13 (export) and 15 (import); 22 reminds you to turn it back on" ;;
+      esac
+    fi
+  fi
+
   check "tmux $name" "installed" run_on "$side" "command -v tmux"
   # python3: report CSV checks (13) and the file copy tools (18); git: the importer checkout (12).
   check "python3 $name" "installed" run_on "$side" "command -v python3"

@@ -4,13 +4,14 @@ _both() { testdb.sh sql src_db "$1"; testdb.sh sql tgt_db "$1"; }
 # Known state on both DBs: the facility location, idgen prefix (target), health-center type, no data rows.
 _seed12() {
   local t
-  for t in location idgen_seq_id_gen person_attribute person_attribute_type patient person provider users conditions encounter_diagnosis note paperrecord_paper_record patient_appointment appointmentscheduling_appointment; do
+  for t in location idgen_seq_id_gen person_attribute person_attribute_type patient person provider users user_property conditions encounter_diagnosis note paperrecord_paper_record patient_appointment appointmentscheduling_appointment; do
     _both "create table if not exists $t like src_db.$t" 2>/dev/null || true
     _both "delete from $t" 2>/dev/null || true
   done
   _both "insert into location(name,date_created,uuid,creator) values('Test Clinic',now(),'11111111-1111-1111-1111-111111111111',1)"
   _both "insert into person_attribute_type(name,date_created,uuid,creator) values('Health Center',now(),'22222222-2222-2222-2222-222222222222',1)"
   testdb.sh sql tgt_db "insert into idgen_seq_id_gen(id,next_sequence_value,prefix) values(1,1,'TST')"
+  _both "insert into users(user_id,system_id,username,person_id,date_created,creator,uuid,retired) values(1,'migrator','migrator',1,now(),1,'99999999-9999-9999-9999-999999999999',0)"
 }
 _env12() { cp tests/fixtures/test.env "$WORKDIR/t.env"; local kv; for kv in "$@"; do echo "$kv" >> "$WORKDIR/t.env"; done; }
 _pf() { ./01-preflight.sh "$WORKDIR/t.env" </dev/null 2>&1; }
@@ -25,6 +26,19 @@ test_preflight_all_ok_on_testdb() { _seed12; _env12
   out=$(_pf); assert_eq 0 $? "$out"; assert_not_contains "$out" "PROBLEM"
   assert_contains "$out" "OK       SOURCE_FACILITY_UUID"; assert_contains "$out" "OK       node image"
   assert_contains "$out" "OK       tmux"; assert_contains "$out" "free disk"
+}
+test_preflight_reports_2fa_on_migrating_user() { _seed12; _env12
+  testdb.sh sql tgt_db "insert into user_property(user_id,property,property_value) values(1,'authentication.secondaryType','totp')"
+  out=$(_pf); assert_eq 1 $? "$out"
+  assert_contains "$out" "PROBLEM  2FA for migrator on target: two-factor authentication is on (totp)"
+  assert_contains "$out" "OK       2FA off for migrator on source"
+}
+test_preflight_empty_2fa_property_is_off() { _seed12; _env12
+  _both "insert into user_property(user_id,property,property_value) values(1,'authentication.secondaryType','')"
+  out=$(_pf); assert_eq 0 $? "$out"; assert_contains "$out" "OK       2FA off for migrator on target"
+}
+test_preflight_reports_missing_migrating_user() { _seed12; _env12 MIGRATING_USERNAME=nobody
+  out=$(_pf); assert_eq 1 $?; assert_contains "$out" "PROBLEM  nobody on source: user not found"
 }
 test_preflight_runs_all_checks_with_several_problems() { _seed12; _env12 DOSSIER_PREFIX=NOPE ORDER_NUMBER_PREFIX= EXPORT_USER_ROLE_MAPPINGS_FILE=/nonexistent/x
   out=$(_pf); assert_eq 1 $?
