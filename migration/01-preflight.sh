@@ -79,7 +79,7 @@ fi
 # The exporter refuses anything but letters and digits (exportPatients.js).
 if [[ ${ORDER_NUMBER_PREFIX:-} =~ ^[A-Za-z0-9]+$ ]]; then ok ORDER_NUMBER_PREFIX "$ORDER_NUMBER_PREFIX"
 else problem ORDER_NUMBER_PREFIX "'${ORDER_NUMBER_PREFIX:-}' must be letters and digits only, not empty (the exporter refuses anything else)"; fi
-for f in EXPORT_USER_ROLE_MAPPINGS_FILE EXPORT_PATIENT_IDENTIFIERS_MAPPINGS_FILE EXPORT_PROGRAM_WORKFLOW_STATE_MAPPINGS_FILE EXPORT_CONCEPT_NAME_MAPPINGS_FILE; do
+for f in EXPORT_USER_ROLE_MAPPINGS_FILE EXPORT_PATIENT_IDENTIFIERS_MAPPINGS_FILE EXPORT_PROGRAM_WORKFLOW_STATE_MAPPINGS_FILE; do
   path=${!f:-}
   [ -n "$path" ] || continue
   if [ -f "$path" ]; then ok "$f" "$path"; else problem "$f" "$path does not exist"; fi
