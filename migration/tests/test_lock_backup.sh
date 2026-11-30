@@ -1,4 +1,4 @@
-# Tests for 03-lock-source, 04-backup-source, 05-lock-target, 06-backup-target, 08-check-no-sessions.
+# Tests for 03-lock-source, 04-check-no-sessions, 05-backup-source, 06-lock-target, 07-backup-target.
 
 _seed_users() { # db
   testdb.sh sql "$1" "delete from users; delete from person"
@@ -19,7 +19,7 @@ test_lock_source_retires_all_but_migrating_user() { _seed_users src_db; _lenv MI
   assert_eq "alice,bob,ccIntegrationUser" "$(_retired src_db)"
   assert_eq "0" "$(testdb.sh sql src_db "select retired from users where username='migrator'")"
   assert_eq "11" "$(testdb.sh sql src_db "select retired_by from users where username='alice'")"
-  assert_contains "$out" "2FA"; assert_contains "$out" "cron"; assert_contains "$out" "Next: 04-backup-source.sh"
+  assert_contains "$out" "2FA"; assert_contains "$out" "cron"; assert_contains "$out" "Next: 04-check-no-sessions.sh"
 }
 test_lock_source_reason_exact() { _seed_users src_db; _lenv MIGRATION_MODE=real SOURCE_NAME=hsn
   printf 'y\n' | ./03-lock-source.sh "$WORKDIR/l.env" >/dev/null 2>&1
@@ -40,42 +40,42 @@ test_lock_source_quotes_username() { _seed_users src_db; _lenv MIGRATION_MODE=re
   assert_eq "alice,bob,ccIntegrationUser" "$(_retired src_db)"
 }
 test_lock_target_keeps_ccIntegrationUser() { _seed_users tgt_db; _lenv
-  out=$(printf 'y\n' | ./05-lock-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  out=$(printf 'y\n' | ./06-lock-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_eq "alice,bob" "$(_retired tgt_db)"
   assert_eq "Temp - migrating data" "$(testdb.sh sql tgt_db "select retire_reason from users where username='alice'")"
-  assert_contains "$out" "Next: 06-backup-target.sh"
+  assert_contains "$out" "Next: 07-backup-target.sh"
 }
 test_lock_target_rerun_is_noop() { _seed_users tgt_db; _lenv
-  printf 'y\n' | ./05-lock-target.sh "$WORKDIR/l.env" >/dev/null 2>&1
-  out=$(./05-lock-target.sh "$WORKDIR/l.env" </dev/null 2>&1); assert_eq 0 $? "$out"; assert_contains "$out" "0 users to retire"
+  printf 'y\n' | ./06-lock-target.sh "$WORKDIR/l.env" >/dev/null 2>&1
+  out=$(./06-lock-target.sh "$WORKDIR/l.env" </dev/null 2>&1); assert_eq 0 $? "$out"; assert_contains "$out" "0 users to retire"
 }
 test_backup_source_skipped_in_test_mode() { rm -f "$WORKDIR/src.backup"; _lenv
-  out=$(printf 'y\ny\n' | ./04-backup-source.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  out=$(printf 'y\ny\n' | ./05-backup-source.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_contains "$out" "skipped in test mode"; [ ! -e "$WORKDIR/src.backup" ] || { echo "backup ran"; exit 1; }
 }
 test_backup_source_runs_each_command_confirmed() { rm -f "$WORKDIR/src.backup"; _lenv MIGRATION_MODE=real
-  out=$(printf 'y\ny\n' | ./04-backup-source.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  out=$(printf 'y\ny\n' | ./05-backup-source.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_eq "b1 b2" "$(tr '\n' ' ' < "$WORKDIR/src.backup" | sed 's/ $//')"
-  assert_eq 2 "$(printf '%s' "$out" | grep -c 'Proceed?')"; assert_contains "$out" "Next: 05-lock-target.sh"
+  assert_eq 2 "$(printf '%s' "$out" | grep -c 'Proceed?')"; assert_contains "$out" "Next: 06-lock-target.sh"
 }
 test_backup_target_runs_in_test_mode() { rm -f "$WORKDIR/tgt.backup"; _lenv
-  out=$(printf 'y\ny\n' | ./06-backup-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
-  assert_eq "t1 t2" "$(tr '\n' ' ' < "$WORKDIR/tgt.backup" | sed 's/ $//')"; assert_contains "$out" "Next: 07-prepare-target.sh"
+  out=$(printf 'y\ny\n' | ./07-backup-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  assert_eq "t1 t2" "$(tr '\n' ' ' < "$WORKDIR/tgt.backup" | sed 's/ $//')"; assert_contains "$out" "Next: 08-prepare-target.sh"
 }
 test_backup_declined_stops() { rm -f "$WORKDIR/tgt.backup"; _lenv
-  out=$(printf 'n\n' | ./06-backup-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $?; [ ! -e "$WORKDIR/tgt.backup" ] || exit 1
+  out=$(printf 'n\n' | ./07-backup-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $?; [ ! -e "$WORKDIR/tgt.backup" ] || exit 1
 }
 test_check_sessions_skipped_in_test_mode() { rm -f "$WORKDIR/restart.marker"; _lenv
-  out=$(printf 'y\n' | ./08-check-no-sessions.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  out=$(printf 'y\n' | ./04-check-no-sessions.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_contains "$out" "skipped in test mode"; [ ! -e "$WORKDIR/restart.marker" ] || exit 1
 }
 test_check_sessions_offers_restart() { rm -f "$WORKDIR/restart.marker"; _lenv MIGRATION_MODE=real
-  out=$(printf 'y\n' | ./08-check-no-sessions.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  out=$(printf 'y\n' | ./04-check-no-sessions.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_contains "$out" "retired"; [ -e "$WORKDIR/restart.marker" ] || { echo "no restart"; exit 1; }
-  assert_contains "$out" "Next: 09-build-user-mappings.sh"
+  assert_contains "$out" "Next: 05-backup-source.sh"
 }
 test_check_sessions_restart_declined() { rm -f "$WORKDIR/restart.marker"; _lenv MIGRATION_MODE=real
-  out=$(printf 'n\n' | ./08-check-no-sessions.sh "$WORKDIR/l.env" 2>&1); [ ! -e "$WORKDIR/restart.marker" ] || exit 1
+  out=$(printf 'n\n' | ./04-check-no-sessions.sh "$WORKDIR/l.env" 2>&1); [ ! -e "$WORKDIR/restart.marker" ] || exit 1
 }
 # m2: 03 fails when users are still un-retired after the lock (here a trigger keeps one user active).
 test_lock_source_fails_when_users_remain() { _seed_users src_db; _lenv MIGRATION_MODE=real

@@ -61,7 +61,7 @@ Tell the other scripts where it is, either way:
 **Test mode** is for trying the run with a production source and a target that is not production. Nothing is changed on the source:
 
 - Any SQL write or service command on the source is refused inside `lib.sh` (exit 3).
-- 03 (lock source), 04 (backup source), 08 (check no sessions) and 23 (shut down source) print "skipped in test mode" and do nothing.
+- 03 (lock source), 04 (check no sessions), 05 (backup source) and 23 (shut down source) print "skipped in test mode" and do nothing.
 - Read-only SQL on the source still runs (counts, mapping inputs, lists, hashes).
 - On the source, only files in `SOURCE_SERVER_DIR` are written: the repo checkout, the lists, the export JSON, and the node image pulled by docker. 24 removes the files.
 - Because the source users are not retired, 22 finds no `Migrating from <source>` users to un-retire. It says so. That is expected.
@@ -108,27 +108,27 @@ Steps 00 to 02 can be run days earlier, and again on the day.
 - Do by hand: disable 2FA for the migrating user on the source [6.1]. Disable the backups in cron on the source and on the target [7, 11] (one reminder for both; the wiki lists it twice).
 - Check: only the migrating user can still log in.
 
-**04 `04-backup-source.sh`** Runs the source backup commands (`SOURCE_BACKUP_CMDS`), each shown and confirmed. [9] Skipped in test mode.
+**04 `04-check-no-sessions.sh`** Restarts the source OpenMRS, which drops all logged-in sessions (they are kept in memory, there is nothing to query). [17] It runs right after 03, before any backup or the dossier sequence copy: a user still logged in could otherwise register patients after the backup (05) or hand out dossier numbers after 08 copied the sequence. Skipped in test mode.
+- Check: the source is back up and nobody is logged in.
+
+**05 `05-backup-source.sh`** Runs the source backup commands (`SOURCE_BACKUP_CMDS`), each shown and confirmed. [9] Skipped in test mode.
 - Check: the backup files are on the server and look the right size.
 
-**05 `05-lock-target.sh`** Retires every target user except the migrating user and `ccIntegrationUser`, with the reason `Temp - migrating data`. [10]
+**06 `06-lock-target.sh`** Retires every target user except the migrating user and `ccIntegrationUser`, with the reason `Temp - migrating data`. [10]
 - Check: only those two can still log in. (Keeping `ccIntegrationUser` open is still to be tested, see Open items.)
 
-**06 `06-backup-target.sh`** The same backup commands on the target (`TARGET_BACKUP_CMDS`). [12]
+**07 `07-backup-target.sh`** The same backup commands on the target (`TARGET_BACKUP_CMDS`). [12]
 - Check: the backup files are on the target and look the right size.
 
-**07 `07-prepare-target.sh`** Three parts, each shown and confirmed. (1) Sets the target's dossier number sequence (found by `DOSSIER_PREFIX` in `idgen_seq_id_gen`) to the source's value; warns if the source value is lower. [13-15] (2) Adds `hibernate.search.indexing.listeners.enabled=false` to the target's runtime properties. Puppet manages that file and may overwrite the change; if puppet runs during the migration, check the line is still there. [16] (3) Restarts the target and waits until it answers. [16]
+**08 `08-prepare-target.sh`** Three parts, each shown and confirmed. (1) Sets the target's dossier number sequence (found by `DOSSIER_PREFIX` in `idgen_seq_id_gen`) to the source's value; warns if the source value is lower. [13-15] (2) Adds `hibernate.search.indexing.listeners.enabled=false` to the target's runtime properties. Puppet manages that file and may overwrite the change; if puppet runs during the migration, check the line is still there. [16] (3) Restarts the target and waits until it answers. [16]
 - Check: the login page loads and the dossier sequence is as printed.
-
-**08 `08-check-no-sessions.sh`** Restarts the source OpenMRS, which drops all logged-in sessions (they are kept in memory, there is nothing to query). [17] Skipped in test mode.
-- Check: the source is back up and nobody is logged in.
 
 ### On the day: mappings and lists
 
 Run these after both servers are locked, so users and concepts added on the day are included. 09 and 10 can also be run earlier as a preview.
 
 **09 `09-build-user-mappings.sh`** Builds the user and provider mappings by matching username first, then email. Only uuid, username, email, retired state and retire reason of the source users cross (no password hashes). Writes `WORKDIR/mappings/`: `user_mappings.csv`, `provider_mappings.csv` (always ends with the `UnknownProvider` line), and the review lists `review-email-conflicts.csv`, `unmatched-users.csv`, `fyi-retired-differs.csv`. [18]
-- Check: read the review lists. Duplicate or conflicting email matches are listed for you to decide; the script does not choose. Matching ignores retired state; a pair whose retired state differs is mapped and listed as FYI. Users retired by this migration's locks count as not retired: source users retired by 03 (`Migrating from <SOURCE_NAME>`) and target users retired by 05 (`Temp - migrating data`). For a second or later site into the same target, the earlier import is already in, so its users are matched too.
+- Check: read the review lists. Duplicate or conflicting email matches are listed for you to decide; the script does not choose. Matching ignores retired state; a pair whose retired state differs is mapped and listed as FYI. Users retired by this migration's locks count as not retired: source users retired by 03 (`Migrating from <SOURCE_NAME>`) and target users retired by 06 (`Temp - migrating data`). For a second or later site into the same target, the earlier import is already in, so its users are matched too.
 - Your decisions (a conflict resolved, an unmatched user mapped by hand) go in `WORKDIR/mappings/user_mappings.manual.csv` and `provider_mappings.manual.csv`, one line per source user or provider, in the importer's format `<source-uuid> <label>,<target-uuid>` (lines starting with `#` and blank lines are ignored). Never edit `user_mappings.csv` or `provider_mappings.csv`: every run of 09 rewrites them. 09 never writes the `.manual` files. On every run it merges them in: a manual line replaces the generated line for the same source uuid, and 09 prints how many manual lines it applied. A line in the wrong format, or a source uuid listed twice, stops 09 (exit 2). Run 09 again after editing a `.manual` file, then 12 to copy the result up.
 
 **10 `10-build-concept-name-mappings.sh`** Finds coded-value concept names used by source obs that do not exist by uuid on the target, and drafts a mapping line for each where the target has the same concept with the same text, locale and type. Writes `WORKDIR/mappings/concept_name_mappings.draft.csv`, `concept-names-no-candidate.csv` and `concept-mappings-voided-target.csv` (existing mapping lines whose target name is voided; only if `EXPORT_CONCEPT_NAME_MAPPINGS_FILE` is set). The mappings file itself is never changed. [19]
@@ -143,12 +143,12 @@ Source names the existing mappings file already maps are left out of the draft a
 **12 `12-setup-servers.sh`** On each server: clones or updates the importer into `<SERVER_DIR>/repo` at `REPO_REF`, runs `npm ci` in a docker container, writes the importer's `src/.env` (mode 600). Copies the lists up to the source and the mapping files up to the target. The OpenMRS passwords are typed here and never printed or logged. When `REPO_REF` is a branch, an existing checkout is moved forward to the latest commit; if that is not possible (local commits or changes in the checkout), the step fails. It prints the commit that will run on each server. It stops before changing anything when two mapping files have the same file name (they would overwrite each other in `<TARGET_SERVER_DIR>/mappings`).
 - Check: the two `.env` files shown look right (passwords are masked), and the commit shown for each server is the one you expect.
 
-**13 `13-export.sh`** On the source, in tmux session `export`: exportUsers, exportProviders, exportPatients, exportRelationships. [21-25] Before the first start it saves object counts of both databases and per-table counts of the target in `WORKDIR/counts/` [26] (existing snapshots are kept). It asks before clearing old exports and logs. It returns at once. Run it again to see progress.
+**13 `13-export.sh`** On the source, in tmux session `export`: exportUsers, exportProviders, exportPatients, exportRelationships. [21-25] Before it starts anything it compares the dossier number sequence on both sides: in real mode a difference (the source handed out dossier numbers after 08 copied the sequence) stops it, in test mode it only warns. Before the first start it saves object counts of both databases and per-table counts of the target in `WORKDIR/counts/` [26] (existing snapshots are kept). It asks before clearing old exports and logs. It returns at once. Run it again to see progress.
 - Check: the session has ended and the "Export summary" lines show no failures. If there are failures, run it again: it retries only the failures.
 
 **14 `14-copy-exports.sh`** Streams `<SOURCE_SERVER_DIR>/exports` to the target as a tar stream through the laptop. The exporters write all files flat in `exports/` (`<uuid>_user.json`, `_provider.json`, `_patient.json`, `_relationship.json`); 14 compares the number of files per type (and per sub-folder, if there are any) on both sides. It refuses, and copies nothing, once an import has started on the target (`exports/` there holds `successful/`, `failed/`, `mapped_to_existing/`, `verified/` or `failed_verification/`): the importers move processed files into those folders, and copying again would put them back at the top level, where they would be imported again.
 - Check: the counts match.
-- To start the import over from a fresh copy: restore the target database from the 06 backup, delete `<TARGET_SERVER_DIR>/exports` on the target, then run 14 again.
+- To start the import over from a fresh copy: restore the target database from the 07 backup, delete `<TARGET_SERVER_DIR>/exports` on the target, then run 14 again.
 
 ### Import
 
@@ -170,7 +170,7 @@ Source names the existing mappings file already maps are left out of the draft a
 **19 `19-verify.sh`** On the target, in tmux session `verify`: verifyPatients, verifyRelationships, verifyUsers, verifyComplexObs, then verifyUsers again for each entry of `EARLIER_IMPORTS`. [34, 37] A failing verifier does not stop the next. It refuses to start while `import-users` (15) or `import-patients` (17) is running. Run it again to see progress. Run it once more after it ended: it prints the table-count differences against the snapshot from 13 [35], the object counts before and after, and the row counts of the report CSVs (source-data-fixes, source-data-review, visits-before-birthdate, invalid-identifiers).
 - Check: read the numbers. The script prints, you judge: failed patients, table count changes, complex obs files that cannot be fetched, rows in the report files. verifyComplexObs always writes `complex-obs-missing.csv` (header only when nothing is missing), so `complex-obs-missing*.csv: absent` means it did not run; a `Complex obs check failed: ...` line in the summary means it ran and could not finish.
 
-**20 `20-rebuild-index.sh`** Removes the indexing line added by 07, restarts the target, waits, and rebuilds the search index with a synchronous call (asks for the migrating user's OpenMRS password). [36] It refuses, with nothing changed, while `import-users`, `import-patients` or `verify` is running on the target, and until 17 and 19 have finished (`logs/import-patients.done` and `logs/verify.done` in `TARGET_SERVER_DIR`).
+**20 `20-rebuild-index.sh`** Removes the indexing line added by 08, restarts the target, waits, and rebuilds the search index with a synchronous call (asks for the migrating user's OpenMRS password). [36] It refuses, with nothing changed, while `import-users`, `import-patients` or `verify` is running on the target, and until 17 and 19 have finished (`logs/import-patients.done` and `logs/verify.done` in `TARGET_SERVER_DIR`).
 - Check: a patient search in the target UI finds a migrated patient.
 
 **21 `21-spot-checks.sh`** Read-only. Patients per Health Center value on the target, with the source facility marked [38]. Asks for dossier numbers and searches each through REST (prints uuid and identifier only) [39].
@@ -178,7 +178,7 @@ Source names the existing mappings file already maps are left out of the draft a
 
 ### Open the server
 
-**22 `22-open-target.sh`** The step that lets users in. Run it only when everything above is done and checked. It refuses, with nothing changed, while the indexing line added by 07 (`hibernate.search.indexing.listeners.enabled=false`) is still in `TARGET_RUNTIME_PROPERTIES` (run 20 first), or when it cannot read that file. It asks whether 16 (password hashes copied after the last 15 run), 17, 18, 19, 20 and 21 are finished and reviewed (anything but yes stops with nothing changed). Then it un-retires users retired by this migration only: reason `Temp - migrating data` and `Migrating from <SOURCE_NAME>` [40]. Users retired for any other reason stay retired. It warns if `innodb_flush_log_at_trx_commit` is not 1. (Un-retiring is SQL in this script until the importer does it.)
+**22 `22-open-target.sh`** The step that lets users in. Run it only when everything above is done and checked. It refuses, with nothing changed, while the indexing line added by 08 (`hibernate.search.indexing.listeners.enabled=false`) is still in `TARGET_RUNTIME_PROPERTIES` (run 20 first), or when it cannot read that file. It asks whether 16 (password hashes copied after the last 15 run), 17, 18, 19, 20 and 21 are finished and reviewed (anything but yes stops with nothing changed). Then it un-retires users retired by this migration only: reason `Temp - migrating data` and `Migrating from <SOURCE_NAME>` [40]. Users retired for any other reason stay retired. It warns if `innodb_flush_log_at_trx_commit` is not 1. (Un-retiring is SQL in this script until the importer does it.)
 - Do by hand: re-enable backups in cron on the target and run one [42]. Re-enable 2FA for the migrating user [43].
 - Check: users can log in to the target, flush is 1, a backup ran, 2FA is on.
 
@@ -212,7 +212,7 @@ Long runs show progress when run again:
 - **17 import patients:** while running, shows successful, failed and left for the current pass, and the failure classes. After it ended, it resets flush to 1 and offers another pass. Failed patient files are moved back between the passes.
 - **19 verify:** while running, shows progress. After it ended, prints the count differences and the report row counts, and offers another run (verified patient files are not checked again).
 
-Run 16 right after 15, and again after any later 15 pass that created more users. It only touches users the import created (not those in 15's before-import list), so re-running it is safe. 07 sets values that are shown first and asked; think before running it twice.
+Run 16 right after 15, and again after any later 15 pass that created more users. It only touches users the import created (not those in 15's before-import list), so re-running it is safe. 08 sets values that are shown first and asked; think before running it twice.
 
 ## Files written
 
@@ -245,7 +245,7 @@ Everything the scripts create (here and, for `TARGET_HOST=local`, on this machin
 | `logs/` (`export-console.log`, importer logs, source-data-fixes and source-data-review CSVs) | 13 | **patient data** | 24 (after it is copied to the target's `source-logs/` and archived) |
 | `files-<folder>.zip` | 18 | zip of complex obs, storage or person images: **patient data** | 24 |
 
-Also on the source, a docker image for node is pulled on the server, and a backup from 04 (outside the work folder).
+Also on the source, a docker image for node is pulled on the server, and a backup from 05 (outside the work folder).
 
 ### Target server (`TARGET_SERVER_DIR`)
 
@@ -260,7 +260,7 @@ Also on the source, a docker image for node is pulled on the server, and a backu
 | `files-<folder>.zip` | 18 | **patient data** | 24 |
 | `<SOURCE_NAME>-exports-<date>.7z` | 24 | encrypted archive of `exports/`, `logs/`, `source-logs/`, `mappings/`: **patient data and user data** | kept (copy it to the backup) |
 
-Other changes on the target (not files in the work folder): backups (06), the runtime properties line (07, removed by 20), merged files in `TARGET_DATA_DIR` (18).
+Other changes on the target (not files in the work folder): backups (07), the runtime properties line (08, removed by 20), merged files in `TARGET_DATA_DIR` (18).
 
 ## Wiki TODOs and stale items
 
@@ -280,7 +280,7 @@ What happened to each open item on the old wiki page.
 ## Open items
 
 - The "voided for dispense" counts differ between the export summary and the import summary. Not investigated.
-- `ccIntegrationUser` is kept unretired on the target by step 05. This has not been tested on a local ZL Central copy yet. Test it during the first test run.
+- `ccIntegrationUser` is kept unretired on the target by step 06. This has not been tested on a local ZL Central copy yet. Test it during the first test run.
 - `verifyComplexObs` (part of 19) has not been run against a real server yet.
 - Server-to-server SSH (see above): to be researched with IT.
 

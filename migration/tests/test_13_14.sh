@@ -28,8 +28,18 @@ FAKE
   cp tests/fixtures/test.env "$WORKDIR/l.env"
   { echo "SOURCE_SERVER_DIR=$WORKDIR/srv"; echo "TARGET_SERVER_DIR=$WORKDIR/tsrv"
     echo "SOURCE_DOCKER=$WORKDIR/bin/docker"; echo "TARGET_DOCKER=$WORKDIR/bin/docker"; } >> "$WORKDIR/l.env"
+  _seq13 500 500
   export TMUX_TMPDIR="$WORKDIR"
   trap '_cleanup13' EXIT
+}
+# _seq13 SOURCE TARGET: the dossier sequence (prefix TST) on each test database.
+_seq13() {
+  local db v
+  for db in src_db tgt_db; do
+    [ "$db" = src_db ] && v=$1 || v=$2
+    testdb.sh sql "$db" "delete from idgen_seq_id_gen"
+    testdb.sh sql "$db" "insert into idgen_seq_id_gen(id,next_sequence_value,base_character_set,first_identifier_base,prefix) values(1,$v,'0123456789','0','TST')"
+  done
 }
 # Only ever the private server under TMUX_TMPDIR, addressed by its socket (never a bare kill-server).
 _cleanup13() { tmux -S "$WORKDIR/tmux-$(id -u)/default" kill-server >/dev/null 2>&1 || true; }
@@ -50,6 +60,23 @@ test_export_starts_session_with_node_command() { _skip_no_tmux && return 0; _set
   assert_contains "$(cat "$WORKDIR/docker.calls")" "run --rm --user $(id -u):$(id -g) -e HOME=/tmp --network host -v $WORKDIR/srv:$WORKDIR/srv -w $WORKDIR/srv/repo/src mysql:5.6 sh -c node exportUsers.js"
   touch "$WORKDIR/release"; _wait_gone
   assert_contains "$(cat "$WORKDIR/srv/logs/export-console.log")" "Export summary"
+}
+test_export_stops_when_dossier_sequence_differs_in_real_mode() { _skip_no_tmux && return 0; _setup13; _seq13 503 500
+  echo "MIGRATION_MODE=real" >> "$WORKDIR/l.env"
+  _run13 $'y\n'; assert_eq 2 $rc "$out"
+  assert_contains "$out" "source next_sequence_value '503', target '500'"; assert_contains "$out" "Nothing started"
+  [ ! -s "$WORKDIR/docker.calls" ] || { echo "docker run was called"; exit 1; }
+  if tmux has-session -t =export 2>/dev/null; then echo "session started"; exit 1; fi
+}
+test_export_warns_when_dossier_sequence_differs_in_test_mode() { _skip_no_tmux && return 0; _setup13; _seq13 503 500
+  _run13 $'y\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "WARNING (test mode"; _wait_session || { echo "session did not start: $out"; exit 1; }
+  touch "$WORKDIR/release"; _wait_gone
+}
+test_export_reports_matching_dossier_sequence() { _skip_no_tmux && return 0; _setup13
+  _run13 $'y\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "matches on both sides: 500"; _wait_session
+  touch "$WORKDIR/release"; _wait_gone
 }
 test_export_refuses_when_session_running_shows_progress() { _skip_no_tmux && return 0; _setup13
   _run13 $'y\n'; assert_eq 0 $rc "$out"; _wait_session
