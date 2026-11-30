@@ -25,12 +25,18 @@ require_settings SOURCE_SERVER_DIR TARGET_SERVER_DIR REPO_URL REPO_REF NODE_IMAG
 list_dir="$WORKDIR/lists"
 map_dir="$WORKDIR/mappings"
 list_names="users providers patients relationships"
-optional_map_settings="EXPORT_USER_ROLE_MAPPINGS_FILE EXPORT_PATIENT_IDENTIFIERS_MAPPINGS_FILE EXPORT_PROGRAM_WORKFLOW_STATE_MAPPINGS_FILE EXPORT_CONCEPT_NAME_MAPPINGS_FILE"
+optional_map_settings="EXPORT_USER_ROLE_MAPPINGS_FILE EXPORT_PATIENT_IDENTIFIERS_MAPPINGS_FILE EXPORT_PROGRAM_WORKFLOW_STATE_MAPPINGS_FILE"
+# Written by 09 and 10 in $WORKDIR/mappings, always copied up (not settings).
+generated_maps="user_mappings.csv provider_mappings.csv concept_name_mappings.csv"
+if [ -n "${EXPORT_CONCEPT_NAME_MAPPINGS_FILE+x}" ]; then
+  echo "EXPORT_CONCEPT_NAME_MAPPINGS_FILE is no longer a setting: 12 always uses $map_dir/concept_name_mappings.csv (written by 10). Remove it from the settings file. Nothing changed." >&2
+  exit 2
+fi
 
 # Everything that must exist on this machine, checked before anything is changed.
 missing=""
 for n in $list_names; do [ -f "$list_dir/$n.csv" ] || missing="$missing $list_dir/$n.csv"; done
-for f in user_mappings.csv provider_mappings.csv; do [ -f "$map_dir/$f" ] || missing="$missing $map_dir/$f"; done
+for f in $generated_maps; do [ -f "$map_dir/$f" ] || missing="$missing $map_dir/$f"; done
 for s in $optional_map_settings; do
   if [ -n "${!s:-}" ] && [ ! -f "${!s}" ]; then missing="$missing ${!s} ($s)"; fi
 done
@@ -40,11 +46,11 @@ if [ -n "$missing" ]; then
 fi
 # All mapping files land in <TARGET_SERVER_DIR>/mappings under their own file name: two with the same name would
 # overwrite each other.
-names="user_mappings.csv provider_mappings.csv"
+names="$generated_maps"
 for s in $optional_map_settings; do [ -z "${!s:-}" ] || names="$names $(basename "${!s}")"; done
 dups=$(printf '%s\n' $names | sort | uniq -d | tr '\n' ' ')
 if [ -n "$dups" ]; then
-  echo "Mapping files with the same file name ($dups) would overwrite each other in $TARGET_SERVER_DIR/mappings; rename one (settings: user_mappings.csv and provider_mappings.csv are 09's, plus $optional_map_settings). Nothing changed." >&2
+  echo "Mapping files with the same file name ($dups) would overwrite each other in $TARGET_SERVER_DIR/mappings; rename one (settings: $generated_maps are written by 09 and 10, plus $optional_map_settings). Nothing changed." >&2
   exit 2
 fi
 
@@ -107,6 +113,7 @@ _env_text() {
     _kv IMPORT_PATIENTS_BATCH_SIZE "$IMPORT_PATIENTS_BATCH_SIZE" || return 2
     _kv EXPORT_USER_MAPPINGS_FILE "$dir/mappings/user_mappings.csv" || return 2
     _kv EXPORT_PROVIDER_MAPPINGS_FILE "$dir/mappings/provider_mappings.csv" || return 2
+    _kv EXPORT_CONCEPT_NAME_MAPPINGS_FILE "$dir/mappings/concept_name_mappings.csv" || return 2
     for s in $optional_map_settings; do
       [ -z "${!s:-}" ] || _kv "$s" "$dir/mappings/$(basename "${!s}")" || return 2
     done
@@ -149,7 +156,7 @@ _setup() {
   if [ "$side" = src ]; then
     for f in $list_names; do _put src "$list_dir/$f.csv" "$dir/lists" "$f.csv"; done
   else
-    for f in user_mappings.csv provider_mappings.csv; do _put tgt "$map_dir/$f" "$dir/mappings" "$f"; done
+    for f in $generated_maps; do _put tgt "$map_dir/$f" "$dir/mappings" "$f"; done
     for s in $optional_map_settings; do
       [ -z "${!s:-}" ] || _put tgt "${!s}" "$dir/mappings" "$(basename "${!s}")"
     done

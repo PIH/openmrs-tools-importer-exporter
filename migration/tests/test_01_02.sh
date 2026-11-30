@@ -26,10 +26,10 @@ test_preflight_all_ok_on_testdb() { _seed12; _env12
   assert_contains "$out" "OK       SOURCE_FACILITY_UUID"; assert_contains "$out" "OK       node image"
   assert_contains "$out" "OK       tmux"; assert_contains "$out" "free disk"
 }
-test_preflight_runs_all_checks_with_several_problems() { _seed12; _env12 DOSSIER_PREFIX=NOPE ORDER_NUMBER_PREFIX= EXPORT_CONCEPT_NAME_MAPPINGS_FILE=/nonexistent/x
+test_preflight_runs_all_checks_with_several_problems() { _seed12; _env12 DOSSIER_PREFIX=NOPE ORDER_NUMBER_PREFIX= EXPORT_USER_ROLE_MAPPINGS_FILE=/nonexistent/x
   out=$(_pf); assert_eq 1 $?
   assert_contains "$out" "PROBLEM  DOSSIER_PREFIX"; assert_contains "$out" "PROBLEM  ORDER_NUMBER_PREFIX"
-  assert_contains "$out" "PROBLEM  EXPORT_CONCEPT_NAME_MAPPINGS_FILE"; assert_contains "$out" "OK       tmux"
+  assert_contains "$out" "PROBLEM  EXPORT_USER_ROLE_MAPPINGS_FILE"; assert_contains "$out" "OK       tmux"
 }
 test_preflight_missing_image_declined_is_problem() { _seed12; _env12 NODE_IMAGE=hai1309/no-such-image:0
   out=$(printf 'n\nn\n' | ./01-preflight.sh "$WORKDIR/t.env" 2>&1); assert_eq 1 $?; assert_contains "$out" "PROBLEM  node image"

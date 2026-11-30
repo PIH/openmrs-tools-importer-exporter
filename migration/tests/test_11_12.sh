@@ -51,7 +51,7 @@ _setup12() {
   git -C "$WORKDIR/origin" add -A; git -C "$WORKDIR/origin" -c user.name=t -c user.email=t@x commit -qm one
   mkdir -p "$WORKDIR/lists" "$WORKDIR/mappings"
   for f in users providers patients relationships; do echo "$f-uuid" > "$WORKDIR/lists/$f.csv"; done
-  echo "su sname,tu" > "$WORKDIR/mappings/user_mappings.csv"; echo "sp sname,tp" > "$WORKDIR/mappings/provider_mappings.csv"
+  echo "su sname,tu" > "$WORKDIR/mappings/user_mappings.csv"; echo "sp sname,tp" > "$WORKDIR/mappings/provider_mappings.csv"; echo "sn name,tn" > "$WORKDIR/mappings/concept_name_mappings.csv"
   cp tests/fixtures/test.env "$WORKDIR/l.env"
   { echo "SOURCE_SERVER_DIR=$WORKDIR/srv"; echo "TARGET_SERVER_DIR=$WORKDIR/tsrv"
     echo "REPO_URL=$WORKDIR/origin"; echo "REPO_REF=main"
@@ -94,6 +94,7 @@ test_env_contains_order_number_prefix_and_facility() { _setup12
   assert_contains "$t" "TARGET_DIR=$WORKDIR/tsrv/exports"; assert_contains "$t" "LOG_HOME=$WORKDIR/tsrv/logs"
   assert_contains "$t" "EXPORT_USER_MAPPINGS_FILE=$WORKDIR/tsrv/mappings/user_mappings.csv"
   assert_contains "$t" "EXPORT_PROVIDER_MAPPINGS_FILE=$WORKDIR/tsrv/mappings/provider_mappings.csv"
+  assert_contains "$t" "EXPORT_CONCEPT_NAME_MAPPINGS_FILE=$WORKDIR/tsrv/mappings/concept_name_mappings.csv"
   assert_not_contains "$t" "OPENMRS_SOURCE_USERNAME"; assert_not_contains "$t" "FIX_"
 }
 test_lists_and_mappings_copied_up() { _setup12
@@ -101,6 +102,7 @@ test_lists_and_mappings_copied_up() { _setup12
   _run12; assert_eq 0 $rc "$out"
   assert_eq "patients-uuid" "$(cat "$WORKDIR/srv/lists/patients.csv")"
   assert_eq "su sname,tu" "$(cat "$WORKDIR/tsrv/mappings/user_mappings.csv")"
+  assert_eq "sn name,tn" "$(cat "$WORKDIR/tsrv/mappings/concept_name_mappings.csv")"
   assert_eq "x,y" "$(cat "$WORKDIR/tsrv/mappings/roles.csv")"
   assert_contains "$(cat "$WORKDIR/tsrv/repo/src/.env")" "EXPORT_USER_ROLE_MAPPINGS_FILE=$WORKDIR/tsrv/mappings/roles.csv"
   [ ! -e "$WORKDIR/srv/mappings" ] || { echo "mappings copied to the source"; exit 1; }
@@ -157,11 +159,20 @@ ENVEOF
 # M2: two mapping files with the same name would overwrite each other in <TARGET_SERVER_DIR>/mappings.
 test_duplicate_mapping_basenames_refused_before_any_change() { _setup12
   mkdir -p "$WORKDIR/a" "$WORKDIR/b"; echo x > "$WORKDIR/a/m.csv"; echo y > "$WORKDIR/b/m.csv"; echo z > "$WORKDIR/a/user_mappings.csv"
-  for pair in "EXPORT_USER_ROLE_MAPPINGS_FILE=$WORKDIR/a/m.csv EXPORT_CONCEPT_NAME_MAPPINGS_FILE=$WORKDIR/b/m.csv" "EXPORT_CONCEPT_NAME_MAPPINGS_FILE=$WORKDIR/a/user_mappings.csv"; do
+  for pair in "EXPORT_USER_ROLE_MAPPINGS_FILE=$WORKDIR/a/m.csv EXPORT_PATIENT_IDENTIFIERS_MAPPINGS_FILE=$WORKDIR/b/m.csv" "EXPORT_USER_ROLE_MAPPINGS_FILE=$WORKDIR/a/user_mappings.csv"; do
     _setup12; for kv in $pair; do echo "$kv" >> "$WORKDIR/l.env"; done
     _run12; assert_eq 2 $rc "$out ($pair)"; assert_contains "$out" "same file name"; assert_not_contains "$out" "Proceed?"
     [ ! -e "$WORKDIR/srv" ] && [ ! -e "$WORKDIR/tsrv" ] || { echo "changed something ($pair)"; exit 1; }
   done
+}
+test_missing_concept_name_mappings_stops() { _setup12
+  rm "$WORKDIR/mappings/concept_name_mappings.csv"
+  _run12; assert_eq 2 $rc "$out"; assert_contains "$out" "concept_name_mappings.csv"
+}
+test_old_concept_name_mappings_setting_refused() { _setup12
+  echo "EXPORT_CONCEPT_NAME_MAPPINGS_FILE=$WORKDIR/x.csv" >> "$WORKDIR/l.env"
+  _run12; assert_eq 2 $rc "$out"; assert_contains "$out" "no longer a setting"
+  [ ! -e "$WORKDIR/srv" ] && [ ! -e "$WORKDIR/tsrv" ] || { echo "changed something"; exit 1; }
 }
 # M3: a branch that cannot be fast-forwarded fails the step; the commit that will run is shown on each server.
 test_branch_not_fast_forward_fails() { _setup12
