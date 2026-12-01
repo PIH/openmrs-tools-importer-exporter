@@ -66,16 +66,31 @@ test_import_patients_refuses_while_import_users_runs() { _skip_no_tmux && return
   _run17 $'y\ny\n'; assert_eq 1 $rc "$out"; assert_contains "$out" "import-users"
   assert_not_contains "$(tmux ls 2>&1 || true)" "import-patients:"
 }
+test_import_patients_refuses_while_providers_wait() { _skip_no_tmux && return 0; _setup17
+  mkdir -p "$WORKDIR/tsrv/exports"; echo {} > "$WORKDIR/tsrv/exports/v1_provider.json"
+  _run17 $'y\n'; assert_eq 1 $rc "$out"
+  assert_contains "$out" "1 provider file(s) are still waiting"; assert_contains "$out" "Run 15-import-users.sh"
+  assert_not_contains "$out" "Proceed?"; [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
+}
+test_import_patients_asks_when_providers_failed() { _skip_no_tmux && return 0; _setup17
+  mkdir -p "$WORKDIR/tsrv/exports/failed"; echo {} > "$WORKDIR/tsrv/exports/failed/v1_provider.json"
+  _run17 $'n\n'; assert_eq 1 $rc "$out"
+  assert_contains "$out" "WARNING: 1 provider(s) failed to import"; assert_contains "$out" "start the patient import anyway"
+  [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
+  touch "$WORKDIR/release"
+  _run17 $'y\ny\n'; assert_eq 0 $rc "$out"; assert_contains "$out" "tmux session 'import-patients'"
+}
 test_import_patients_runs_chain_then_finishes() { _skip_no_tmux && return 0; _setup17
   touch "$WORKDIR/release"
   _run17 $'y\n'; assert_eq 0 $rc "$out"
   assert_contains "$out" "tmux session 'import-patients'"
-  assert_contains "$out" "node importProviders.js && "; assert_contains "$out" "node importRelationships.js"
-  assert_contains "$out" "-v $WORKDIR/tsrv:$WORKDIR/tsrv -w $WORKDIR/tsrv/repo/src mysql:5.6 node importProviders.js"
+  assert_contains "$out" "node importPatients.js && "; assert_contains "$out" "node importRelationships.js"
+  assert_contains "$out" "-v $WORKDIR/tsrv:$WORKDIR/tsrv -w $WORKDIR/tsrv/repo/src mysql:5.6 node importPatients.js"
+  assert_not_contains "$out" "importProviders"
   assert_contains "$out" "import-patients-console.log"
   _wait17
   assert_contains "$(cat "$WORKDIR/tsrv/prep.marker" 2>/dev/null)" "ok"
-  assert_eq "importProviders.js importPatients.js importPatients.js importRelationships.js" "$(sed 's/.* node //' "$WORKDIR/docker.calls" | tr '\n' ' ' | sed 's/ $//')"
+  assert_eq "importPatients.js importPatients.js importRelationships.js" "$(sed 's/.* node //' "$WORKDIR/docker.calls" | tr '\n' ' ' | sed 's/ $//')"
   [ -f "$WORKDIR/tsrv/patients-failed-pass1/f_patient.json" ] || { echo "no pass1 copy"; exit 1; }
   testdb.sh sql tgt_db "set global innodb_flush_log_at_trx_commit = 2"
   _run17 $'y\nn\n'; assert_eq 0 $rc "$out"

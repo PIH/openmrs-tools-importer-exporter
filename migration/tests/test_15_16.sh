@@ -19,15 +19,22 @@ _pwof() { testdb.sh sql tgt_db "select concat(ifnull(password,'NULL'),'/',ifnull
 
 _setup15() {
   local realdocker; realdocker=$(command -v docker)
-  rm -rf "$WORKDIR/srv" "$WORKDIR/tsrv" "$WORKDIR/counts" "$WORKDIR/release" "$WORKDIR/fail-one" "$WORKDIR/docker.calls" "$WORKDIR/bin" "$WORKDIR/target-users-before-import.txt"
+  rm -rf "$WORKDIR/srv" "$WORKDIR/tsrv" "$WORKDIR/counts" "$WORKDIR/release" "$WORKDIR/docker.calls" "$WORKDIR/bin" "$WORKDIR/target-users-before-import.txt"
   mkdir -p "$WORKDIR/bin" "$WORKDIR/tsrv/exports" "$WORKDIR/counts"
+  echo '{}' > "$WORKDIR/tsrv/exports/a_user.json"; echo '{}' > "$WORKDIR/tsrv/exports/v1_provider.json"
   echo x > "$WORKDIR/counts/source-before.txt"; echo x > "$WORKDIR/counts/target-before.txt"; echo x > "$WORKDIR/counts/target-tables-before.txt"
   cat > "$WORKDIR/bin/docker" <<FAKE
 #!/bin/bash
 if [ "\$1" = run ]; then
   echo "\$@" >> $WORKDIR/docker.calls
-  mkdir -p $WORKDIR/tsrv/exports/successful $WORKDIR/tsrv/exports/failed
-  echo '{}' > $WORKDIR/tsrv/exports/successful/a_user.json; [ ! -e $WORKDIR/fail-one ] || echo '{}' > $WORKDIR/tsrv/exports/failed/b_user.json
+  # Like the importers: each reads the files of its type directly in exports/ and moves them. b_user and vf_provider
+  # fail; w_user is left waiting (as if the run stopped).
+  e=$WORKDIR/tsrv/exports; mkdir -p \$e/successful \$e/failed
+  case "\$*" in *importUsers.js) t=user ;; *importProviders.js) t=provider ;; *) t=none ;; esac
+  for f in \$e/*_\$t.json; do
+    [ -e "\$f" ] || continue
+    case "\$f" in *w_user.json) ;; *b_user.json|*vf_provider.json) mv "\$f" \$e/failed/ ;; *) mv "\$f" \$e/successful/ ;; esac
+  done
   echo "INFO All files processed."
   for i in \$(seq 1 100); do [ -e $WORKDIR/release ] && break; sleep 0.2; done
 elif [ "\$1" = exec ]; then
@@ -58,6 +65,9 @@ test_import_users_saves_uuid_list_and_runs_node() { _skip_no_tmux && return 0; _
   assert_contains "$(cat "$WORKDIR/docker.calls")" "run --rm --user $(id -u):$(id -g) -e HOME=/tmp --network host"
   assert_contains "$(cat "$WORKDIR/tsrv/logs/import-users-console.log")" "All files processed"
   assert_contains "$out" "All 1 exported users are imported: 1 created, 0 mapped to existing target users, none failed."
+  assert_contains "$out" "All 1 exported providers are imported: 1 created, 0 mapped to existing target providers, none failed."
+  assert_eq "importUsers.js importProviders.js" "$(sed 's/.* node //' "$WORKDIR/docker.calls" | tr '\n' ' ' | sed 's/ $//')"
+  assert_contains "$out" "node importUsers.js && "
   assert_contains "$out" "Next: 16-copy-password-hashes.sh"; assert_not_contains "$out" "Run 16 right away"
   assert_not_contains "$out" "NOT ALL USERS"
 }
@@ -66,24 +76,53 @@ test_import_users_shows_progress_while_waiting() { _skip_no_tmux && return 0; _s
   ( sleep 3; touch "$WORKDIR/release" ) &
   out=$(printf 'y\ny\n' | MIGRATION_PROGRESS_SECONDS=1 ./15-import-users.sh "$WORKDIR/l.env" 2>&1); rc=$?
   wait
-  assert_contains "$out" "users processed (1 created, 0 mapped to existing, 0 failed) after"
-  assert_contains "$out" "1 of 3 users processed"
+  assert_contains "$out" "3 of 3 users processed (3 created, 0 mapped to existing, 0 failed); 0 of 1 providers processed (0 created, 0 mapped to existing, 0 failed) after"
 }
 test_import_users_failed_users_say_what_to_do() { _skip_no_tmux && return 0; _setup15
-  touch "$WORKDIR/release" "$WORKDIR/fail-one"
+  touch "$WORKDIR/release"; echo '{}' > "$WORKDIR/tsrv/exports/b_user.json"
   _run15 $'y\ny\n'; assert_eq 1 $rc "$out"
-  assert_contains "$out" "failed: 1"
+  assert_contains "$out" "users:     successful: 1, failed: 1"
   assert_contains "$out" "NOT ALL USERS ARE IMPORTED: 1 failed, 0 still waiting."
+  assert_not_contains "$out" "NOT ALL PROVIDERS"
   assert_contains "$out" "move the"; assert_contains "$out" "files from exports/failed back to exports/"
   assert_not_contains "$out" "Waiting: the run stopped"
   assert_not_contains "$out" "Next:"; assert_not_contains "$out" "All 1 exported"
 }
 test_import_users_waiting_users_say_run_again() { _skip_no_tmux && return 0; _setup15
-  touch "$WORKDIR/release"; echo '{}' > "$WORKDIR/tsrv/exports/c_user.json"
+  touch "$WORKDIR/release"; echo '{}' > "$WORKDIR/tsrv/exports/w_user.json"
   _run15 $'y\ny\n'; assert_eq 1 $rc "$out"
   assert_contains "$out" "NOT ALL USERS ARE IMPORTED: 0 failed, 1 still waiting."
   assert_contains "$out" "Waiting: the run stopped before it got to them. Run this script again."
   assert_not_contains "$out" "Failed: the reason"
+}
+test_import_users_failed_providers_say_what_to_do() { _skip_no_tmux && return 0; _setup15
+  touch "$WORKDIR/release"; echo '{}' > "$WORKDIR/tsrv/exports/vf_provider.json"
+  _run15 $'y\ny\n'; assert_eq 1 $rc "$out"
+  assert_contains "$out" "providers: successful: 1, failed: 1"
+  assert_contains "$out" "NOT ALL PROVIDERS ARE IMPORTED: 1 failed, 0 still waiting."
+  assert_not_contains "$out" "NOT ALL USERS"; assert_contains "$out" "files from exports/failed back to exports/"
+  assert_not_contains "$out" "Next:"
+}
+test_import_users_rerun_imports_only_the_waiting_providers() { _skip_no_tmux && return 0; _setup15
+  # Users imported by an earlier run (as with the 15 that did not import providers); the providers still wait.
+  mkdir -p "$WORKDIR/tsrv/exports/successful"; mv "$WORKDIR/tsrv/exports/a_user.json" "$WORKDIR/tsrv/exports/successful/"
+  touch "$WORKDIR/release"
+  _run15 $'y\ny\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "All 1 exported users are imported"; assert_contains "$out" "All 1 exported providers are imported: 1 created"
+  [ -f "$WORKDIR/tsrv/exports/successful/v1_provider.json" ] || { echo "provider not imported"; exit 1; }
+}
+test_import_users_nothing_waiting_starts_nothing() { _skip_no_tmux && return 0; _setup15
+  touch "$WORKDIR/release"
+  _run15 $'y\ny\n'; assert_eq 0 $rc "$out"
+  _run15 ""; assert_eq 0 $rc "$out"
+  assert_contains "$out" "nothing to import, nothing started"; assert_not_contains "$out" "Proceed?"
+  assert_contains "$out" "All 1 exported providers are imported"; assert_contains "$out" "Next: 16-copy-password-hashes.sh"
+  assert_eq 2 "$(wc -l < "$WORKDIR/docker.calls" | tr -d ' ')"
+}
+test_import_users_without_exports_says_run_14() { _skip_no_tmux && return 0; _setup15
+  rm -f "$WORKDIR/tsrv/exports/"*.json
+  _run15 ""; assert_eq 1 $rc "$out"; assert_contains "$out" "run 14-copy-exports.sh first"
+  [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
 }
 test_import_users_keeps_existing_uuid_list() { _skip_no_tmux && return 0; _setup15
   printf '# target=local db=tgt_db source=TestSource\nkeepme\n' > "$WORKDIR/target-users-before-import.txt"; touch "$WORKDIR/release"
@@ -133,7 +172,7 @@ test_import_users_running_shows_progress_only() { _skip_no_tmux && return 0; _se
   tmux new-session -d -s import-users "sleep 30"
   mkdir -p "$WORKDIR/tsrv/exports/successful"; echo '{}' > "$WORKDIR/tsrv/exports/successful/a_user.json"
   _run15 ""; assert_eq 0 $rc "$out"
-  assert_contains "$out" "The user import is running"; assert_contains "$out" "successful: 1"
+  assert_contains "$out" "The user and provider import is running"; assert_contains "$out" "users:     successful: 1,"
   assert_not_contains "$out" "Proceed?"; assert_not_contains "$out" "Next:"
 }
 test_import_users_works_in_test_mode() { _skip_no_tmux && return 0; _setup15
