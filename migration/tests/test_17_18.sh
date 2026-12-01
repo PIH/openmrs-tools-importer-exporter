@@ -104,6 +104,26 @@ test_import_patients_runs_chain_then_finishes() { _skip_no_tmux && return 0; _se
   assert_contains "$out" "1 DrugOrder.quantity"
   assert_contains "$out" "Next: 18-copy-files.sh"
 }
+# Finished with nothing left in exports/failed: says it is done and names step 18, without asking.
+test_import_patients_finished_without_failures_is_done() { _skip_no_tmux && return 0; _setup17
+  touch "$WORKDIR/tsrv/logs/import-patients.done"; echo "[t] INFO: Starting import of 3 patient files" > "$WORKDIR/tsrv/logs/import-patients-console.log"
+  _run17 ""; assert_eq 0 $rc "$out"
+  assert_contains "$out" "All patient files are imported"; assert_contains "$out" "Next: 18-copy-files.sh"
+  assert_not_contains "$out" "Proceed?"
+  [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
+}
+# Finished with files left in exports/failed: says how many, asks; no ends the step without starting anything.
+test_import_patients_finished_with_failures_asks() { _skip_no_tmux && return 0; _setup17
+  touch "$WORKDIR/tsrv/logs/import-patients.done"; echo "[t] INFO: Starting import of 3 patient files" > "$WORKDIR/tsrv/logs/import-patients-console.log"
+  mkdir -p "$WORKDIR/tsrv/exports/failed"; echo {} > "$WORKDIR/tsrv/exports/failed/x_patient.json"; echo {} > "$WORKDIR/tsrv/exports/failed/y_patient.json"
+  echo {} > "$WORKDIR/tsrv/exports/failed/v_provider.json"   # not a patient file: not counted
+  _run17 $'n\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "2 patient file(s) still failed after both patient passes"
+  assert_contains "$out" "retries the 2 failed patient file(s)"
+  assert_contains "$out" "Next: 18-copy-files.sh"
+  [ -e "$WORKDIR/tsrv/logs/import-patients.done" ] || { echo "marker removed"; exit 1; }
+  [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
+}
 test_import_patients_not_confirmed_starts_nothing() { _skip_no_tmux && return 0; _setup17
   _run17 $'n\n'; assert_eq 1 $rc "$out"
   assert_not_contains "$(tmux ls 2>&1 || true)" "import-patients:"
@@ -147,7 +167,9 @@ test_copy_files_not_confirmed_changes_nothing() { _setup17
 
 test_import_patients_restart_after_completed_run() { _skip_no_tmux && return 0; _setup17
   echo old-console > "$WORKDIR/tsrv/logs/import-patients-console.log"; touch "$WORKDIR/tsrv/logs/import-patients.done"; touch "$WORKDIR/release"
-  _run17 $'y\ny\ny\ny\ny\nn\n'; assert_eq 0 $rc "$out"   # ... then, after the wait: flush back to 1, no other pass
+  mkdir -p "$WORKDIR/tsrv/exports/failed"; echo {} > "$WORKDIR/tsrv/exports/failed/x_patient.json"   # a run is offered only when files are left
+  _run17 $'y\ny\ny\ny\ny\nn\n'; assert_eq 0 $rc "$out"   # ... then, after the wait: flush back to 1, nothing left, so done
+  assert_contains "$out" "1 patient file(s) still failed after both patient passes"
   assert_contains "$out" "The import session has ended"
   assert_eq old-console "$(cat "$WORKDIR"/tsrv/logs/import-patients-console.2*.log)"
   assert_contains "$out" "tmux session 'import-patients'"
