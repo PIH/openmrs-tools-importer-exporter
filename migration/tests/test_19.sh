@@ -23,15 +23,18 @@ FAKE
   chmod +x "$WORKDIR/bin/docker"
   cp tests/fixtures/test.env "$WORKDIR/l.env"
   { echo "TARGET_SERVER_DIR=$WORKDIR/tsrv"; echo "TARGET_DOCKER=$WORKDIR/bin/docker"; } >> "$WORKDIR/l.env"
-  export TMUX_TMPDIR="$WORKDIR"
+  export TMUX_TMPDIR="$WORKDIR" MIGRATION_PROGRESS_SECONDS=1   # the wait checks every second
   trap '_cleanup19' EXIT
 }
 _run19() { out=$(printf '%s' "$1" | ./19-verify.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 _wait19() { local i; for i in $(seq 1 100); do tmux_running tgt verify || return 0; sleep 0.2; done; echo "session did not end"; exit 1; }
 
-test_verify_runs_all_verifiers_in_order_with_semicolons() { _skip_no_tmux && return 0; _setup19
+test_verify_runs_all_verifiers_in_order_with_semicolons() { _skip_no_tmux && return 0; _setup19; _counts19
   touch "$WORKDIR/release"
-  _run19 $'y\n'; assert_eq 0 $rc "$out"
+  _run19 $'y\nn\n'; assert_eq 0 $rc "$out"   # y: start; then it waits, prints the summary, n: no second run
+  assert_contains "$out" "this script waits, with progress every 60 s"
+  assert_contains "$out" "The verification has ended. Running this script again for the summary"
+  assert_contains "$out" "The verification has finished. Summary:"; assert_contains "$out" "Next: 20-rebuild-index.sh"
   assert_contains "$out" "tmux session 'verify'"
   assert_contains "$out" "node verifyPatients.js; "; assert_contains "$out" "node verifyComplexObs.js"
   _wait19
@@ -43,7 +46,7 @@ test_verify_runs_all_verifiers_in_order_with_semicolons() { _skip_no_tmux && ret
 test_verify_earlier_imports_rerun_verify_users_with_their_settings() { _skip_no_tmux && return 0; _setup19
   echo "EARLIER_IMPORTS='$WORKDIR/tsrv/old/one|$WORKDIR/tsrv/old/one-users.txt|aaaa;$WORKDIR/tsrv/old/two|$WORKDIR/tsrv/old/two-users.txt|bbbb'" >> "$WORKDIR/l.env"
   touch "$WORKDIR/release"
-  _run19 $'y\n'; assert_eq 0 $rc "$out"; _wait19
+  _counts19; _run19 $'y\nn\n'; assert_eq 0 $rc "$out"; _wait19
   assert_eq "verifyPatients.js verifyRelationships.js verifyUsers.js verifyComplexObs.js verifyUsers.js verifyUsers.js" "$(sed 's/.* node //' "$WORKDIR/docker.calls" | tr '\n' ' ' | sed 's/ $//')"
   local calls; calls=$(cat "$WORKDIR/docker.calls")
   assert_contains "$calls" "-e TARGET_DIR=$WORKDIR/tsrv/old/one -e EXPORT_USER_MAPPINGS_FILE=$WORKDIR/tsrv/old/one-users.txt -e OPENMRS_SOURCE_FACILITY_UUID=aaaa --network host"
@@ -55,12 +58,28 @@ test_verify_earlier_import_outside_server_dir_refused() { _skip_no_tmux && retur
   assert_contains "$out" "/elsewhere/users.txt"; assert_contains "$out" "not under TARGET_SERVER_DIR"
   assert_not_contains "$(tmux ls 2>&1 || true)" "verify:"; [ ! -s "$WORKDIR/docker.calls" ] || { echo "something started"; exit 1; }
 }
-test_verify_running_shows_progress_only() { _skip_no_tmux && return 0; _setup19
-  tmux new-session -d -s verify "sleep 30"
-  echo "[t] INFO: something" > "$WORKDIR/tsrv/logs/verify-console.log"
-  _run19 ""; assert_eq 0 $rc "$out"
-  assert_contains "$out" "something"; assert_not_contains "$out" "Proceed?"; assert_not_contains "$out" "Next:"
+test_verify_running_waits_with_progress_then_summary() { _skip_no_tmux && return 0; _setup19; _counts19
+  tmux new-session -d -s verify "sleep 3"; touch "$WORKDIR/tsrv/logs/verify.done"
+  local e="$WORKDIR/tsrv/exports"; mkdir -p "$e/verified" "$e/failed_verification" "$e/successful"
+  touch "$e/verified/a_patient.json" "$e/verified/b_patient.json" "$e/failed_verification/c_patient.json" "$e/successful/d_patient.json"
+  printf '%s\n' "[t] INFO: something" "[t] ERROR: ❌ Failed to verify or process patient x:" > "$WORKDIR/tsrv/logs/verify-console.log"
+  _run19 $'n\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "running now: verifyPatients"
+  assert_contains "$out" "patients verified, no differences: 2"; assert_contains "$out" "patients with differences: 1"
+  assert_contains "$out" "patients not verified yet: 1 (of 4)"; assert_contains "$out" "could not be checked (errors in the console log): 1"
+  assert_contains "$out" "something"
+  assert_contains "$out" "Nothing started. Waiting for it to end"
+  assert_contains "$out" "... verifyPatients: 3 of 4 patients checked (2 without differences, 1 with differences, 1 errors) after"
+  assert_contains "$out" "The verification has finished. Summary:"; assert_contains "$out" "Next: 20-rebuild-index.sh"
   [ ! -s "$WORKDIR/docker.calls" ] || { echo "something started"; exit 1; }
+}
+# The stage comes from the console log's end-of-verifier lines; a missing console log means verifyPatients.
+test_verify_progress_names_the_running_verifier() { _skip_no_tmux && return 0; _setup19; _counts19
+  tmux new-session -d -s verify "sleep 2"; touch "$WORKDIR/tsrv/logs/verify.done"
+  printf '%s\n' "[t] INFO: 🎉 All patients processed for verification." "[t] INFO: 🎉 All relationships processed for verification." > "$WORKDIR/tsrv/logs/verify-console.log"
+  _run19 $'n\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "running now: verifyUsers"
+  assert_contains "$out" "... verifyUsers (patients: 0 without differences, 0 with differences, 0 not verified) after"
 }
 test_verify_not_confirmed_starts_nothing() { _skip_no_tmux && return 0; _setup19
   _run19 $'n\n'; assert_eq 1 $rc "$out"
@@ -85,9 +104,10 @@ test_verify_prints_csv_row_counts() { _skip_no_tmux && return 0; _setup19
   assert_contains "$out" "Next: 20-rebuild-index.sh"
 }
 
-_finished19() { local l="$WORKDIR/tsrv/logs"; touch "$l/verify.done"; echo "[t] INFO: ok" > "$l/verify-console.log"
-  printf 'PATIENTS                  = 5\n' > "$WORKDIR/counts/source-before.txt"; printf 'PATIENTS                  = 1\n' > "$WORKDIR/counts/target-before.txt"
+# The counts step 13 saves before the export (the summary needs them).
+_counts19() { printf 'PATIENTS                  = 5\n' > "$WORKDIR/counts/source-before.txt"; printf 'PATIENTS                  = 1\n' > "$WORKDIR/counts/target-before.txt"
   printf 'users\t99\n' > "$WORKDIR/counts/target-tables-before.txt"; }
+_finished19() { local l="$WORKDIR/tsrv/logs"; touch "$l/verify.done"; echo "[t] INFO: ok" > "$l/verify-console.log"; _counts19; }
 test_verify_prints_verified_failed_not_verified_counts() { _skip_no_tmux && return 0; _setup19; _finished19
   local e="$WORKDIR/tsrv/exports"; mkdir -p "$e/verified" "$e/failed_verification" "$e/successful"
   touch "$e/verified/a_patient.json" "$e/verified/b_patient.json" "$e/verified/c_patient.json" "$e/verified/notes.txt" "$e/failed_verification/d_patient.json" "$e/successful/e_patient.json" "$e/successful/f_patient.json"
