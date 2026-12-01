@@ -12,6 +12,7 @@ import Constants from "./utils/constants.js";
 import * as voidedDispenseOrders from "./services/voidedDispenseOrders.js";
 import * as sourceDataFixes from "./services/sourceDataFixes.js";
 import * as visitsBeforeBirthdate from "./services/visitsBeforeBirthdate.js";
+import { removeImportAddedHealthCenter } from "./services/healthCenterAttribute.js";
 
 const USER_MAPPINGS_FILE_PATH = config.EXPORT_USER_MAPPINGS_FILE ? path.join(config.EXPORT_USER_MAPPINGS_FILE) : undefined;
 const userMappings = USER_MAPPINGS_FILE_PATH ? loadMappingFile(USER_MAPPINGS_FILE_PATH) : [];
@@ -78,14 +79,6 @@ async function verifyPatients() {
           // Fetch remote patient record
           const patientRecord = await exportPatient(uuid, 'TARGET');
 
-          // Remove the Health Center attribute — it's added programmatically during import
-          // and is not present in the original exported JSON files
-          if (config.OPENMRS_HEALTH_CENTER_ATTRIBUTE_UUID && patientRecord.patient?.person?.attributes) {
-            patientRecord.patient.person.attributes = patientRecord.patient.person.attributes.filter(
-              attr => attr.attributeType?.uuid !== config.OPENMRS_HEALTH_CENTER_ATTRIBUTE_UUID
-            );
-          }
-
           // Compare with file contents
           const patientFilePath = path.join(SUCCESS_DIR, `${uuid}_patient.json`);
           const fileExists = await fs
@@ -101,6 +94,10 @@ async function verifyPatients() {
           const fileContents = await fs.readFile(patientFilePath, 'utf-8');
           const allMappings = Object.assign({}, providerMappings, userMappings, patientIdentifiersMappings, workflowStateMappings, conceptNameMappings);
           let parsedFileContents = JSON.parse(replaceMappings(fileContents, allMappings));
+
+          // The importer adds a Health Center attribute only when the export file has none: ignore it only then.
+          // An attribute that was already in the export file is compared like any other.
+          removeImportAddedHealthCenter(patientRecord, parsedFileContents, config.OPENMRS_HEALTH_CENTER_ATTRIBUTE_UUID);
 
           // confirm Haiti time zone times from 2016 to Eastern
           if (config.CONVERT_HAITI_2016_DATES_DURING_VERIFICATION) {
