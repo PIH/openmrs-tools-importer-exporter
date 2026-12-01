@@ -5,12 +5,40 @@
 //   address preferred (PatientServiceImpl.setPreferredPatientAddress). So an export with no preferred address comes back
 //   from the target with one. The address representation has no uuid, so this applies only when no export address is
 //   preferred and exactly one target address is: the target's addresses are then given the export's "not preferred".
+// - Patient dateCreated: some exports have a patient record dated before its person record. The importer sends the
+//   person's dateCreated with the patient (importerService.js, personDateCreated), and the target's patient comes back
+//   with the person's dateCreated. When the export's patient is dated before its person and the target's patient
+//   dateCreated is the export's person dateCreated (within the audit-date tolerance), the export's value is put back.
 // - Obs location: when an obs is added to an encounter, core gives an obs without a location the encounter's location,
 //   group members included (Encounter.addObs). For an obs (matched by uuid) with no location in the export whose target
 //   location is its encounter's location, the target's location is removed.
 
+import { AUDIT_DATE_TOLERANCE_MS } from "../utils/utils.js";
+
+let patientDatesCreated = 0;
 let preferredAddresses = 0;
 let obsLocations = 0;
+
+export function patientDateCreatedCount() {
+  return patientDatesCreated;
+}
+
+/** Call on the target record and the file contents before verification compares them. Changes targetRecord. */
+export function normalizePatientDateCreatedForVerification(targetRecord, fileRecord) {
+  const target = targetRecord?.patient;
+  const filePatient = Date.parse(fileRecord?.patient?.dateCreated ?? '');
+  const filePerson = Date.parse(fileRecord?.patient?.person?.dateCreated ?? '');
+  const targetPatient = Date.parse(target?.dateCreated ?? '');
+  if ([filePatient, filePerson, targetPatient].some(Number.isNaN) || !(filePatient < filePerson)) {
+    return 0;
+  }
+  if (Math.abs(targetPatient - filePerson) > AUDIT_DATE_TOLERANCE_MS) {
+    return 0;
+  }
+  target.dateCreated = fileRecord.patient.dateCreated;
+  patientDatesCreated++;
+  return 1;
+}
 
 export function preferredAddressCount() {
   return preferredAddresses;

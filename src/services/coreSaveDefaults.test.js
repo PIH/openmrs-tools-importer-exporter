@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   normalizePreferredAddressForVerification,
   normalizeObsLocationForVerification,
+  normalizePatientDateCreatedForVerification,
   preferredAddressCount,
   obsLocationCount,
 } from './coreSaveDefaults.js';
@@ -74,4 +75,40 @@ test('counts add up, and records without addresses or encounters are fine', () =
   normalizeObsLocationForVerification({ encounters: [encounter('l', obs('x', 'l'))] }, { encounters: [encounter('l', obs('x'))] });
   assert.equal(preferredAddressCount(), a + 1);
   assert.equal(obsLocationCount(), o + 1);
+});
+
+// Patient dateCreated (made-up dates, in the REST format).
+const dated = (patientCreated, personCreated) => ({ patient: { dateCreated: patientCreated, person: { dateCreated: personCreated } } });
+
+test("a patient dated before its person, given the person's dateCreated on the target, is treated as equal", () => {
+  const file = dated('2020-01-01T10:00:00.000+0000', '2020-01-01T10:02:00.000+0000');
+  const target = dated('2020-01-01T10:02:00.000+0000', '2020-01-01T10:02:00.000+0000');
+  assert.equal(normalizePatientDateCreatedForVerification(target, file), 1);
+  assert.deepEqual(target, file);
+});
+
+test('within the one-second audit-date tolerance of the person date it still applies', () => {
+  const file = dated('2020-01-01T10:00:00.000+0000', '2020-01-01T10:02:00.000+0000');
+  const target = dated('2020-01-01T10:02:00.900+0000', '2020-01-01T10:02:00.000+0000');
+  assert.equal(normalizePatientDateCreatedForVerification(target, file), 1);
+  assert.equal(target.patient.dateCreated, file.patient.dateCreated);
+});
+
+test('any other target patient dateCreated still differs', () => {
+  const file = dated('2020-01-01T10:00:00.000+0000', '2020-01-01T10:02:00.000+0000');
+  const target = dated('2020-01-01T11:00:00.000+0000', '2020-01-01T10:02:00.000+0000');
+  assert.equal(normalizePatientDateCreatedForVerification(target, file), 0);
+  assert.notDeepEqual(target, file);
+});
+
+test('a patient not dated before its person is compared as usual', () => {
+  const file = dated('2020-01-01T10:05:00.000+0000', '2020-01-01T10:02:00.000+0000');
+  const target = dated('2020-01-01T10:02:00.000+0000', '2020-01-01T10:02:00.000+0000');
+  assert.equal(normalizePatientDateCreatedForVerification(target, file), 0);
+  assert.notDeepEqual(target, file);
+});
+
+test('missing or unparseable dates change nothing', () => {
+  assert.equal(normalizePatientDateCreatedForVerification({}, {}), 0);
+  assert.equal(normalizePatientDateCreatedForVerification(dated('x', 'y'), dated('2020-01-01T10:00:00.000+0000', 'z')), 0);
 });

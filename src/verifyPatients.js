@@ -119,7 +119,9 @@ async function verifyPatients() {
           // Visits open in the export that the target's stale-visit task closed after the import (as the daemon user)
           visitsClosedOnTarget.normalizeForVerification(patientRecord, parsedFileContents);
 
-          // Values core fills in on save that the export doesn't have: a preferred address, the obs location
+          // Values the target fills in on save that the export doesn't have: a preferred address, the obs location,
+          // the person's dateCreated on a patient dated before its person
+          coreSaveDefaults.normalizePatientDateCreatedForVerification(patientRecord, parsedFileContents);
           coreSaveDefaults.normalizePreferredAddressForVerification(patientRecord, parsedFileContents);
           coreSaveDefaults.normalizeObsLocationForVerification(patientRecord, parsedFileContents);
 
@@ -179,6 +181,7 @@ async function verifyPatients() {
     logger.info(`Patients imported with visits before their birthdate, audit fields of the patient not compared (HAI-1311): ${visitsBeforeBirthdate.normalizedCount()}`);
     logger.info(`dateCreated/dateChanged within a second of the source, treated as equal: ${auditDatesWithinToleranceCount()}`);
     logger.info(`Visits open in the export and closed on the target by the daemon user (its stale-visit task), treated as equal: ${visitsClosedOnTarget.normalizedCount()}`);
+    logger.info(`Patients dated before their person whose target dateCreated is the person's, treated as equal: ${coreSaveDefaults.patientDateCreatedCount()}`);
     logger.info(`Patients with no preferred address in the export whose address core made preferred, treated as equal: ${coreSaveDefaults.preferredAddressCount()}`);
     logger.info(`Obs with no location in the export given the encounter's location by core, treated as equal: ${coreSaveDefaults.obsLocationCount()}`);
     logger.info(`Obs text with one level of HTML encoding removed on the target, treated as equal (UHM-9691): ${sourceDataFixes.encodedTextNormalizedCount()}`);
