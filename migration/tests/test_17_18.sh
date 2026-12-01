@@ -1,4 +1,4 @@
-# Tests for 17-import-patients and 18-copy-files (HAI-1309). Fake docker for the node runs (private
+# Tests for 17-import-patients-and-relationships and 18-copy-files (HAI-1309). Fake docker for the node runs (private
 # tmux server); real python3 with the real tools/*.py for the file copy.
 
 _have_tmux() { command -v tmux >/dev/null 2>&1; }
@@ -36,30 +36,34 @@ FAKE
     echo "SOURCE_DATA_DIR=$WORKDIR/sdata"; echo "TARGET_DATA_DIR=$WORKDIR/tdata"
     echo "COPY_DIRS=\"complex_obs storage person_images\""
     echo "TARGET_FILE_OWNER=$(id -un):$(id -gn)"; } >> "$WORKDIR/l.env"
-  export TMUX_TMPDIR="$WORKDIR"
+  export TMUX_TMPDIR="$WORKDIR" MIGRATION_PROGRESS_SECONDS=1   # the wait checks every second
   trap '_cleanup17' EXIT
 }
-_run17() { out=$(printf '%s' "$1" | ./17-import-patients.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
+_run17() { out=$(printf '%s' "$1" | ./17-import-patients-and-relationships.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 _run18() { out=$(printf '%s' "$1" | ./18-copy-files.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 _wait17() { local i; for i in $(seq 1 100); do tmux_running tgt import-patients || return 0; sleep 0.2; done; echo "session did not end"; exit 1; }
 
 test_failure_classes_extracted() { _skip_no_tmux && return 0; _setup17
-  tmux new-session -d -s import-patients "sleep 30"
+  tmux new-session -d -s import-patients "sleep 2"; touch "$WORKDIR/tsrv/logs/import-patients.done"
   cat > "$WORKDIR/tsrv/logs/app.log" <<'LOG'
 [t] error: Error processing file x: DrugOrder.quantity is required
 [t] error: Error processing file y: DrugOrder.quantity is required
 [t] error: Obs.value bad
 [t] error: request failed with status code 400
 LOG
-  _run17 ""; assert_eq 0 $rc "$out"
+  _run17 ""; assert_eq 0 $rc "$out"   # waits for the session, then the summary; no to another pass
   assert_contains "$out" "2 DrugOrder.quantity"; assert_contains "$out" "1 Obs.value"; assert_contains "$out" "1 status code 400"
 }
-test_import_patients_running_shows_progress_only() { _skip_no_tmux && return 0; _setup17
-  tmux new-session -d -s import-patients "sleep 30"
-  printf '%s\n' "[t] INFO: Starting import of 10 patient files" "[t] INFO: Successfully processed patient from file a" "[t] INFO: Successfully processed patient from file b" "[t] INFO: File c moved to /x/failed due to errors." "[t] INFO: Progress: 3/10 patients in 1s" > "$WORKDIR/tsrv/logs/import-patients-console.log"
+# Run again while it runs (e.g. after the laptop slept, or Ctrl-C): progress, then it waits on and ends with the summary.
+test_import_patients_running_waits_with_progress_then_summary() { _skip_no_tmux && return 0; _setup17
+  tmux new-session -d -s import-patients "sleep 3"; touch "$WORKDIR/tsrv/logs/import-patients.done"
+  printf '%s\n' "[t] INFO: Starting import of 10 patient files" "[t] INFO: Successfully processed patient from file a" "[t] INFO: Successfully processed patient from file b" "[t] INFO: File c moved to /x/failed due to errors." "[t] INFO: Progress: 3/10 patients in 1s (3.00 patients/s)." > "$WORKDIR/tsrv/logs/import-patients-console.log"
   _run17 ""; assert_eq 0 $rc "$out"
   assert_contains "$out" "successful: 2"; assert_contains "$out" "failed: 1"; assert_contains "$out" "left: 7"
-  assert_not_contains "$out" "Proceed?"; assert_not_contains "$out" "Next:"
+  assert_contains "$out" "Nothing started. Waiting for it to end"
+  assert_contains "$out" "... patient pass 1: 3 of 10 processed (2 successful, 1 failed), 3.00 patients/s after"
+  assert_contains "$out" "The patient import has finished"; assert_contains "$out" "Next: 18-copy-files.sh"
+  [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
 }
 test_import_patients_refuses_while_import_users_runs() { _skip_no_tmux && return 0; _setup17
   tmux new-session -d -s import-users "sleep 30"
@@ -69,7 +73,7 @@ test_import_patients_refuses_while_import_users_runs() { _skip_no_tmux && return
 test_import_patients_refuses_while_providers_wait() { _skip_no_tmux && return 0; _setup17
   mkdir -p "$WORKDIR/tsrv/exports"; echo {} > "$WORKDIR/tsrv/exports/v1_provider.json"
   _run17 $'y\n'; assert_eq 1 $rc "$out"
-  assert_contains "$out" "1 provider file(s) are still waiting"; assert_contains "$out" "Run 15-import-users.sh"
+  assert_contains "$out" "1 provider file(s) are still waiting"; assert_contains "$out" "Run 15-import-users-and-providers.sh"
   assert_not_contains "$out" "Proceed?"; [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
 }
 test_import_patients_asks_when_providers_failed() { _skip_no_tmux && return 0; _setup17
@@ -143,8 +147,8 @@ test_copy_files_not_confirmed_changes_nothing() { _setup17
 
 test_import_patients_restart_after_completed_run() { _skip_no_tmux && return 0; _setup17
   echo old-console > "$WORKDIR/tsrv/logs/import-patients-console.log"; touch "$WORKDIR/tsrv/logs/import-patients.done"; touch "$WORKDIR/release"
-  _run17 $'y\ny\ny\ny\n'; assert_eq 0 $rc "$out"
-  [ ! -e "$WORKDIR/tsrv/logs/import-patients.done" ] || { echo "marker not cleared"; exit 1; }
+  _run17 $'y\ny\ny\ny\ny\nn\n'; assert_eq 0 $rc "$out"   # ... then, after the wait: flush back to 1, no other pass
+  assert_contains "$out" "The import session has ended"
   assert_eq old-console "$(cat "$WORKDIR"/tsrv/logs/import-patients-console.2*.log)"
   assert_contains "$out" "tmux session 'import-patients'"
   _wait17; assert_contains "$(cat "$WORKDIR/tsrv/logs/import-patients-console.log")" "Starting import of 3"
@@ -161,7 +165,7 @@ test_import_patients_decline_restart_changes_nothing() { _skip_no_tmux && return
 }
 test_import_patients_ended_early_offers_restart() { _skip_no_tmux && return 0; _setup17
   echo "docker: failed to start" > "$WORKDIR/tsrv/logs/import-patients-console.log"; touch "$WORKDIR/release"
-  _run17 $'y\ny\ny\ny\n'; assert_eq 0 $rc "$out"
+  _run17 $'y\ny\ny\ny\ny\nn\n'; assert_eq 0 $rc "$out"
   assert_contains "$out" "did not finish"
   assert_eq "docker: failed to start" "$(cat "$WORKDIR"/tsrv/logs/import-patients-console.2*.log)"
   assert_contains "$out" "tmux session 'import-patients'"

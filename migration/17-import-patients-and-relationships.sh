@@ -1,19 +1,21 @@
 #!/usr/bin/env bash
 # Step 17: import patients (two passes) and relationships on the target server (HAI-1309).
-#   17-import-patients.sh [settings-file]
+#   17-import-patients-and-relationships.sh [settings-file]
 # Needs the providers imported (15 does that, after the users): it refuses while provider files wait in exports/, and
 # asks first when some failed. Starts importPatients.js, importPatients.js (the second pass retries what failed in
 # the first) and importRelationships.js, one after the other, in one docker container run each, in tmux session
 # "import-patients" on the target, with the console output copied to
-# <TARGET_SERVER_DIR>/logs/import-patients-console.log. It does not wait: run it again to see progress
-# (successful/failed/left of the current patient pass, and the failure classes in the importer's app.log).
-# Run it once more after the import ended: it sets innodb_flush_log_at_trx_commit back to 1 and offers to start another
-# pass (it moves the previous console log aside). The failed patient files are moved back between the two patient passes.
+# <TARGET_SERVER_DIR>/logs/import-patients-console.log. It waits for the session to end, with a progress line every
+# 60 s; Ctrl-C (e.g. before hibernating the laptop) and a lost connection leave the import running. Run it again while
+# the session runs: it shows progress (successful/failed/left of the current patient pass, and the failure classes in the
+# importer's app.log) and waits on. Once the session has ended, it sets innodb_flush_log_at_trx_commit back to 1 and
+# offers to start another pass (it moves the previous console log aside). The failed patient files are moved back between the two patient passes.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
-load_settings "${1:-}"
+settings_arg=${1:-}
+load_settings "$settings_arg"
 step_header 17 "import patients and relationships on the target server"
 require_settings TARGET_SERVER_DIR NODE_IMAGE TARGET_DOCKER TARGET_DB TARGET_MYSQL_CONTAINER
 
@@ -41,33 +43,36 @@ show_progress() {
   run_on tgt "tail -n 3 $q_console 2>/dev/null; true"
 }
 
+# One line: the current stage and, for a patient pass, its counts from the console log (as show_progress reads them)
+# and the importer's last rate.
+progress17() {
+  local line
+  line=$(run_on tgt "awk '/Starting import of [0-9]+ patient files/ { n = \$0; sub(/.*Starting import of /, \"\", n); sub(/ patient files.*/, \"\", n); total = n; ok = 0; failed = 0; pass++; rate = \"\" } /Successfully processed patient from file/ { ok++ } /moved to .* due to errors/ { failed++ } /patients\\/s\\)/ { r = \$0; sub(/.*\\(/, \"\", r); sub(/\\).*/, \"\", r); rate = r } END { if (pass) printf \"patient pass %d: %d of %d processed (%d successful, %d failed)%s%s\", pass, ok + failed, total, ok, failed, (rate == \"\" ? \"\" : \", \" rate), (pass == 2 && ok + failed >= total ? \"; now the relationships\" : \"\") }' $q_console 2>/dev/null; true" 2>/dev/null) || return 0
+  echo "  ... ${line:-starting} after $1 s"
+}
+# Waits for the session to end (progress every 60 s; a lost connection is retried), then runs this script again: with
+# the session ended it prints the summary, sets flush back to 1 and offers another pass.
+wait_for_patients() {
+  wait_for_session tgt import-patients 60 progress17 || exit $?
+  echo
+  echo "The import session has ended. Running this script again for the summary:"
+  exec "$here/17-import-patients-and-relationships.sh" "$settings_arg"
+}
+
 if tmux_running tgt import-patients; then
   echo "The patient import is running (tmux session 'import-patients' on the target server; attach with: tmux attach -t import-patients)."
   show_progress
   echo
-  echo "Nothing started. Run this script again to see progress."
-  exit 0
+  echo "Nothing started. Waiting for it to end, with progress every 60 s (Ctrl-C is safe: the import keeps running)."
+  wait_for_patients
 fi
 
 if tmux_running tgt import-users; then
-  echo "The user import is still running (tmux session 'import-users' on the target server). Wait for it to end (15-import-users.sh shows progress)." >&2
+  echo "The user import is still running (tmux session 'import-users' on the target server). Wait for it to end (15-import-users-and-providers.sh shows progress)." >&2
   exit 1
 fi
 refuse_while_running tgt "the verification must not run during the import (19-verify.sh shows its progress)" verify
 
-# Patients' encounters point at providers: 15 imports them (after the users). Not yet run, or stopped early: refuse.
-q_exp=$(printf '%q' "$TARGET_SERVER_DIR/exports")
-read -r prov_waiting prov_failed <<<"$(run_on tgt "cd $q_exp 2>/dev/null || { echo 0 0; exit 0; }; echo \"\$(find . -maxdepth 1 -type f -name '*_provider.json' | wc -l | tr -d ' ') \$(find failed -maxdepth 1 -type f -name '*_provider.json' 2>/dev/null | wc -l | tr -d ' ')\"")"
-if [ "${prov_waiting:-0}" -gt 0 ]; then
-  echo "$prov_waiting provider file(s) are still waiting in $TARGET_SERVER_DIR/exports: the providers are not imported yet." >&2
-  echo "Run 15-import-users.sh (it imports the users, then the providers) until it says all providers are imported. Nothing started." >&2
-  exit 1
-fi
-if [ "${prov_failed:-0}" -gt 0 ]; then
-  echo "WARNING: $prov_failed provider(s) failed to import (exports/failed/*_provider.json; 15-import-users.sh says what to do)."
-  echo "Encounters of those providers will fail or lose their provider."
-  confirm "start the patient import anyway"
-fi
 
 # Start another pass (or the first one): called after the previous run's marker/console log were handled.
 restart_needed=0
@@ -94,6 +99,20 @@ elif run_on tgt "[ -s $q_console ]"; then
   confirm "start another import pass (the console log is moved aside)"
   restart_needed=1
 fi
+# Patients' encounters point at providers: 15 imports them (after the users). Not yet run, or stopped early: refuse.
+q_exp=$(printf '%q' "$TARGET_SERVER_DIR/exports")
+read -r prov_waiting prov_failed <<<"$(run_on tgt "cd $q_exp 2>/dev/null || { echo 0 0; exit 0; }; echo \"\$(find . -maxdepth 1 -type f -name '*_provider.json' | wc -l | tr -d ' ') \$(find failed -maxdepth 1 -type f -name '*_provider.json' 2>/dev/null | wc -l | tr -d ' ')\"")"
+if [ "${prov_waiting:-0}" -gt 0 ]; then
+  echo "$prov_waiting provider file(s) are still waiting in $TARGET_SERVER_DIR/exports: the providers are not imported yet." >&2
+  echo "Run 15-import-users-and-providers.sh (it imports the users, then the providers) until it says all providers are imported. Nothing started." >&2
+  exit 1
+fi
+if [ "${prov_failed:-0}" -gt 0 ]; then
+  echo "WARNING: $prov_failed provider(s) failed to import (exports/failed/*_provider.json; 15-import-users-and-providers.sh says what to do)."
+  echo "Encounters of those providers will fail or lose their provider."
+  confirm "start the patient import anyway"
+fi
+
 if [ "$restart_needed" = 1 ]; then
   tgt_work_write "rm -f $q_done && { [ ! -f $q_console ] || mv $q_console $q_logs/import-patients-console.\$(date +%Y%m%d-%H%M%S).log; }"
   # The restarted run needs the faster setting again.
@@ -109,4 +128,6 @@ retry_prep="{ mkdir -p $q_pass1; cp $q_exp/failed/*_patient.json $q_pass1/ 2>/de
 chain="$(node_cmd importPatients) && $retry_prep && $(node_cmd importPatients) && $(node_cmd importRelationships)"
 start_in_tmux tgt import-patients cmd "mkdir -p $q_logs && rm -f $q_done && { $chain && touch $q_done; } 2>&1 | tee -a $q_console"
 
-echo "Started (it takes a long time; Ctrl-C is not needed, nothing waits). Run this script again to see progress, and once more after it ended."
+echo "Started. It takes hours; this script waits, with progress every 60 s. Ctrl-C is safe, and so is a lost connection"
+echo "or the laptop sleeping: the import keeps running in tmux on the target. Run this script again to see progress."
+wait_for_patients

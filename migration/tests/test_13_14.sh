@@ -216,7 +216,7 @@ test_copy_exports_counts_match() { _setup14
   assert_contains "$out" "tar c -C $WORKDIR/srv exports"
   assert_contains "$out" "mkdir -p $WORKDIR/tsrv && tar xv -C $WORKDIR/tsrv"
   assert_contains "$out" "Copying 5 files"; assert_contains "$out" "copied 5 of 5 files (100%)"; assert_not_contains "$out" "exports/u1_user.json"
-  assert_contains "$out" "File counts match"; assert_contains "$out" "Next: 15-import-users.sh"
+  assert_contains "$out" "File counts match"; assert_contains "$out" "Next: 15-import-users-and-providers.sh"
 }
 test_copy_exports_progress_every_5_percent() { _setup14
   local i; for i in $(seq 1 35); do echo x > "$WORKDIR/srv/exports/q${i}_patient.json"; done   # 40 files: step 2
