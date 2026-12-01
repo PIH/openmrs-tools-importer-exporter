@@ -58,7 +58,7 @@ test_import_users_saves_uuid_list_and_runs_node() { _skip_no_tmux && return 0; _
   assert_contains "$(cat "$WORKDIR/docker.calls")" "run --rm --user $(id -u):$(id -g) -e HOME=/tmp --network host"
   assert_contains "$(cat "$WORKDIR/tsrv/logs/import-users-console.log")" "All files processed"
   assert_contains "$out" "All 1 exported users are imported: 1 created, 0 mapped to existing target users, none failed."
-  assert_contains "$out" "Next: 16-copy-password-hashes.sh"; assert_contains "$out" "before anyone can log in"
+  assert_contains "$out" "Next: 16-copy-password-hashes.sh"; assert_not_contains "$out" "Run 16 right away"
   assert_not_contains "$out" "NOT ALL USERS"
 }
 test_import_users_shows_progress_while_waiting() { _skip_no_tmux && return 0; _setup15
