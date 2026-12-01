@@ -44,7 +44,24 @@ counts="$WORKDIR/counts"
 # Row counts (header excluded) of the report files in the target logs; "absent" when there is none.
 csv_row_counts() {
   local patterns="source-data-fixes*.csv source-data-review*.csv visits-before-birthdate*.csv invalid-identifiers*.csv verify-users*.csv complex-obs-missing*.csv verify-failures*.csv"
-  run_on tgt "cd $q_logs 2>/dev/null || { echo 'no logs directory: $TARGET_SERVER_DIR/logs'; exit 0; }; for p in $patterns; do found=0; for f in \$p; do [ -f \"\$f\" ] || continue; found=1; echo \"\$f: \$(( \$(wc -l < \"\$f\") - 1 )) rows\"; done; [ \$found = 1 ] || echo \"\$p: absent\"; done"
+  run_on tgt "cd $q_logs 2>/dev/null || { echo 'no logs directory: $TARGET_SERVER_DIR/logs'; exit 0; }; for p in $patterns; do found=0; for f in \$p; do [ -f \"\$f\" ] || continue; found=1; echo \"\$f: \$(( \$(wc -l < \"\$f\") - 1 )) rows\"; done; [ \$found = 1 ] || echo \"\$p: absent\"; done" | absent_reasons
+}
+
+# Says why a report file is absent: most are written elsewhere, or only when there is something to report.
+absent_reasons() {
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      source-data-fixes\*.csv:\ absent|source-data-review\*.csv:\ absent)
+        echo "$line (written on the source server by the export, not here; step 24 copies it into source-logs/)" ;;
+      visits-before-birthdate\*.csv:\ absent) echo "$line (none: written only when a patient has visits before their birthdate)" ;;
+      invalid-identifiers\*.csv:\ absent) echo "$line (none: written only when the import had to change an identifier)" ;;
+      verify-users\*.csv:\ absent) echo "$line (none: written only when a user has a problem)" ;;
+      verify-failures\*.csv:\ absent) echo "$line (none: written only when a patient fails verification)" ;;
+      complex-obs-missing\*.csv:\ absent) echo "$line (verifyComplexObs did not run: it always writes this file, header only when nothing is missing)" ;;
+      *) echo "$line" ;;
+    esac
+  done
 }
 
 # Put the site name on the CSV reports in the target logs (idempotent); asks only when there is something to rename.
