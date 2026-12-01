@@ -182,7 +182,8 @@ test_export_renames_csvs_with_site_idempotent() { _skip_no_tmux && return 0; _se
   local l="$WORKDIR/srv/logs"
   [ -f "$l/source-data-review-TestSource.csv" ] && [ -f "$l/source-data-fixes-TestSource.csv" ] || { echo "not renamed: $(ls "$l")"; exit 1; }
   [ ! -e "$l/source-data-review.csv" ] || { echo "old name left"; exit 1; }
-  assert_contains "$out" "source-data-review.csv"
+  assert_contains "$out" "source-data-review.csv -> source-data-review-TestSource.csv"
+  assert_contains "$out" "it does not re-run the export"
   _run13 $'x\n'; assert_eq 1 $rc "$out"   # nothing to rename: no confirmation asked, the answer goes to the r/c prompt
   assert_not_contains "$out" "Proceed?"
   assert_eq "" "$(ls "$l" | grep 'TestSource-TestSource' || true)"
