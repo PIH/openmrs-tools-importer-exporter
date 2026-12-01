@@ -109,7 +109,7 @@ echo
 read -r n_ok n_failed n_mapped n_waiting <<<"$(result_counts)"
 if [ "$n_failed" -eq 0 ] && [ "$n_waiting" -eq 0 ]; then
   echo "All $((n_ok + n_mapped)) exported users are imported: $n_ok created, $n_mapped mapped to existing target users, none failed."
-  next_step "16-copy-password-hashes.sh" "nothing failed or is waiting (above). Run 16 right away, before anyone can log in"
+  next_step "16-copy-password-hashes.sh" "nothing failed or is waiting (above)"
   exit 0
 fi
 echo "NOT ALL USERS ARE IMPORTED: $n_failed failed, $n_waiting still waiting."
