@@ -151,7 +151,7 @@ Run these after both servers are locked, so users and concepts added on the day 
 
 ### Import
 
-**15 `15-import-users.sh`** Saves the uuids of the target's existing users (needed by 16), sets `innodb_flush_log_at_trx_commit = 2` on the target for the import [27], and runs importUsers in tmux session `import-users` on the target. [28] Waits for the end and prints a summary.
+**15 `15-import-users.sh`** Saves the uuids of the target's existing users (needed by 16), sets `innodb_flush_log_at_trx_commit = 2` on the target for the import [27], and runs importUsers in tmux session `import-users` on the target. [28] Waits for the end and prints a summary that says whether every user was imported, or what to do about those that failed or are still waiting.
 - Check: look at the failed count. Run it again until no new users are created [28].
 - **Run 16 right after 15.** Until 16 has run, imported users have random passwords.
 
@@ -207,7 +207,7 @@ Safe to run again: 00, 01, 02, 09, 10, 11 (read-only, or they only rewrite their
 Long runs show progress when run again:
 
 - **13 export:** while the session is running, it starts nothing and prints the last summary lines and the number of exported files per type. After it ended, it offers to retry the failures only (already exported files are skipped), or to clear everything and start over.
-- **15 import users:** while running, shows progress. After it ended, run it again until no new users are created.
+- **15 import users:** while running, shows progress. At the end it says whether every user was imported (created or mapped). If some failed, fix the cause, move their files from `exports/failed` back to `exports/` and run it again; if some are still waiting, run it again.
 - **17 import patients:** while running, shows successful, failed and left for the current pass, and the failure classes. After it ended, it resets flush to 1 and offers another pass. Failed patient files are moved back between the passes.
 - **19 verify:** while running, shows progress. After it ended, prints the count differences and the report row counts, and offers another run (verified patient files are not checked again).
 

@@ -6,7 +6,8 @@
 # import, and runs importUsers.js in a docker container in tmux session "import-users" on the target,
 # with the console output copied to <TARGET_SERVER_DIR>/logs/import-users-console.log. It waits for the
 # session to end and prints a summary. Run it again while the session is running to see progress
-# (it starts nothing then). Run it again after it finished until no new users are created.
+# (it starts nothing then). At the end it says whether every user is imported; if some failed or are still waiting,
+# it says what to do (failed files are retried only once moved from exports/failed back to exports/).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
@@ -20,10 +21,16 @@ q_exports=$(printf '%q' "$TARGET_SERVER_DIR/exports")
 q_logs=$(printf '%q' "$TARGET_SERVER_DIR/logs")
 q_console=$(printf '%q' "$TARGET_SERVER_DIR/logs/import-users-console.log")
 
-# Number of json files per result folder, files still waiting, and the end of the console log.
+# Number of user files per result folder and still waiting: "<successful> <failed> <mapped_to_existing> <waiting>".
+result_counts() {
+  run_on tgt "cd $q_exports 2>/dev/null || { echo 0 0 0 0; exit 0; }; for d in successful failed mapped_to_existing; do printf '%s ' \"\$(find \"\$d\" -maxdepth 1 -type f -name '*_user.json' 2>/dev/null | wc -l | tr -d ' ')\"; done; find . -maxdepth 1 -type f -name '*_user.json' | wc -l | tr -d ' '"
+}
+# Those counts, and the end of the console log.
 show_progress() {
-  echo "--- Files per folder in $TARGET_SERVER_DIR/exports ---"
-  run_on tgt "cd $q_exports 2>/dev/null && { for d in successful failed mapped_to_existing; do echo \"\$d: \$(find \"\$d\" -maxdepth 1 -type f -name '*.json' 2>/dev/null | wc -l | tr -d ' ')\"; done; echo \"waiting (not yet processed): \$(find . -maxdepth 1 -type f -name '*_user.json' | wc -l | tr -d ' ')\"; }; true"
+  local s f m w
+  read -r s f m w <<<"$(result_counts)"
+  echo "--- User files in $TARGET_SERVER_DIR/exports ---"
+  echo "successful: $s"; echo "failed: $f"; echo "mapped_to_existing: $m"; echo "waiting (not yet processed): $w"
   echo "--- Last lines of the console log ---"
   run_on tgt "tail -n 5 $q_console 2>/dev/null; true"
 }
@@ -77,20 +84,41 @@ fi
 node_cmd="$TARGET_DOCKER run --rm --user \"\$(id -u):\$(id -g)\" -e HOME=/tmp --network host -v $q_dir:$q_dir -w $q_dir/repo/src $NODE_IMAGE node importUsers.js"
 start_in_tmux tgt import-users cmd "mkdir -p $q_logs && { $node_cmd; } 2>&1 | tee -a $q_console"
 
-echo "Started. Waiting for it to finish (Ctrl-C is safe: it keeps running, run this script again to see progress)."
+echo "Started. Waiting for it to finish, with progress every 15 s (Ctrl-C is safe: it keeps running, run this script again to see progress)."
+# One file count on the target per progress line (a find in exports/): cheap next to the import. Tests set a shorter interval.
+every=15
+[ "${MIGRATION_UNDER_TEST:-}" != 1 ] || every=${MIGRATION_PROGRESS_SECONDS:-15}
 n=0
 while tmux_running tgt import-users; do
   sleep 1; n=$((n + 1))
-  [ $((n % 30)) -ne 0 ] || echo "  ... still running ($n s)"
+  if [ $((n % every)) -eq 0 ]; then
+    read -r p_ok p_failed p_mapped p_waiting <<<"$(result_counts)"
+    p_done=$((p_ok + p_failed + p_mapped))
+    echo "  ... $p_done of $((p_done + p_waiting)) users processed ($p_ok created, $p_mapped mapped to existing, $p_failed failed) after $n s"
+  fi
 done
 
 echo
-echo "The user import has finished. Summary:"
+echo "The user import run has ended. Summary:"
 show_progress
 errors=$(run_on tgt "grep -c -i 'error' $q_console 2>/dev/null; true")
 echo "Lines with 'error' in the console log: ${errors:-0}"
 total=$(tgt_sql "select count(*) from users")
-echo "Users on the target now: $total (before the import: $n_before)"
-echo "Users still waiting or failed? Fix the cause, then run this script again: run again until no new users are created (the users count above stops growing)."
-
-next_step "16-copy-password-hashes.sh" "run it now, before anyone can log in; first look at the 'failed' count above"
+echo "Users on the target now: $total (before the first import run: $n_before, so $((total - n_before)) added)"
+echo
+read -r n_ok n_failed n_mapped n_waiting <<<"$(result_counts)"
+if [ "$n_failed" -eq 0 ] && [ "$n_waiting" -eq 0 ]; then
+  echo "All $((n_ok + n_mapped)) exported users are imported: $n_ok created, $n_mapped mapped to existing target users, none failed."
+  next_step "16-copy-password-hashes.sh" "nothing failed or is waiting (above). Run 16 right away, before anyone can log in"
+  exit 0
+fi
+echo "NOT ALL USERS ARE IMPORTED: $n_failed failed, $n_waiting still waiting."
+if [ "$n_failed" -gt 0 ]; then
+  echo "  Failed: the reason is in the console log ($TARGET_SERVER_DIR/logs/import-users-console.log). Fix the cause, then move the"
+  echo "  files from exports/failed back to exports/ (a run imports only the files directly in exports/) and run this script again."
+fi
+if [ "$n_waiting" -gt 0 ]; then
+  echo "  Waiting: the run stopped before it got to them. Run this script again."
+fi
+echo "If you accept the failures, go on with 16-copy-password-hashes.sh (before anyone can log in)."
+exit 1

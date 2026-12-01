@@ -19,7 +19,7 @@ _pwof() { testdb.sh sql tgt_db "select concat(ifnull(password,'NULL'),'/',ifnull
 
 _setup15() {
   local realdocker; realdocker=$(command -v docker)
-  rm -rf "$WORKDIR/srv" "$WORKDIR/tsrv" "$WORKDIR/counts" "$WORKDIR/release" "$WORKDIR/docker.calls" "$WORKDIR/bin" "$WORKDIR/target-users-before-import.txt"
+  rm -rf "$WORKDIR/srv" "$WORKDIR/tsrv" "$WORKDIR/counts" "$WORKDIR/release" "$WORKDIR/fail-one" "$WORKDIR/docker.calls" "$WORKDIR/bin" "$WORKDIR/target-users-before-import.txt"
   mkdir -p "$WORKDIR/bin" "$WORKDIR/tsrv/exports" "$WORKDIR/counts"
   echo x > "$WORKDIR/counts/source-before.txt"; echo x > "$WORKDIR/counts/target-before.txt"; echo x > "$WORKDIR/counts/target-tables-before.txt"
   cat > "$WORKDIR/bin/docker" <<FAKE
@@ -27,7 +27,7 @@ _setup15() {
 if [ "\$1" = run ]; then
   echo "\$@" >> $WORKDIR/docker.calls
   mkdir -p $WORKDIR/tsrv/exports/successful $WORKDIR/tsrv/exports/failed
-  echo '{}' > $WORKDIR/tsrv/exports/successful/a_user.json; echo '{}' > $WORKDIR/tsrv/exports/failed/b_user.json
+  echo '{}' > $WORKDIR/tsrv/exports/successful/a_user.json; [ ! -e $WORKDIR/fail-one ] || echo '{}' > $WORKDIR/tsrv/exports/failed/b_user.json
   echo "INFO All files processed."
   for i in \$(seq 1 100); do [ -e $WORKDIR/release ] && break; sleep 0.2; done
 elif [ "\$1" = exec ]; then
@@ -57,8 +57,33 @@ test_import_users_saves_uuid_list_and_runs_node() { _skip_no_tmux && return 0; _
   assert_contains "$out" "import-users-console.log"
   assert_contains "$(cat "$WORKDIR/docker.calls")" "run --rm --user $(id -u):$(id -g) -e HOME=/tmp --network host"
   assert_contains "$(cat "$WORKDIR/tsrv/logs/import-users-console.log")" "All files processed"
-  assert_contains "$out" "run again until no new users are created"
+  assert_contains "$out" "All 1 exported users are imported: 1 created, 0 mapped to existing target users, none failed."
   assert_contains "$out" "Next: 16-copy-password-hashes.sh"; assert_contains "$out" "before anyone can log in"
+  assert_not_contains "$out" "NOT ALL USERS"
+}
+test_import_users_shows_progress_while_waiting() { _skip_no_tmux && return 0; _setup15
+  echo '{}' > "$WORKDIR/tsrv/exports/c_user.json"; echo '{}' > "$WORKDIR/tsrv/exports/d_user.json"
+  ( sleep 3; touch "$WORKDIR/release" ) &
+  out=$(printf 'y\ny\n' | MIGRATION_PROGRESS_SECONDS=1 ./15-import-users.sh "$WORKDIR/l.env" 2>&1); rc=$?
+  wait
+  assert_contains "$out" "users processed (1 created, 0 mapped to existing, 0 failed) after"
+  assert_contains "$out" "1 of 3 users processed"
+}
+test_import_users_failed_users_say_what_to_do() { _skip_no_tmux && return 0; _setup15
+  touch "$WORKDIR/release" "$WORKDIR/fail-one"
+  _run15 $'y\ny\n'; assert_eq 1 $rc "$out"
+  assert_contains "$out" "failed: 1"
+  assert_contains "$out" "NOT ALL USERS ARE IMPORTED: 1 failed, 0 still waiting."
+  assert_contains "$out" "move the"; assert_contains "$out" "files from exports/failed back to exports/"
+  assert_not_contains "$out" "Waiting: the run stopped"
+  assert_not_contains "$out" "Next:"; assert_not_contains "$out" "All 1 exported"
+}
+test_import_users_waiting_users_say_run_again() { _skip_no_tmux && return 0; _setup15
+  touch "$WORKDIR/release"; echo '{}' > "$WORKDIR/tsrv/exports/c_user.json"
+  _run15 $'y\ny\n'; assert_eq 1 $rc "$out"
+  assert_contains "$out" "NOT ALL USERS ARE IMPORTED: 0 failed, 1 still waiting."
+  assert_contains "$out" "Waiting: the run stopped before it got to them. Run this script again."
+  assert_not_contains "$out" "Failed: the reason"
 }
 test_import_users_keeps_existing_uuid_list() { _skip_no_tmux && return 0; _setup15
   printf '# target=local db=tgt_db source=TestSource\nkeepme\n' > "$WORKDIR/target-users-before-import.txt"; touch "$WORKDIR/release"
