@@ -5,14 +5,17 @@
 # (a failing verifier does not stop the next ones), then verifyUsers.js again for each entry of EARLIER_IMPORTS
 # (exportsdir|usermappings|facilityuuid, separated by ;; both paths must be under TARGET_SERVER_DIR, the only directory the node container mounts), in tmux session "verify" on the target, with the console
 # output copied to <TARGET_SERVER_DIR>/logs/verify-console.log. The verifiers only read the target through REST.
-# It does not wait: run it again to see progress. Run it once more after it ended: it prints the per-table count
-# differences against the counts saved by step 13, the object counts before and after, and the row counts of the
-# report CSVs in the target logs. It prints, it does not judge: you read the numbers.
+# It waits for the session to end, with a progress line every 60 s (the verifier running; for verifyPatients, the
+# patient files verified, with differences and left, from the exports directories); Ctrl-C and a lost connection leave
+# the verification running. Run it again while it runs: it shows the progress and waits on. Once it has ended, it prints
+# the per-table count differences against the counts saved by step 13, the object counts before and after, and the row
+# counts of the report CSVs in the target logs. It prints, it does not judge: you read the numbers.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
-load_settings "${1:-}"
+settings_arg=${1:-}
+load_settings "$settings_arg"
 step_header 19 "verify the import"
 require_settings TARGET_SERVER_DIR NODE_IMAGE TARGET_DOCKER TARGET_DB TARGET_MYSQL_CONTAINER SOURCE_NAME
 
@@ -81,13 +84,59 @@ report() {
   csv_row_counts
 }
 
-if tmux_running tgt verify; then
-  echo "The verification is running (tmux session 'verify' on the target server; attach with: tmux attach -t verify)."
+# Patient files by state: verifyPatients moves each file from exports/successful to exports/verified (no differences)
+# or exports/failed_verification (differences); what is still in exports/successful is not verified yet.
+# Prints: verified failed_verification left errors stage, where stage is the verifier running now (from the
+# console log's end-of-verifier lines) and errors counts "Failed to verify or process patient" lines.
+verify_state() {
+  run_on tgt "n() { find $q_dir/exports/\$1 -maxdepth 1 -name '*_patient.json' 2>/dev/null | wc -l | tr -d ' '; }
+    c() { k=\$(grep -c -e \"\$1\" $q_console 2>/dev/null); echo \"\${k:-0}\"; }
+    if [ \"\$(c 'All patients processed for verification')\" = 0 ]; then st=verifyPatients
+    elif [ \"\$(c 'All relationships processed for verification')\" = 0 ]; then st=verifyRelationships
+    elif [ \"\$(c 'Users checked against')\" = 0 ]; then st=verifyUsers
+    elif [ \"\$(c 'Complex obs check')\" = 0 ]; then st=verifyComplexObs
+    else st='verifyUsers (earlier imports)'; fi
+    echo \"\$(n verified) \$(n failed_verification) \$(n successful) \$(c 'Failed to verify or process patient') \$st\""
+}
+
+show_progress() {
+  local v f left err stage
+  read -r v f left err stage <<<"$(verify_state)"
+  echo "--- Progress (patient files in $TARGET_SERVER_DIR/exports: verified, failed_verification, successful = not verified yet) ---"
+  echo "running now: $stage"
+  echo "patients verified, no differences: $v"
+  echo "patients with differences: $f"
+  echo "patients not verified yet: $left (of $((v + f + left)))"
+  [ "${err:-0}" = 0 ] || echo "patients that could not be checked (errors in the console log): $err"
   echo "--- Last lines of the console log ---"
   run_on tgt "tail -n 3 $q_console 2>/dev/null; true"
+}
+
+# One line every 60 s while waiting.
+progress19() {
+  local v f left err stage
+  read -r v f left err stage <<<"$(verify_state 2>/dev/null)" || return 0
+  if [ "$stage" = verifyPatients ]; then
+    echo "  ... verifyPatients: $((v + f)) of $((v + f + left)) patients checked ($v without differences, $f with differences$([ "${err:-0}" = 0 ] || echo ", $err errors")) after $1 s"
+  else
+    echo "  ... $stage (patients: $v without differences, $f with differences, $left not verified) after $1 s"
+  fi
+}
+
+# Waits for the session to end, then runs this script again for the summary.
+wait_for_verify() {
+  wait_for_session tgt verify 60 progress19 || exit $?
   echo
-  echo "Nothing started. Run this script again to see progress."
-  exit 0
+  echo "The verification has ended. Running this script again for the summary:"
+  exec "$here/19-verify.sh" "$settings_arg"
+}
+
+if tmux_running tgt verify; then
+  echo "The verification is running (tmux session 'verify' on the target server; attach with: tmux attach -t verify)."
+  show_progress
+  echo
+  echo "Nothing started. Waiting for it to end, with progress every 60 s (Ctrl-C is safe: the verification keeps running)."
+  wait_for_verify
 fi
 
 refuse_while_running tgt "the verification needs the import to have ended (15-import-users-and-providers.sh / 17-import-patients-and-relationships.sh show progress)" import-users import-patients
@@ -131,4 +180,6 @@ done
 echo "Verifiers: verifyPatients, verifyRelationships, verifyUsers, verifyComplexObs; verifyUsers again for $earlier earlier import(s)."
 start_in_tmux tgt verify work "mkdir -p $q_logs && rm -f $q_done && { $chain; touch $q_done; } 2>&1 | tee -a $q_console"
 
-echo "Started (it takes a long time; nothing waits). Run this script again to see progress, and once more after it ended."
+echo "Started. It takes a long time; this script waits, with progress every 60 s. Ctrl-C is safe, and so is a lost connection"
+echo "or the laptop sleeping: the verification keeps running in tmux on the target. Run this script again to see progress."
+wait_for_verify
