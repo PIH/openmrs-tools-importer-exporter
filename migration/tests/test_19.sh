@@ -99,6 +99,8 @@ test_verify_prints_csv_row_counts() { _skip_no_tmux && return 0; _setup19
   assert_contains "$out" "source-data-review*.csv: absent"; assert_contains "$out" "visits-before-birthdate*.csv: absent"; assert_contains "$out" "invalid-identifiers*.csv: absent"
   assert_contains "$out" "patients verified OK: 1"
   assert_contains "$out" "PATIENTS"; assert_contains "$out" "7"
+  assert_contains "$out" "$(printf '%-26s %12s %12s %12s %12s %12s' "" source-before target-before target-now added added-source)"
+  assert_contains "$out" "$(printf '%-26s %12s %12s %12s %12s %12s' PATIENTS 5 1 7 6 1)"   # added 7-1=6; 6-5=1 more than the source
   [ -s "$WORKDIR/counts/target-tables-after.txt" ] || { echo "no after snapshot"; exit 1; }
   assert_contains "$out" "users"          # the table-count diff shows users changed from 99
   assert_contains "$out" "Next: 20-rebuild-index.sh"

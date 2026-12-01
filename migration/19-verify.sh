@@ -72,12 +72,16 @@ report() {
   _mysql_run tgt "${sql% union all }" > "$counts/target-tables-after.txt.part"
   mv "$counts/target-tables-after.txt.part" "$counts/target-tables-after.txt"
   "$here/../tools/table-counts.sh" diff "$counts/target-tables-before.txt" "$counts/target-tables-after.txt" || true
-  echo "--- Object counts (tools/omrs_object_count.sql): source before, target before, target now ---"
+  echo "--- Object counts (tools/omrs_object_count.sql): source before, target before, target now; added = now - before, added-source = added - source before (0: all arrived, negative: fewer arrived) ---"
   _dim "[target SQL] tools/omrs_object_count.sql (read-only)"
   _mysql_run tgt "$(cat "$here/../tools/omrs_object_count.sql")" > "$counts/target-after.txt.part"
   mv "$counts/target-after.txt.part" "$counts/target-after.txt"
   awk -F' = ' 'FNR == 1 { file++ } { k = $1; gsub(/ +$/, "", k); if (!(k in seen)) { seen[k] = 1; order[++n] = k } v[file, k] = $2 }
-    END { printf "%-26s %12s %12s %12s\n", "", "source-before", "target-before", "target-now"; for (i = 1; i <= n; i++) { k = order[i]; printf "%-26s %12s %12s %12s\n", k, v[1, k], v[2, k], v[3, k] } }' \
+    function num(x) { return x ~ /^ *-?[0-9]+ *$/ }
+    END { printf "%-26s %12s %12s %12s %12s %12s\n", "", "source-before", "target-before", "target-now", "added", "added-source"
+      for (i = 1; i <= n; i++) { k = order[i]; added = ""; diff = ""
+        if (num(v[2, k]) && num(v[3, k])) { added = v[3, k] - v[2, k]; if (num(v[1, k])) diff = added - v[1, k] }
+        printf "%-26s %12s %12s %12s %12s %12s\n", k, v[1, k], v[2, k], v[3, k], added, diff } }' \
     "$counts/source-before.txt" "$counts/target-before.txt" "$counts/target-after.txt"
   echo "--- Report files in $TARGET_SERVER_DIR/logs (data rows, header excluded) ---"
   suffix_csvs
