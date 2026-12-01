@@ -48,7 +48,8 @@ csv_row_counts() {
 suffix_csvs() {
   local pending; pending=$(run_on tgt "$(csv_suffix_pending_cmd "$TARGET_SERVER_DIR/logs")")
   [ -n "$pending" ] || return 0
-  echo "CSV reports without the site name:"; printf '%s\n' "$pending"
+  echo "Rename the CSV reports to add the site name (this only renames files; it does not re-run the verification):"
+  printf '%s\n' "$pending" | while IFS= read -r f; do echo "  $f -> ${f%.csv}-$SOURCE_NAME.csv"; done
   tgt_work_write "$(csv_suffix_cmd "$TARGET_SERVER_DIR/logs")"
 }
 

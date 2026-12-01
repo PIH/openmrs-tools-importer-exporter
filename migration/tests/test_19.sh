@@ -106,7 +106,7 @@ test_verify_renames_csvs_with_site_idempotent() { _skip_no_tmux && return 0; _se
   assert_contains "$out" "source-data-fixes-TestSource.csv: 2 rows"; assert_contains "$out" "invalid-identifiers-TestSource.csv: 1 rows"
   assert_eq "" "$(ls "$l" | grep 'TestSource-TestSource' || true)"
   _run19 $'n\n'; assert_eq 0 $rc "$out"   # nothing to rename now: no extra confirmation
-  assert_not_contains "$out" "CSV reports without the site name"
+  assert_not_contains "$out" "Rename the CSV reports"
   assert_eq "" "$(ls "$l" | grep 'TestSource-TestSource' || true)"
   assert_contains "$out" "source-data-fixes-TestSource.csv: 2 rows"
 }
