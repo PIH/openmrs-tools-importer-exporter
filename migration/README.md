@@ -95,7 +95,7 @@ Steps 00 to 02 can be run days earlier, and again on the day.
 **00 `00-create-settings.sh`** Create or edit the settings file (see Setup).
 - Check: open the file once and look at the values.
 
-**01 `01-preflight.sh`** Checks every setting against the servers: SSH to both, sudo, docker containers, MySQL reachable, databases exist, facility uuid exists on both sides, dossier prefix exists on the target, optional mapping files exist, `ORDER_NUMBER_PREFIX` is letters and digits only (the exporter refuses anything else), `tmux`, `python3`, `git` and the node image on both servers (offers to pull the image), `7z` on the target, free disk, PIH EMR versions of both sides side by side. [1]
+**01 `01-preflight.sh`** Checks every setting against the servers: SSH to both, sudo, docker containers, MySQL reachable, databases exist, facility uuid exists on both sides, the migrating user exists on both sides with two-factor authentication off (with 2FA on, every REST call of the export and import fails with 401), dossier prefix exists on the target, optional mapping files exist, `ORDER_NUMBER_PREFIX` is letters and digits only (the exporter refuses anything else), `tmux`, `python3`, `git` and the node image on both servers (offers to pull the image), `7z` on the target, free disk, PIH EMR versions of both sides side by side. [1]
 - Check: every line says OK. Fix any PROBLEM in the settings file and run it again. Compare the two EMR versions.
 
 **02 `02-check-source-data.sh`** Read-only. Health Center attribute set on all source patients [2] and on the target [3]. Counts of data the migration does not carry over (both appointment types, conditions, diagnoses, notes, paper records) [4]. Providers without user accounts [18.3.1, as a count].
