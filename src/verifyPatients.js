@@ -13,6 +13,7 @@ import * as voidedDispenseOrders from "./services/voidedDispenseOrders.js";
 import * as sourceDataFixes from "./services/sourceDataFixes.js";
 import * as visitsBeforeBirthdate from "./services/visitsBeforeBirthdate.js";
 import { removeImportAddedHealthCenter } from "./services/healthCenterAttribute.js";
+import * as visitsClosedOnTarget from "./services/visitsClosedOnTarget.js";
 
 const USER_MAPPINGS_FILE_PATH = config.EXPORT_USER_MAPPINGS_FILE ? path.join(config.EXPORT_USER_MAPPINGS_FILE) : undefined;
 const userMappings = USER_MAPPINGS_FILE_PATH ? loadMappingFile(USER_MAPPINGS_FILE_PATH) : [];
@@ -113,9 +114,15 @@ async function verifyPatients() {
           sourceDataFixes.normalizeEncodedTextForVerification(patientRecord, parsedFileContents, uuid);   // UHM-9691
           visitsBeforeBirthdate.normalizeForVerification(patientRecord, parsedFileContents);   // TEMPORARY (HAI-1311)
 
-          // The order of an encounter's providers isn't meaningful and REST doesn't return them in a fixed order
+          // Visits open in the export that the target's stale-visit task closed after the import (as the daemon user)
+          visitsClosedOnTarget.normalizeForVerification(patientRecord, parsedFileContents);
+
+          // The order of an encounter's providers, and of a patient's visits, isn't meaningful and REST doesn't return
+          // them in a fixed order (a visit closed on the target can move)
           sortEncounterProviders(patientRecord);
           sortEncounterProviders(parsedFileContents);
+          visitsClosedOnTarget.sortVisits(patientRecord);
+          visitsClosedOnTarget.sortVisits(parsedFileContents);
 
           // Audit dates the target stores a second off (see utils.js); after sorting, so providers line up
           normalizeAuditDatesForVerification(patientRecord, parsedFileContents);
@@ -161,6 +168,7 @@ async function verifyPatients() {
     logger.info('🎉 All patients processed for verification.');
     logger.info(`Patients imported with visits before their birthdate, audit fields of the patient not compared (HAI-1311): ${visitsBeforeBirthdate.normalizedCount()}`);
     logger.info(`dateCreated/dateChanged within a second of the source, treated as equal: ${auditDatesWithinToleranceCount()}`);
+    logger.info(`Visits open in the export and closed on the target by the daemon user (its stale-visit task), treated as equal: ${visitsClosedOnTarget.normalizedCount()}`);
     logger.info(`Obs text with one level of HTML encoding removed on the target, treated as equal (UHM-9691): ${sourceDataFixes.encodedTextNormalizedCount()}`);
   } catch (error) {
     // Catch unexpected errors
