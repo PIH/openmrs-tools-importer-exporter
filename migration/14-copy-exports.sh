@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Step 14: copy the exported files from the source server to the target server.
 #   14-copy-exports.sh [settings-file]
-# tar of <SOURCE_SERVER_DIR>/exports streamed through this machine (nothing stored here) into
+# tar of <SOURCE_SERVER_DIR>/exports streamed through this machine (nothing stored here; a progress line about every 5%) into
 # <TARGET_SERVER_DIR>, then the number of export files per type (the exporters write <uuid>_user.json,
 # _provider.json, _patient.json and _relationship.json flat in exports/) and per sub-folder, if any, is compared
 # on both servers.
@@ -42,12 +42,21 @@ if [ -z "$src_counts" ] || [ "$(printf '%s\n' "$src_counts" | awk '{ n += $(NF) 
 fi
 echo "Files per type (and sub-folder) on the source:"; printf '%s\n' "$src_counts" | sed 's/^/    /'
 
+# The target tar lists each file it writes (v); copy_progress counts them here and prints a line about every 5%.
 src_cmd="tar c -C $q_src exports"
-tgt_cmd="mkdir -p $q_tgt && tar x -C $q_tgt"
+tgt_cmd="mkdir -p $q_tgt && tar xv -C $q_tgt"
 _dim "[source cmd] $src_cmd"
 _dim "[target cmd] $tgt_cmd"
 confirm "copy the exports to $TARGET_SERVER_DIR on the TARGET server (files only; existing files with the same name are overwritten)"
-pipe_src_to_tgt "$src_cmd" "$tgt_cmd"
+total=$(printf '%s\n' "$src_counts" | awk '{ n += $(NF) } END { print n + 0 }')
+copy_progress() {
+  awk -v total="$total" 'BEGIN { step = int(total / 20); if (step < 1) step = 1 }
+    /\/$/ { next }   # directories
+    { n++; if (n % step == 0) { printf "    copied %d of %d files (%d%%)\n", n, total, 100 * n / total; fflush() } }
+    END { if (n % step != 0) printf "    copied %d of %d files (%d%%)\n", n, total, (total ? 100 * n / total : 100) }'
+}
+echo "Copying $total files..."
+pipe_src_to_tgt "$src_cmd" "$tgt_cmd" | copy_progress
 
 tgt_counts=$(counts tgt "$TARGET_SERVER_DIR")
 echo "Files per type (and sub-folder) on the target:"; printf '%s\n' "$tgt_counts" | sed 's/^/    /'
