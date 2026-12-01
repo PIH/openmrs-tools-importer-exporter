@@ -15,6 +15,7 @@ import * as visitsBeforeBirthdate from "./services/visitsBeforeBirthdate.js";
 import { removeImportAddedHealthCenter } from "./services/healthCenterAttribute.js";
 import * as visitsClosedOnTarget from "./services/visitsClosedOnTarget.js";
 import * as coreSaveDefaults from "./services/coreSaveDefaults.js";
+import { recordFailure } from "./services/verifyFailures.js";
 
 const USER_MAPPINGS_FILE_PATH = config.EXPORT_USER_MAPPINGS_FILE ? path.join(config.EXPORT_USER_MAPPINGS_FILE) : undefined;
 const userMappings = USER_MAPPINGS_FILE_PATH ? loadMappingFile(USER_MAPPINGS_FILE_PATH) : [];
@@ -146,6 +147,10 @@ async function verifyPatients() {
             // Files differ; log differences and move to failed_verification
             const targetPath = path.join(FAILED_VERIFICATION_DIR, `${uuid}_patient.json`);
             await fs.rename(patientFilePath, targetPath);
+
+            // The differing fields (names only, no values) in LOG_HOME/verify-failures.csv
+            await recordFailure(uuid, sanitizedFileContents, sanitizedPatientRecord)
+              .catch((err) => logger.warn(`Could not add patient ${uuid} to verify-failures.csv: ${err.message}`));
 
             // Log the differences in sanitized objects
             const differences = diffString(sanitizedFileContents, sanitizedPatientRecord);
