@@ -97,8 +97,13 @@ test_verify_prints_csv_row_counts() { _skip_no_tmux && return 0; _setup19
   assert_contains "$out" "source-data-fixes-TestSource.csv: 3 rows"; assert_contains "$out" "source-data-fixes-2-TestSource.csv: 1 rows"
   assert_contains "$out" "verify-users-TestSource.csv: 0 rows"; assert_contains "$out" "complex-obs-missing-TestSource.csv: 1 rows"
   assert_contains "$out" "source-data-review*.csv: absent"; assert_contains "$out" "visits-before-birthdate*.csv: absent"; assert_contains "$out" "invalid-identifiers*.csv: absent"
+  assert_contains "$out" "source-data-review*.csv: absent (written on the source server by the export, not here; step 24 copies it into source-logs/)"
+  assert_contains "$out" "invalid-identifiers*.csv: absent (none: written only when the import had to change an identifier)"
+  assert_contains "$out" "verify-failures*.csv: absent (none: written only when a patient fails verification)"
   assert_contains "$out" "patients verified OK: 1"
   assert_contains "$out" "PATIENTS"; assert_contains "$out" "7"
+  assert_contains "$out" "$(printf '%-26s %12s %12s %12s %12s %12s' "" source-before target-before target-now added added-source)"
+  assert_contains "$out" "$(printf '%-26s %12s %12s %12s %12s %12s' PATIENTS 5 1 7 6 1)"   # added 7-1=6; 6-5=1 more than the source
   [ -s "$WORKDIR/counts/target-tables-after.txt" ] || { echo "no after snapshot"; exit 1; }
   assert_contains "$out" "users"          # the table-count diff shows users changed from 99
   assert_contains "$out" "Next: 20-rebuild-index.sh"
@@ -144,5 +149,5 @@ test_verify_shows_failed_complex_obs_check() { _skip_no_tmux && return 0; _setup
   echo "Complex obs check failed: connect ECONNREFUSED" >> "$WORKDIR/tsrv/logs/verify-console.log"
   _run19 $'n\n'; assert_eq 0 $rc "$out"
   assert_contains "$out" "Complex obs check failed: connect ECONNREFUSED"
-  assert_contains "$out" "complex-obs-missing*.csv: absent"
+  assert_contains "$out" "complex-obs-missing*.csv: absent (verifyComplexObs did not run"
 }

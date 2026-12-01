@@ -13,6 +13,9 @@ import * as voidedDispenseOrders from "./services/voidedDispenseOrders.js";
 import * as sourceDataFixes from "./services/sourceDataFixes.js";
 import * as visitsBeforeBirthdate from "./services/visitsBeforeBirthdate.js";
 import { removeImportAddedHealthCenter } from "./services/healthCenterAttribute.js";
+import * as visitsClosedOnTarget from "./services/visitsClosedOnTarget.js";
+import * as coreSaveDefaults from "./services/coreSaveDefaults.js";
+import { recordFailure } from "./services/verifyFailures.js";
 
 const USER_MAPPINGS_FILE_PATH = config.EXPORT_USER_MAPPINGS_FILE ? path.join(config.EXPORT_USER_MAPPINGS_FILE) : undefined;
 const userMappings = USER_MAPPINGS_FILE_PATH ? loadMappingFile(USER_MAPPINGS_FILE_PATH) : [];
@@ -113,9 +116,21 @@ async function verifyPatients() {
           sourceDataFixes.normalizeEncodedTextForVerification(patientRecord, parsedFileContents, uuid);   // UHM-9691
           visitsBeforeBirthdate.normalizeForVerification(patientRecord, parsedFileContents);   // TEMPORARY (HAI-1311)
 
-          // The order of an encounter's providers isn't meaningful and REST doesn't return them in a fixed order
+          // Visits open in the export that the target's stale-visit task closed after the import (as the daemon user)
+          visitsClosedOnTarget.normalizeForVerification(patientRecord, parsedFileContents);
+
+          // Values the target fills in on save that the export doesn't have: a preferred address, the obs location,
+          // the person's dateCreated on a patient dated before its person
+          coreSaveDefaults.normalizePatientDateCreatedForVerification(patientRecord, parsedFileContents);
+          coreSaveDefaults.normalizePreferredAddressForVerification(patientRecord, parsedFileContents);
+          coreSaveDefaults.normalizeObsLocationForVerification(patientRecord, parsedFileContents);
+
+          // The order of an encounter's providers, and of a patient's visits, isn't meaningful and REST doesn't return
+          // them in a fixed order (a visit closed on the target can move)
           sortEncounterProviders(patientRecord);
           sortEncounterProviders(parsedFileContents);
+          visitsClosedOnTarget.sortVisits(patientRecord);
+          visitsClosedOnTarget.sortVisits(parsedFileContents);
 
           // Audit dates the target stores a second off (see utils.js); after sorting, so providers line up
           normalizeAuditDatesForVerification(patientRecord, parsedFileContents);
@@ -134,6 +149,10 @@ async function verifyPatients() {
             // Files differ; log differences and move to failed_verification
             const targetPath = path.join(FAILED_VERIFICATION_DIR, `${uuid}_patient.json`);
             await fs.rename(patientFilePath, targetPath);
+
+            // The differing fields (names only, no values) in LOG_HOME/verify-failures.csv
+            await recordFailure(uuid, sanitizedFileContents, sanitizedPatientRecord)
+              .catch((err) => logger.warn(`Could not add patient ${uuid} to verify-failures.csv: ${err.message}`));
 
             // Log the differences in sanitized objects
             const differences = diffString(sanitizedFileContents, sanitizedPatientRecord);
@@ -161,6 +180,10 @@ async function verifyPatients() {
     logger.info('🎉 All patients processed for verification.');
     logger.info(`Patients imported with visits before their birthdate, audit fields of the patient not compared (HAI-1311): ${visitsBeforeBirthdate.normalizedCount()}`);
     logger.info(`dateCreated/dateChanged within a second of the source, treated as equal: ${auditDatesWithinToleranceCount()}`);
+    logger.info(`Visits open in the export and closed on the target by the daemon user (its stale-visit task), treated as equal: ${visitsClosedOnTarget.normalizedCount()}`);
+    logger.info(`Patients dated before their person whose target dateCreated is the person's, treated as equal: ${coreSaveDefaults.patientDateCreatedCount()}`);
+    logger.info(`Patients with no preferred address in the export whose address core made preferred, treated as equal: ${coreSaveDefaults.preferredAddressCount()}`);
+    logger.info(`Obs with no location in the export given the encounter's location by core, treated as equal: ${coreSaveDefaults.obsLocationCount()}`);
     logger.info(`Obs text with one level of HTML encoding removed on the target, treated as equal (UHM-9691): ${sourceDataFixes.encodedTextNormalizedCount()}`);
   } catch (error) {
     // Catch unexpected errors

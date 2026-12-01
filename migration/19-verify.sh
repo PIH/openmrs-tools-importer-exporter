@@ -43,8 +43,25 @@ counts="$WORKDIR/counts"
 
 # Row counts (header excluded) of the report files in the target logs; "absent" when there is none.
 csv_row_counts() {
-  local patterns="source-data-fixes*.csv source-data-review*.csv visits-before-birthdate*.csv invalid-identifiers*.csv verify-users*.csv complex-obs-missing*.csv"
-  run_on tgt "cd $q_logs 2>/dev/null || { echo 'no logs directory: $TARGET_SERVER_DIR/logs'; exit 0; }; for p in $patterns; do found=0; for f in \$p; do [ -f \"\$f\" ] || continue; found=1; echo \"\$f: \$(( \$(wc -l < \"\$f\") - 1 )) rows\"; done; [ \$found = 1 ] || echo \"\$p: absent\"; done"
+  local patterns="source-data-fixes*.csv source-data-review*.csv visits-before-birthdate*.csv invalid-identifiers*.csv verify-users*.csv complex-obs-missing*.csv verify-failures*.csv"
+  run_on tgt "cd $q_logs 2>/dev/null || { echo 'no logs directory: $TARGET_SERVER_DIR/logs'; exit 0; }; for p in $patterns; do found=0; for f in \$p; do [ -f \"\$f\" ] || continue; found=1; echo \"\$f: \$(( \$(wc -l < \"\$f\") - 1 )) rows\"; done; [ \$found = 1 ] || echo \"\$p: absent\"; done" | absent_reasons
+}
+
+# Says why a report file is absent: most are written elsewhere, or only when there is something to report.
+absent_reasons() {
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      source-data-fixes\*.csv:\ absent|source-data-review\*.csv:\ absent)
+        echo "$line (written on the source server by the export, not here; step 24 copies it into source-logs/)" ;;
+      visits-before-birthdate\*.csv:\ absent) echo "$line (none: written only when a patient has visits before their birthdate)" ;;
+      invalid-identifiers\*.csv:\ absent) echo "$line (none: written only when the import had to change an identifier)" ;;
+      verify-users\*.csv:\ absent) echo "$line (none: written only when a user has a problem)" ;;
+      verify-failures\*.csv:\ absent) echo "$line (none: written only when a patient fails verification)" ;;
+      complex-obs-missing\*.csv:\ absent) echo "$line (verifyComplexObs did not run: it always writes this file, header only when nothing is missing)" ;;
+      *) echo "$line" ;;
+    esac
+  done
 }
 
 # Put the site name on the CSV reports in the target logs (idempotent); asks only when there is something to rename.
@@ -72,12 +89,16 @@ report() {
   _mysql_run tgt "${sql% union all }" > "$counts/target-tables-after.txt.part"
   mv "$counts/target-tables-after.txt.part" "$counts/target-tables-after.txt"
   "$here/../tools/table-counts.sh" diff "$counts/target-tables-before.txt" "$counts/target-tables-after.txt" || true
-  echo "--- Object counts (tools/omrs_object_count.sql): source before, target before, target now ---"
+  echo "--- Object counts (tools/omrs_object_count.sql): source before, target before, target now; added = now - before, added-source = added - source before (0: all arrived, negative: fewer arrived) ---"
   _dim "[target SQL] tools/omrs_object_count.sql (read-only)"
   _mysql_run tgt "$(cat "$here/../tools/omrs_object_count.sql")" > "$counts/target-after.txt.part"
   mv "$counts/target-after.txt.part" "$counts/target-after.txt"
   awk -F' = ' 'FNR == 1 { file++ } { k = $1; gsub(/ +$/, "", k); if (!(k in seen)) { seen[k] = 1; order[++n] = k } v[file, k] = $2 }
-    END { printf "%-26s %12s %12s %12s\n", "", "source-before", "target-before", "target-now"; for (i = 1; i <= n; i++) { k = order[i]; printf "%-26s %12s %12s %12s\n", k, v[1, k], v[2, k], v[3, k] } }' \
+    function num(x) { return x ~ /^ *-?[0-9]+ *$/ }
+    END { printf "%-26s %12s %12s %12s %12s %12s\n", "", "source-before", "target-before", "target-now", "added", "added-source"
+      for (i = 1; i <= n; i++) { k = order[i]; added = ""; diff = ""
+        if (num(v[2, k]) && num(v[3, k])) { added = v[3, k] - v[2, k]; if (num(v[1, k])) diff = added - v[1, k] }
+        printf "%-26s %12s %12s %12s %12s %12s\n", k, v[1, k], v[2, k], v[3, k], added, diff } }' \
     "$counts/source-before.txt" "$counts/target-before.txt" "$counts/target-after.txt"
   echo "--- Report files in $TARGET_SERVER_DIR/logs (data rows, header excluded) ---"
   suffix_csvs

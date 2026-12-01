@@ -147,7 +147,7 @@ export function sanitizeObject(obj)  {
 // come back one second earlier or later (HAI-1312). This replaces an earlier workaround that dropped the seconds of
 // every dateCreated, which ignored up to 59 seconds and still failed when the second crossed a minute.
 const AUDIT_DATE_FIELDS = new Set(['dateCreated', 'dateChanged']);
-const AUDIT_DATE_TOLERANCE_MS = 1000;
+export const AUDIT_DATE_TOLERANCE_MS = 1000;
 let auditDatesWithinTolerance = 0;
 
 /** How many audit dates normalizeAuditDatesForVerification has treated as equal so far. */

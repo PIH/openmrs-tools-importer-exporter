@@ -61,6 +61,11 @@ usual channels (not Jira).
 - `verify-users.csv` (`verifyUsers.js`): the imported users that are missing on the target or whose
   `allowedVisitLocations` don't give them the source facility (or list a location twice, or one that isn't a visit
   location).
+- `verify-failures.csv` (`verifyPatients.js`): one row per patient that failed verification, for grouping and
+  following up the failures without reading the diffs in the logs: `patient` (uuid), `verifiedAt`,
+  `differingFields` (how many) and `paths`, the differing fields as paths of field names (`+` only on the target, `-`
+  only in the export, `~` different; array levels written `[]`), never their values. The full differences stay in
+  `app.log` and the console log. It is appended to on every run; `verifiedAt` tells runs apart.
 - `export-failed-patients.txt` (export, only if any patient failed).
 - `export-metrics-<time>.json` and `import-metrics-<time>.json`: counts and request timings, no identifiers.
 
