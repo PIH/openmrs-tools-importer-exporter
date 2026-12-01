@@ -20,7 +20,7 @@ require_settings TARGET_RUNTIME_PROPERTIES TARGET_RESTART_CMD TARGET_WAIT_URL TA
 refuse_while_running tgt "the target must not be restarted and re-indexed during the import or the verification" import-users import-patients verify
 for marker in import-patients.done verify.done; do
   if ! run_on tgt "[ -f $(printf '%q' "$TARGET_SERVER_DIR/logs/$marker") ]"; then
-    echo "$TARGET_SERVER_DIR/logs/$marker is missing on the target: run 17-import-patients.sh and 19-verify.sh to the end first (each writes its marker when it has finished). Nothing changed." >&2
+    echo "$TARGET_SERVER_DIR/logs/$marker is missing on the target: run 17-import-patients-and-relationships.sh and 19-verify.sh to the end first (each writes its marker when it has finished). Nothing changed." >&2
     exit 1
   fi
 done

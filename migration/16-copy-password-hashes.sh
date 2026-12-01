@@ -18,12 +18,12 @@ require_settings SOURCE_MYSQL_CONTAINER SOURCE_DB TARGET_MYSQL_CONTAINER TARGET_
 
 before="$WORKDIR/target-users-before-import.txt"
 if [ ! -f "$before" ]; then
-  echo "$before not found: run 15-import-users.sh first (it saves the users that existed before the import)." >&2
+  echo "$before not found: run 15-import-users-and-providers.sh first (it saves the users that existed before the import)." >&2
   exit 1
 fi
 header="# target=$TARGET_HOST db=$TARGET_DB source=$SOURCE_NAME"
 if [ "$(head -n 1 "$before")" != "$header" ]; then
-  echo "$before is missing its first line '$header' or belongs to another target or site (found: '$(head -n 1 "$before")'). Run 15-import-users.sh for this target." >&2
+  echo "$before is missing its first line '$header' or belongs to another target or site (found: '$(head -n 1 "$before")'). Run 15-import-users-and-providers.sh for this target." >&2
   exit 2
 fi
 n_before=$(grep -c -v '^\(#\|$\)' "$before" || true)
@@ -63,4 +63,4 @@ count=$(printf '%s\n' "$result" | tail -n 1)
 case "$count" in ''|*[!0-9]*) echo "Unexpected result from the target (expected a row count)" >&2; exit 1 ;; esac
 echo "Password hashes copied for $count users"
 
-next_step "17-import-patients.sh" "the count above equals the number of users the import created (15 printed the users count); users that failed to import have no hash"
+next_step "17-import-patients-and-relationships.sh" "the count above equals the number of users the import created (15 printed the users count); users that failed to import have no hash"

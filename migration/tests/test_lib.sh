@@ -70,6 +70,35 @@ test_run_on_ssh_keepalive_options() {
   mkdir -p "$WORKDIR/sshstub"; printf '#!/bin/sh\necho "$@" >> "%s/ssh.argv"\n' "$WORKDIR" > "$WORKDIR/sshstub/ssh"; chmod +x "$WORKDIR/sshstub/ssh"; rm -f "$WORKDIR/ssh.argv"
   PATH="$WORKDIR/sshstub:$PATH" SOURCE_HOST=srvalias run_on src 'echo hi'
   PATH="$WORKDIR/sshstub:$PATH" TARGET_HOST=tgtalias run_on_tty tgt 'echo hi' </dev/null
-  assert_contains "$(head -n 1 "$WORKDIR/ssh.argv")" "-o ServerAliveInterval=30 -o ServerAliveCountMax=6 srvalias echo hi"
-  assert_contains "$(tail -n 1 "$WORKDIR/ssh.argv")" "-o ServerAliveInterval=30 -o ServerAliveCountMax=6 -t tgtalias echo hi"
+  assert_contains "$(head -n 1 "$WORKDIR/ssh.argv")" "-o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o ConnectTimeout=20 srvalias echo hi"
+  assert_contains "$(tail -n 1 "$WORKDIR/ssh.argv")" "-o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o ConnectTimeout=20 -t tgtalias echo hi"
+}
+# A lost connection (ssh fails) is "unreachable", never "ended".
+test_tmux_state_running_ended_unreachable() {
+  local s=hai1309-st$$
+  assert_eq ended "$(tmux_state src "$s")"
+  tmux new-session -d -s "$s" "sleep 30"; assert_eq running "$(tmux_state src "$s")"; tmux kill-session -t "$s"
+  assert_eq unreachable "$( run_on() { return 255; }; tmux_state src "$s" )"
+}
+# The wait survives a lost connection: unreachable twice, running, then ended. Progress only while reachable.
+test_wait_for_session_retries_lost_connection() {
+  local out
+  out=$( MIGRATION_UNDER_TEST=1 MIGRATION_PROGRESS_SECONDS=1
+    echo 0 > "$WORKDIR/polls"
+    tmux_state() { local n; n=$(($(cat "$WORKDIR/polls") + 1)); echo $n > "$WORKDIR/polls"
+      case $n in 1|2) echo unreachable ;; 3|4) echo running ;; *) echo ended ;; esac; }
+    prog() { echo "progress at $1"; }
+    wait_for_session tgt imp 1 prog; echo "rc=$?" )
+  assert_contains "$out" "cannot reach the tgt server"; assert_contains "$out" "retrying every 1 s"
+  assert_contains "$out" "reached the tgt server again after 2 s; 'imp' is still running"
+  assert_contains "$out" "progress at"; assert_contains "$out" "rc=0"
+  assert_eq 1 "$(printf '%s\n' "$out" | grep -c 'cannot reach')"
+}
+# Unreachable for too long: gives up with 2 and says the session goes on.
+test_wait_for_session_gives_up_after_long_outage() {
+  local out
+  out=$( MIGRATION_UNDER_TEST=1 MIGRATION_PROGRESS_SECONDS=1
+    tmux_state() { echo unreachable; }; prog() { :; }
+    wait_for_session tgt imp 1 prog 2>&1; echo "rc=$?" )
+  assert_contains "$out" "rc=2"; assert_contains "$out" "run this script again to see progress"
 }

@@ -67,7 +67,7 @@ load_settings() {
 
 # ssh options for every connection: a keepalive every 30 s keeps long silent commands (index rebuild, big streams)
 # from being dropped by idle timeouts, and a dead connection is given up after 6 missed answers (3 minutes).
-_SSH_OPTS=(-o ServerAliveInterval=30 -o ServerAliveCountMax=6)
+_SSH_OPTS=(-o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o ConnectTimeout=20)
 
 # run_on src|tgt CMD: ssh to the host, or bash -c when the host is "local". stdin is passed through.
 run_on() {
@@ -298,6 +298,43 @@ lock_users() {
 }
 
 tmux_running() { run_on "$1" "tmux has-session -t =$2" >/dev/null 2>&1; }
+
+# tmux_state src|tgt SESSION: prints running, ended, or unreachable (the server could not be asked: ssh failed).
+# Unlike tmux_running, a lost connection is not taken for "the session ended".
+tmux_state() {
+  local out
+  out=$(run_on "$1" "if tmux has-session -t =$2 2>/dev/null; then echo running; else echo ended; fi" 2>/dev/null) || out=""
+  case "$out" in running|ended) echo "$out" ;; *) echo unreachable ;; esac
+}
+
+# wait_for_session src|tgt SESSION EVERY PROGRESS_FN: waits until tmux SESSION has ended, calling PROGRESS_FN with the
+# seconds waited every EVERY seconds (it checks every 5 s). A lost connection (laptop asleep, network down) does not
+# end the wait: the session keeps running on the server, and the wait retries every 30 s for up to 30 minutes, then
+# returns 2. Ctrl-C is always safe. Tests shorten the intervals (MIGRATION_UNDER_TEST with MIGRATION_PROGRESS_SECONDS).
+wait_for_session() {
+  local side=$1 session=$2 every=$3 fn=$4 n=0 lost=0 poll=5 retry=30 give_up=1800 state
+  if [ "${MIGRATION_UNDER_TEST:-}" = 1 ] && [ -n "${MIGRATION_PROGRESS_SECONDS:-}" ]; then
+    every=$MIGRATION_PROGRESS_SECONDS; poll=1; retry=1; give_up=$((3 * MIGRATION_PROGRESS_SECONDS))
+  fi
+  while :; do
+    state=$(tmux_state "$side" "$session")
+    case "$state" in
+      ended) return 0 ;;
+      unreachable)
+        if [ "$lost" -eq 0 ]; then
+          echo "  ... cannot reach the $side server (connection lost?). '$session' keeps running there in tmux; retrying every $retry s."
+        fi
+        if [ "$lost" -ge "$give_up" ]; then
+          echo "Could not reach the $side server for $lost s. '$session' should still be running there: run this script again to see progress." >&2
+          return 2
+        fi
+        sleep "$retry"; lost=$((lost + retry)); n=$((n + retry)); continue ;;
+    esac
+    if [ "$lost" -gt 0 ]; then echo "  ... reached the $side server again after $lost s; '$session' is still running."; lost=0; fi
+    sleep "$poll"; n=$((n + poll))
+    if [ $((n % every)) -lt "$poll" ]; then "$fn" "$n" || true; fi
+  done
+}
 
 # refuse_while_running tgt|src WHY SESSION...: exits 1 naming the first of the tmux SESSIONs running on that server.
 refuse_while_running() {

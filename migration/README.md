@@ -52,7 +52,7 @@ Tell the other scripts where it is, either way:
 - Laptop work folder: `WORKDIR` from the settings file. Logs of every script (`logs/`), uuid lists (`lists/`), mapping files and review lists (`mappings/`), row-count snapshots (`counts/`). See "Files written".
 - Source server: `SOURCE_SERVER_DIR` (repo, lists, export JSON, logs).
 - Target server: `TARGET_SERVER_DIR` (repo, mappings, exported JSON, logs, zips).
-- Long runs (13, 15, 17, 19) run in `tmux` on the server, so they survive the laptop going to sleep. Attach on the server with `tmux attach -t <session>` (`export`, `import-users`, `import-patients`, `verify`) if you want to watch. You do not have to.
+- Long runs (13, 15, 17, 19) run in `tmux` on the server, so they survive the laptop going to sleep or losing the connection. 15 and 17 wait for their session with a progress line; Ctrl-C leaves it running, and a lost connection is retried every 30 s (for up to 30 minutes). To hibernate the laptop during a long import, press Ctrl-C (or just close the lid), and run the same script again afterwards: while the session runs, it shows progress and waits on. Attach on the server with `tmux attach -t <session>` (`export`, `import-users`, `import-patients`, `verify`) if you want to watch. You do not have to.
 
 ## Test mode and real mode
 
@@ -151,14 +151,14 @@ Run these after both servers are locked, so users and concepts added on the day 
 
 ### Import
 
-**15 `15-import-users.sh`** Saves the uuids of the target's existing users (needed by 16), sets `innodb_flush_log_at_trx_commit = 2` on the target for the import [27], and runs importUsers, then importProviders (a provider points at its user; patients, in 17, at providers), in tmux session `import-users` on the target. [28] Waits for the end, with a progress line every 15 s, and prints a summary that says whether every user and provider was imported, or what to do about those that failed or are still waiting. Safe to run again: the importers read only the files still directly in `exports/`, and when no user or provider file is waiting it starts nothing and just prints the summary.
+**15 `15-import-users-and-providers.sh`** Saves the uuids of the target's existing users (needed by 16), sets `innodb_flush_log_at_trx_commit = 2` on the target for the import [27], and runs importUsers, then importProviders (a provider points at its user; patients, in 17, at providers), in tmux session `import-users` on the target. [28] Waits for the end, with a progress line every 15 s, and prints a summary that says whether every user and provider was imported, or what to do about those that failed or are still waiting. Safe to run again: the importers read only the files still directly in `exports/`, and when no user or provider file is waiting it starts nothing and just prints the summary.
 - Check: look at the failed count. Run it again until no new users are created [28].
 - **Run 16 right after 15.** Until 16 has run, imported users have random passwords.
 
 **16 `16-copy-password-hashes.sh`** Copies password hash and salt from the source to the target, for the users the import created only (not users that were mapped to existing accounts). Prints only how many rows it changed, never the rows. Nothing is written to disk on the laptop. (HAI-1314; replaces the "temporary until HAI-1314" steps 8.2/8.3.)
 - Check: the count equals the number of users the import created. Users that failed to import have no hash.
 
-**17 `17-import-patients.sh`** On the target, in tmux session `import-patients`: importPatients, importPatients again (second pass retries the failures), importRelationships. [29-31] Returns at once. Run it again to see progress and the failure classes. Run it once more after the import ended: it sets `innodb_flush_log_at_trx_commit` back to 1 [32] and offers another pass (answer `n` if done). It refuses to start while `import-users` (15) or `verify` (19) is running, or while provider files still wait in `exports/` (15 imports them); if some providers failed, it asks first.
+**17 `17-import-patients-and-relationships.sh`** On the target, in tmux session `import-patients`: importPatients, importPatients again (second pass retries the failures), importRelationships. [29-31] Waits for the end, with a progress line every 60 s (the pass, processed of total, successful, failed, the importer's rate), then prints the summary: it sets `innodb_flush_log_at_trx_commit` back to 1 [32] and offers another pass (answer `n` if done). It refuses to start while `import-users` (15) or `verify` (19) is running, or while provider files still wait in `exports/` (15 imports them); if some providers failed, it asks first.
 - Check: flush is 1; the failed count and the failure classes.
 
 **18 `18-copy-files.sh`** Copies the data folders in `COPY_DIRS` (default `complex_obs storage person_images`, each only if it exists) from the source to the target, with `tools/create_archive.py` and `tools/merge_extract.py` (existing files are kept, conflicts go to a CSV), then sets the owner. [33] The export leaves complex obs files out; this step copies them.
@@ -207,8 +207,8 @@ Safe to run again: 00, 01, 02, 09, 10, 11 (read-only, or they only rewrite their
 Long runs show progress when run again:
 
 - **13 export:** while the session is running, it starts nothing and prints the last summary lines and the number of exported files per type. After it ended, it offers to retry the failures only (already exported files are skipped), or to clear everything and start over.
-- **15 import users and providers:** while running, shows progress. At the end it says whether every user and provider was imported (created or mapped). If some failed, fix the cause, move their files from `exports/failed` back to `exports/` and run it again; if some are still waiting, run it again.
-- **17 import patients:** while running, shows successful, failed and left for the current pass, and the failure classes. After it ended, it resets flush to 1 and offers another pass. Failed patient files are moved back between the passes.
+- **15 import users and providers:** while running, shows progress and waits on. At the end it says whether every user and provider was imported (created or mapped). If some failed, fix the cause, move their files from `exports/failed` back to `exports/` and run it again; if some are still waiting, run it again.
+- **17 import patients and relationships:** while running, shows successful, failed and left for the current pass, and the failure classes, then waits on with progress. After it ended, it resets flush to 1 and offers another pass. Failed patient files are moved back between the passes.
 - **19 verify:** while running, shows progress. After it ended, prints the count differences and the report row counts, and offers another run (verified patient files are not checked again).
 
 Run 16 right after 15, and again after any later 15 pass that created more users. It only touches users the import created (not those in 15's before-import list), so re-running it is safe. 08 sets values that are shown first and asked; think before running it twice.

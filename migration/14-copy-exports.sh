@@ -69,4 +69,4 @@ if [ -n "$bad" ]; then
 fi
 echo "File counts match for every type and folder."
 
-next_step "15-import-users.sh" "the counts above match"
+next_step "15-import-users-and-providers.sh" "the counts above match"

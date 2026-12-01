@@ -1,4 +1,4 @@
-# Tests for 15-import-users and 16-copy-password-hashes (HAI-1314). Fake docker for the node run
+# Tests for 15-import-users-and-providers and 16-copy-password-hashes (HAI-1314). Fake docker for the node run
 # (private tmux server); the real test DB for everything else. Seeded fake hashes must never show up
 # in output, logs or files.
 
@@ -45,12 +45,12 @@ FAKE
   cp tests/fixtures/test.env "$WORKDIR/l.env"
   { echo "SOURCE_SERVER_DIR=$WORKDIR/srv"; echo "TARGET_SERVER_DIR=$WORKDIR/tsrv"
     echo "SOURCE_DOCKER=$WORKDIR/bin/docker"; echo "TARGET_DOCKER=$WORKDIR/bin/docker"; } >> "$WORKDIR/l.env"
-  export TMUX_TMPDIR="$WORKDIR"
+  export TMUX_TMPDIR="$WORKDIR" MIGRATION_PROGRESS_SECONDS=1   # the wait checks every second
   trap '_cleanup15' EXIT
   _clear16; _user16 tgt_db 1 daemon NULL "$(_h 1 1)"; _user16 tgt_db 2 alice NULL "$(_h 1 2)"
 }
 _cleanup15() { tmux -S "$WORKDIR/tmux-$(id -u)/default" kill-server >/dev/null 2>&1 || true; testdb.sh sql tgt_db "set global innodb_flush_log_at_trx_commit = 1" >/dev/null 2>&1 || true; _clear16; }
-_run15() { out=$(printf '%s' "$1" | ./15-import-users.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
+_run15() { out=$(printf '%s' "$1" | ./15-import-users-and-providers.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 
 test_import_users_saves_uuid_list_and_runs_node() { _skip_no_tmux && return 0; _setup15
   touch "$WORKDIR/release"
@@ -74,7 +74,7 @@ test_import_users_saves_uuid_list_and_runs_node() { _skip_no_tmux && return 0; _
 test_import_users_shows_progress_while_waiting() { _skip_no_tmux && return 0; _setup15
   echo '{}' > "$WORKDIR/tsrv/exports/c_user.json"; echo '{}' > "$WORKDIR/tsrv/exports/d_user.json"
   ( sleep 3; touch "$WORKDIR/release" ) &
-  out=$(printf 'y\ny\n' | MIGRATION_PROGRESS_SECONDS=1 ./15-import-users.sh "$WORKDIR/l.env" 2>&1); rc=$?
+  out=$(printf 'y\ny\n' | MIGRATION_PROGRESS_SECONDS=1 ./15-import-users-and-providers.sh "$WORKDIR/l.env" 2>&1); rc=$?
   wait
   assert_contains "$out" "3 of 3 users processed (3 created, 0 mapped to existing, 0 failed); 0 of 1 providers processed (0 created, 0 mapped to existing, 0 failed) after"
 }
@@ -168,12 +168,18 @@ test_import_users_not_confirmed_changes_nothing() { _skip_no_tmux && return 0; _
   assert_eq 1 "$(testdb.sh sql tgt_db 'select @@global.innodb_flush_log_at_trx_commit')"
   assert_not_contains "$(tmux ls 2>&1 || true)" "import-users:"
 }
-test_import_users_running_shows_progress_only() { _skip_no_tmux && return 0; _setup15
-  tmux new-session -d -s import-users "sleep 30"
-  mkdir -p "$WORKDIR/tsrv/exports/successful"; echo '{}' > "$WORKDIR/tsrv/exports/successful/a_user.json"
+# Run again while it runs (e.g. after the laptop slept, or Ctrl-C): progress, then it waits on and ends with the verdict.
+test_import_users_running_waits_with_progress_then_verdict() { _skip_no_tmux && return 0; _setup15
+  tmux new-session -d -s import-users "sleep 3"
+  mkdir -p "$WORKDIR/tsrv/exports/successful"; mv "$WORKDIR/tsrv/exports/"*.json "$WORKDIR/tsrv/exports/successful/"
+  printf '# target=local db=tgt_db source=TestSource\nx\n' > "$WORKDIR/target-users-before-import.txt"
   _run15 ""; assert_eq 0 $rc "$out"
   assert_contains "$out" "The user and provider import is running"; assert_contains "$out" "users:     successful: 1,"
-  assert_not_contains "$out" "Proceed?"; assert_not_contains "$out" "Next:"
+  assert_contains "$out" "Nothing started. Waiting for it to end"
+  assert_contains "$out" "... 1 of 1 users processed (1 created, 0 mapped to existing, 0 failed); 1 of 1 providers processed"
+  assert_contains "$out" "(before the first import run: 1, so 1 added)"
+  assert_contains "$out" "All 1 exported providers are imported"; assert_contains "$out" "Next: 16-copy-password-hashes.sh"
+  assert_not_contains "$out" "Proceed?"; [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
 }
 test_import_users_works_in_test_mode() { _skip_no_tmux && return 0; _setup15
   touch "$WORKDIR/release"
@@ -226,7 +232,7 @@ test_hash_copy_nothing_written_to_workdir() { _seed16
 }
 test_hash_copy_refuses_without_before_list() { _seed16
   rm -f "$WORKDIR/target-users-before-import.txt"
-  _run16 $'y\n'; assert_eq 1 $rc "$out"; assert_contains "$out" "run 15-import-users.sh first"
+  _run16 $'y\n'; assert_eq 1 $rc "$out"; assert_contains "$out" "run 15-import-users-and-providers.sh first"
   assert_eq "RANDOM-1/SALT-1" "$(_pwof "$(_h 1 11)")"
 }
 test_hash_copy_refuses_list_without_or_with_wrong_header() { _seed16
@@ -259,5 +265,5 @@ test_before_list_from_other_source_refused() { _seed16
   _run15 $'y\ny\n'; assert_eq 2 $rc "$out"; assert_contains "$out" "source=OtherSite"; assert_not_contains "$out" "Proceed?"
 }
 # m5: importUsers writes the target database: started as kind "cmd".
-test_import_users_started_as_cmd_kind() { grep -q 'start_in_tmux tgt import-users cmd ' 15-import-users.sh || { echo "15 does not start importUsers as kind cmd"; exit 1; }
-  grep -q 'start_in_tmux tgt import-patients cmd ' 17-import-patients.sh || { echo "17 does not start the imports as kind cmd"; exit 1; }; }
+test_import_users_started_as_cmd_kind() { grep -q 'start_in_tmux tgt import-users cmd ' 15-import-users-and-providers.sh || { echo "15 does not start importUsers as kind cmd"; exit 1; }
+  grep -q 'start_in_tmux tgt import-patients cmd ' 17-import-patients-and-relationships.sh || { echo "17 does not start the imports as kind cmd"; exit 1; }; }

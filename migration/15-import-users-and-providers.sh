@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Step 15: import the users, then the providers, on the target server (HAI-1314).
-#   15-import-users.sh [settings-file]
+#   15-import-users-and-providers.sh [settings-file]
 # Saves the uuids of the users that exist on the target before the import (needed by step 16; needs the
 # counts step 13 saved), sets innodb_flush_log_at_trx_commit = 2 for the
 # import, and runs importUsers.js, then importProviders.js (providers point at users; patients, in 17, at providers),
 # in docker containers in tmux session "import-users" on the target, with the console output copied to
 # <TARGET_SERVER_DIR>/logs/import-users-console.log. It waits for the session to end, with progress every 15 s, and
-# prints a summary. Run it again while the session is running to see progress (it starts nothing then).
+# prints a summary. Ctrl-C and a lost connection leave the import running. Run it again while the session is running:
+# it shows progress and waits on (it starts nothing then).
 # Safe to run again: each importer reads only the files still directly in exports/ (processed files are moved into
 # successful/, failed/ or mapped_to_existing/), and when no user or provider file is waiting it starts nothing.
 # At the end it says whether every user and provider is imported; if some failed or are still waiting, it says what
@@ -48,6 +49,8 @@ show_progress() {
 # The verdict: exit 0 and point to 16 when nothing failed or is waiting, else say what to do and exit 1.
 finish() {
   local total
+  # Set before a start; read here when the script only waited for a run started earlier.
+  [ -n "${n_before:-}" ] || n_before=$(grep -c -v '^\(#\|$\)' "$WORKDIR/target-users-before-import.txt" 2>/dev/null || true)
   total=$(tgt_sql "select count(*) from users")
   echo "Users on the target now: $total (before the first import run: $n_before, so $((total - n_before)) added)"
   echo
@@ -72,12 +75,28 @@ finish() {
   exit 1
 }
 
+progress15() {
+  read_counts
+  [ -n "$p_waiting" ] || return 0   # the target could not be read just now
+  echo "  ... $(progress_part users "$u_ok" "$u_failed" "$u_mapped" "$u_waiting"); $(progress_part providers "$p_ok" "$p_failed" "$p_mapped" "$p_waiting") after $1 s"
+}
+# Waits for the session to end (progress every 15 s; a lost connection is retried), then the summary and the verdict.
+wait_and_report() {
+  wait_for_session tgt import-users 15 progress15 || exit $?
+  echo
+  echo "The user and provider import run has ended. Summary:"
+  show_progress
+  local errors; errors=$(run_on tgt "grep -c -i 'error' $q_console 2>/dev/null; true") || errors="?"
+  echo "Lines with 'error' in the console log: ${errors:-0}"
+  finish
+}
+
 if tmux_running tgt import-users; then
   echo "The user and provider import is running (tmux session 'import-users' on the target server; attach with: tmux attach -t import-users)."
   show_progress
   echo
-  echo "Nothing started. Run this script again to see progress."
-  exit 0
+  echo "Nothing started. Waiting for it to end, with progress every 15 s (Ctrl-C is safe: the import keeps running)."
+  wait_and_report
 fi
 
 # Per-table and object counts of both databases: step 13 saves them before the first export.
@@ -134,22 +153,6 @@ fi
 node_cmd() { printf '%s' "$TARGET_DOCKER run --rm --user \"\$(id -u):\$(id -g)\" -e HOME=/tmp --network host -v $q_dir:$q_dir -w $q_dir/repo/src $NODE_IMAGE node $1.js"; }
 start_in_tmux tgt import-users cmd "mkdir -p $q_logs && { $(node_cmd importUsers) && $(node_cmd importProviders); } 2>&1 | tee -a $q_console"
 
-echo "Started. Waiting for it to finish, with progress every 15 s (Ctrl-C is safe: it keeps running, run this script again to see progress)."
-# One file count on the target per progress line (a find in exports/): cheap next to the import. Tests set a shorter interval.
-every=15
-[ "${MIGRATION_UNDER_TEST:-}" != 1 ] || every=${MIGRATION_PROGRESS_SECONDS:-15}
-n=0
-while tmux_running tgt import-users; do
-  sleep 1; n=$((n + 1))
-  if [ $((n % every)) -eq 0 ]; then
-    read_counts
-    echo "  ... $(progress_part users "$u_ok" "$u_failed" "$u_mapped" "$u_waiting"); $(progress_part providers "$p_ok" "$p_failed" "$p_mapped" "$p_waiting") after $n s"
-  fi
-done
-
-echo
-echo "The user and provider import run has ended. Summary:"
-show_progress
-errors=$(run_on tgt "grep -c -i 'error' $q_console 2>/dev/null; true")
-echo "Lines with 'error' in the console log: ${errors:-0}"
-finish
+echo "Started. Waiting for it to finish, with progress every 15 s. Ctrl-C is safe, and so is a lost connection: it keeps"
+echo "running in tmux on the target; run this script again to see progress."
+wait_and_report
