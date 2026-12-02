@@ -230,6 +230,43 @@ test_hash_copy_nothing_written_to_workdir() { _seed16
   assert_eq "$(grep -v '\.before$' "$WORKDIR/.before")" "$(cat "$WORKDIR/.after")"
   assert_eq 0 "$(grep -rl "HASHSEED\|SALT-" "$WORKDIR" 2>/dev/null | grep -v '/\.\(before\|after\)$' | wc -l | tr -d ' ')"
 }
+# HAI-1321: mapped pairs (source uuid -> target uuid) from 09's fyi file; a target retired for its own reason gets the
+# source hash if the source user is active or retired only by 03's lock.
+_retire16() { testdb.sh sql "$1" "update users set retired = 1, retire_reason = '$3' where uuid = '$2'"; }
+_seed16_mapped() { _seed16
+  _user16 src_db 6 eve HASHSEED-6 "$(_h 1 16)"; _user16 tgt_db 6 evet TARGETHASH-6 "$(_h 1 26)"   # copy: active / retired
+  _user16 src_db 7 fay HASHSEED-7 "$(_h 1 17)"; _user16 tgt_db 7 fayt TARGETHASH-7 "$(_h 1 27)"   # copy: 03's lock / retired
+  _user16 src_db 8 gus HASHSEED-8 "$(_h 1 18)"; _user16 tgt_db 8 gust TARGETHASH-8 "$(_h 1 28)"   # no: active / active
+  _user16 src_db 9 hal HASHSEED-9 "$(_h 1 19)"; _user16 tgt_db 9 halt TARGETHASH-9 "$(_h 1 29)"   # no: active / only 06's lock
+  _user16 src_db 10 ida HASHSEED-10 "$(_h 1 20)"; _user16 tgt_db 10 idat TARGETHASH-10 "$(_h 1 30)" # no: retired for real / retired
+  _retire16 tgt_db "$(_h 1 26)" "bulk retired after system migration"
+  _retire16 src_db "$(_h 1 17)" "Migrating from TestSource"; _retire16 tgt_db "$(_h 1 27)" "retired during account management"
+  _retire16 tgt_db "$(_h 1 29)" "Temp - migrating data"
+  _retire16 src_db "$(_h 1 20)" "Left"; _retire16 tgt_db "$(_h 1 30)" "Left"
+  printf '%s\n' "$(_h 1 26)" "$(_h 1 27)" "$(_h 1 28)" "$(_h 1 29)" "$(_h 1 30)" >> "$WORKDIR/target-users-before-import.txt"
+  mkdir -p "$WORKDIR/mappings"
+  { echo "source_uuid,source_username,target_uuid,target_username,source_retired_ignoring_migration_lock,target_retired_ignoring_temp_lock"
+    echo "$(_h 1 16),eve,$(_h 1 26),evet,0,1"; echo "$(_h 1 17),fay,$(_h 1 27),fayt,0,1"
+    echo "$(_h 1 18),gus,$(_h 1 28),gust,0,1"; echo "$(_h 1 19),hal,$(_h 1 29),halt,0,1"
+    echo "$(_h 1 20),ida,$(_h 1 30),idat,0,1"; } > "$WORKDIR/mappings/fyi-retired-differs.csv"
+}
+test_hash_copy_mapped_users_retired_on_target_only() { _seed16_mapped
+  _run16 $'y\n'; assert_eq 0 $rc "$out"
+  assert_eq "HASHSEED-6/SALT-6" "$(_pwof "$(_h 1 26)")"
+  assert_eq "HASHSEED-7/SALT-7" "$(_pwof "$(_h 1 27)")"
+  assert_eq "TARGETHASH-8/SALT-8" "$(_pwof "$(_h 1 28)")"     # active on both: target password kept
+  assert_eq "TARGETHASH-9/SALT-9" "$(_pwof "$(_h 1 29)")"     # retired only by 06's lock
+  assert_eq "TARGETHASH-10/SALT-10" "$(_pwof "$(_h 1 30)")"   # retired on the source for its own reason
+  assert_contains "$out" "Password hashes copied for 2 users"
+  assert_contains "$out" "Password hashes copied for 2 mapped users retired on the target"
+  assert_not_contains "$out" "HASHSEED"
+  rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
+}
+test_hash_copy_without_fyi_file_copies_imported_only() { _seed16; rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
+  _run16 $'y\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "fyi-retired-differs.csv not found"
+  assert_contains "$out" "Password hashes copied for 0 mapped users"
+}
 test_hash_copy_refuses_without_before_list() { _seed16
   rm -f "$WORKDIR/target-users-before-import.txt"
   _run16 $'y\n'; assert_eq 1 $rc "$out"; assert_contains "$out" "run 15-import-users-and-providers.sh first"
