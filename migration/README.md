@@ -105,7 +105,7 @@ Steps 00 to 02 can be run days earlier, and again on the day.
 ### On the day: lock both servers
 
 **03 `03-lock-source.sh`** Retires every source user except the migrating user, with the reason `Migrating from <SOURCE_NAME>`. Shows the counts before and after; if any user is still not retired afterwards (for example one created during the update), it stops with exit 1: run it again. [8] Skipped in test mode.
-- Do by hand: disable 2FA for the migrating user on the source [6.1]. Disable the backups in cron on the source and on the target [7, 11] (one reminder for both; the wiki lists it twice).
+- Do by hand: disable 2FA for the migrating user on the source [6.1]. Disable the backups in cron on the source and on the target [7, 11] (one reminder for both; the wiki lists it twice): `sudo crontab -e` (root's crontab) and comment out the `mysql-backup` (`/usr/local/sbin/mysqlbackup.sh`) and `backup-az` (`/usr/local/sbin/backupAzure.sh`) lines. `mysql-archive` stays on.
 - Check: only the migrating user can still log in.
 
 **04 `04-check-no-sessions.sh`** Restarts the source OpenMRS, which drops all logged-in sessions (they are kept in memory, there is nothing to query). [17] It runs right after 03, before any backup or the dossier sequence copy: a user still logged in could otherwise register patients after the backup (05) or hand out dossier numbers after 08 copied the sequence. Skipped in test mode.
@@ -178,11 +178,11 @@ Run these after both servers are locked, so users and concepts added on the day 
 ### Open the server
 
 **22 `22-open-target.sh`** The step that lets users in. Run it only when everything above is done and checked. It refuses, with nothing changed, while the indexing line added by 08 (`hibernate.search.indexing.listeners.enabled=false`) is still in `TARGET_RUNTIME_PROPERTIES` (run 20 first), or when it cannot read that file. It asks whether 16 (password hashes copied after the last 15 run), 17, 18, 19, 20 and 21 are finished and reviewed (anything but yes stops with nothing changed). Then it un-retires users retired by this migration only: reason `Temp - migrating data` and `Migrating from <SOURCE_NAME>` [40]. Users retired for any other reason stay retired. It warns if `innodb_flush_log_at_trx_commit` is not 1. (Un-retiring is SQL in this script until the importer does it.)
-- Do by hand: re-enable backups in cron on the target and run one [42]. Re-enable 2FA for the migrating user [43].
+- Do by hand: re-enable backups in cron on the target and run one [42]: `sudo crontab -e`, un-comment the `mysql-backup` and `backup-az` lines, then run `sudo /usr/local/sbin/mysqlbackup.sh` once. Re-enable 2FA for the migrating user [43].
 - Check: users can log in to the target, flush is 1, a backup ran, 2FA is on.
 
 **23 `23-shutdown-source.sh`** `docker compose down` in `SOURCE_COMPOSE_DIR` on the source. [41] Skipped in test mode.
-- Do by hand: keep the backups off on the source (the cron entry stays disabled).
+- Do by hand: keep the backups off on the source (the `mysql-backup` and `backup-az` lines in root's crontab stay commented out).
 - Check: the source containers are stopped.
 
 **24 `24-archive-and-clean.sh`** Asks whether `invalid-identifiers*.csv` was passed to the Haiti team through the usual channel (not Jira) [47]. Streams the source `logs/` (export console log, export-side `source-data-fixes` and `source-data-review` CSVs) through the laptop into `<TARGET_SERVER_DIR>/source-logs/` (confirmed). Creates a password-protected 7z archive `<SOURCE_NAME>-exports-<date>.7z` on the target holding `exports/`, `logs/` (importer and verifier logs, `app.log`, `visits-before-birthdate*`, `verify-users*`, `complex-obs-missing*`, `verify-failures*`, `conflicts-*`, `invalid-identifiers*` and the other report CSVs), `source-logs/` and `mappings/` (7z asks for the password on the server's terminal). It asks whether the archive was copied to the backup location, then deletes the migration's leftovers from both servers and the laptop. [46] The archive is kept on the target.

@@ -19,7 +19,7 @@ test_lock_source_retires_all_but_migrating_user() { _seed_users src_db; _lenv MI
   assert_eq "alice,bob,ccIntegrationUser" "$(_retired src_db)"
   assert_eq "0" "$(testdb.sh sql src_db "select retired from users where username='migrator'")"
   assert_eq "11" "$(testdb.sh sql src_db "select retired_by from users where username='alice'")"
-  assert_contains "$out" "2FA"; assert_contains "$out" "cron"; assert_contains "$out" "Next: 04-check-no-sessions.sh"
+  assert_contains "$out" "2FA"; assert_contains "$out" "cron"; assert_contains "$out" "backupAzure.sh"; assert_contains "$out" "mysql-archive stays on"; assert_contains "$out" "Next: 04-check-no-sessions.sh"
 }
 test_lock_source_reason_exact() { _seed_users src_db; _lenv MIGRATION_MODE=real SOURCE_NAME=hsn
   printf 'y\n' | ./03-lock-source.sh "$WORKDIR/l.env" >/dev/null 2>&1

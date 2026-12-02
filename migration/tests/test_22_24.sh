@@ -30,7 +30,7 @@ test_open_target_unretires_both_reasons_only() { _seed22; _l22env MIGRATION_MODE
   assert_eq "Left the clinic" "$(testdb.sh sql tgt_db "select retire_reason from users where username='carol'")"
   assert_eq "NULL|NULL|NULL" "$(testdb.sh sql tgt_db "select concat(ifnull(retire_reason,'NULL'),'|',ifnull(retired_by,'NULL'),'|',ifnull(date_retired,'NULL')) from users where username='alice'")"
   assert_contains "$out" "1 users retired with reason 'Temp - migrating data'"
-  assert_contains "$out" "[43]"; assert_contains "$out" "[42]"; assert_contains "$out" "Next: 23-shutdown-source.sh"
+  assert_contains "$out" "[43]"; assert_contains "$out" "[42]"; assert_contains "$out" "mysqlbackup.sh once"; assert_contains "$out" "Next: 23-shutdown-source.sh"
 }
 test_open_target_zero_rows_skips_write() { _seed22; testdb.sh sql tgt_db "update users set retired=0 where retire_reason like 'Temp%' or retire_reason like 'Migrating%'"; _l22env
   out=$(printf 'y\ny\ny\ny\ny\ny\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
@@ -51,7 +51,7 @@ test_shutdown_runs_compose_down_with_setting() { mkdir -p "$WORKDIR/stub" "$WORK
   printf '#!/usr/bin/env bash\necho "$*" >> "$WORKDIR/dk.argv"\n' > "$WORKDIR/stub/mydocker"; chmod +x "$WORKDIR/stub/mydocker"; rm -f "$WORKDIR/dk.argv"
   _l22env MIGRATION_MODE=real SOURCE_COMPOSE_DIR="$WORKDIR/compose" "SOURCE_DOCKER=$WORKDIR/stub/mydocker"
   out=$(printf 'y\n' | ./23-shutdown-source.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
-  assert_eq "compose down" "$(cat "$WORKDIR/dk.argv")"; assert_contains "$out" "[41]"; assert_contains "$out" "Next: 24-archive-and-clean.sh"
+  assert_eq "compose down" "$(cat "$WORKDIR/dk.argv")"; assert_contains "$out" "[41]"; assert_contains "$out" "backup-az"; assert_contains "$out" "Next: 24-archive-and-clean.sh"
 }
 
 # 24 with separate server dirs: S = source ($WORKDIR/srv24), T = target ($WORKDIR/tsrv24); the laptop keeps $WORKDIR.
