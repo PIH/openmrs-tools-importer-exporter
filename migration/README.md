@@ -172,7 +172,7 @@ Run these after both servers are locked, so users and concepts added on the day 
 **20 `20-rebuild-index.sh`** Removes the indexing line added by 08, restarts the target, waits, and rebuilds the search index with a synchronous call (asks for the migrating user's OpenMRS password). [36] It refuses, with nothing changed, while `import-users`, `import-patients` or `verify` is running on the target, and until 17 and 19 have finished (`logs/import-patients.done` and `logs/verify.done` in `TARGET_SERVER_DIR`).
 - Check: a patient search in the target UI finds a migrated patient.
 
-**21 `21-spot-checks.sh`** Read-only. Patients per Health Center value on the target, with the source facility marked [38]. Asks for dossier numbers and searches each through REST (prints uuid and identifier only) [39].
+**21 `21-spot-checks.sh`** Read-only. Patients per Health Center value on the target, with the source facility marked [38]. Asks for dossier numbers and searches each through REST (prints uuid and identifier only) [39]. The dossier numbers are typed in by hand: pick a few patients on the source (for example in the source UI) and note their dossier numbers before running it.
 - Check: the Health Center counts look like the source's patients, and the numbers you typed are found.
 
 ### Open the server
