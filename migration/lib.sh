@@ -80,6 +80,18 @@ run_on() {
   if [ "$host" = local ]; then bash -c "$cmd"; else ssh "${_SSH_OPTS[@]}" "$host" "$cmd"; fi
 }
 
+# remote_test src|tgt TEST: runs the shell condition TEST (e.g. "[ -f /x ]") on that server: returns 0 when it holds,
+# 1 when it doesn't. When the check can't run at all (ssh can't connect, ...), it stops the script with exit 2 instead
+# of reading as "doesn't hold" (a missing folder and an unreachable server are different things).
+remote_test() {
+  local side=$1 cond=$2 out
+  out=$(run_on "$side" "if $cond; then echo yes; else echo no; fi") || true
+  out=${out##*$'\n'}
+  case "$out" in yes) return 0 ;; no) return 1 ;; esac
+  echo "Could not check on the $side server (ssh or the command failed), stopping: $cond" >&2
+  exit 2
+}
+
 # run_on_tty src|tgt CMD: like run_on, but with a terminal (ssh -t) so the command can prompt (e.g. 7z asking for a password).
 # stdin must be the operator's terminal. Local hosts run the command directly.
 run_on_tty() {

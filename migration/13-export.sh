@@ -96,9 +96,9 @@ suffix_csvs() {
 }
 
 # Previous run: exports or logs present.
-if run_on src "[ -n \"\$(ls -A $q_exports $q_logs 2>/dev/null)\" ]"; then
+if remote_test src "[ -n \"\$(ls -A $q_exports $q_logs 2>/dev/null)\" ]"; then
   finished=0
-  if run_on src "[ -f $q_done ]"; then
+  if remote_test src "[ -f $q_done ]"; then
     finished=1
     echo "The export has finished: all four exporters ran to the end (tmux session 'export' has ended). Summary:"
   else

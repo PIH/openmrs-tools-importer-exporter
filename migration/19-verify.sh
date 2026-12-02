@@ -163,7 +163,7 @@ fi
 refuse_while_running tgt "the verification needs the import to have ended (15-import-users-and-providers.sh / 17-import-patients-and-relationships.sh show progress)" import-users import-patients
 
 restart_needed=0
-if run_on tgt "[ -f $q_done ]"; then
+if remote_test tgt "[ -f $q_done ]"; then
   echo "The verification has finished. Summary:"
   report
   if ! ( confirm "start the verification again (the console log is moved aside; verified patient files are not checked again)" ); then
@@ -171,7 +171,7 @@ if run_on tgt "[ -f $q_done ]"; then
     exit 0
   fi
   restart_needed=1
-elif run_on tgt "[ -s $q_console ]"; then
+elif remote_test tgt "[ -s $q_console ]"; then
   echo "The session 'verify' is not running and the verification did not finish (no finished marker; the console log exists)."
   echo "Read the console log ($TARGET_SERVER_DIR/logs/verify-console.log) for the cause."
   confirm "start the verification again (the console log is moved aside)"

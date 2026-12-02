@@ -23,14 +23,14 @@ sdir=${SOURCE_SERVER_DIR%/}; tdir=${TARGET_SERVER_DIR%/}
 is_yes() { case "$1" in y|Y|yes|YES|Yes) return 0 ;; esac; return 1; }
 
 archive="$tdir/$SOURCE_NAME-exports-$(date +%Y%m%d).7z"
-if run_on tgt "test -e $(printf '%q' "$archive")"; then
+if remote_test tgt "test -e $(printf '%q' "$archive")"; then
   echo "Refusing: $archive already exists on the target (7z would update it, possibly under a different password). Move or remove it first." >&2
   exit 2
 fi
 
 q_tdir=$(printf '%q' "$tdir"); q_slogs=$(printf '%q' "$sdir/logs")
 echo "--- source logs (export report CSVs) into $tdir/source-logs, so they go into the archive ---"
-if run_on src "[ -d $q_slogs ]"; then
+if remote_test src "[ -d $q_slogs ]"; then
   src_cmd="tar c -C $q_slogs ."
   tgt_cmd="mkdir -p $q_tdir/source-logs && tar x -C $q_tdir/source-logs"
   _dim "[source cmd] $src_cmd"

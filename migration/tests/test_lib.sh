@@ -2,6 +2,12 @@
 
 test_require_settings_names_missing() { out=$( (FOO=; require_settings FOO) 2>&1 ); assert_eq 2 $?; assert_contains "$out" "FOO"; }
 test_run_on_local_runs_directly()    { assert_eq "hi" "$(run_on src 'echo hi')"; }
+test_remote_test_true_false_and_unreachable() {
+  remote_test src "[ -d $WORKDIR ]" || { echo "existing dir read as missing"; exit 1; }
+  ! remote_test src "[ -d $WORKDIR/nope ]" || { echo "missing dir read as there"; exit 1; }
+  out=$( (SOURCE_HOST=no-such-host.invalid; remote_test src "[ -d /tmp ]"; echo after) 2>&1 ); assert_eq 2 $? "$out"
+  assert_contains "$out" "Could not check on the src server"; assert_not_contains "$out" after
+}
 test_src_sql_prints_sql_and_returns_rows() { out=$(src_sql "select 1+1" 2>&1); assert_contains "$out" "select 1+1"; assert_contains "$out" "2"; }
 test_confirm_no_exits_1()            { assert_exit 1 bash -c 'source lib.sh; confirm x </dev/null'; }   # no tty → treated as "no"
 # Compares before/after: other test files leave retired users in src_db, so an absolute 0 only holds when run alone.

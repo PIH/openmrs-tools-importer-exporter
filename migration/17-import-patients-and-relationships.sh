@@ -78,7 +78,7 @@ refuse_while_running tgt "the verification must not run during the import (19-ve
 
 # Start another pass (or the first one): called after the previous run's marker/console log were handled.
 restart_needed=0
-if run_on tgt "[ -f $q_done ]"; then
+if remote_test tgt "[ -f $q_done ]"; then
   echo "The patient import has finished (both patient passes, relationships). Summary:"
   show_progress
   echo
@@ -105,7 +105,7 @@ if run_on tgt "[ -f $q_done ]"; then
     exit 0
   fi
   restart_needed=1
-elif run_on tgt "[ -s $q_console ]"; then
+elif remote_test tgt "[ -s $q_console ]"; then
   echo "The session 'import-patients' is not running and the import did not finish (no finished marker; the console log exists). Summary so far:"
   show_progress
   echo "Read the console log ($TARGET_SERVER_DIR/logs/import-patients-console.log) for the cause. Files already imported are in exports/successful and are not read again."
