@@ -24,7 +24,7 @@ for d in $COPY_DIRS; do
   q_sdir=$(printf '%q' "$SOURCE_DATA_DIR/$d"); q_tdir=$(printf '%q' "$TARGET_DATA_DIR/$d")
   q_szip=$(printf '%q' "$SOURCE_SERVER_DIR/files-$d.zip"); q_tzip=$(printf '%q' "$TARGET_SERVER_DIR/files-$d.zip")
   q_csv=$(printf '%q' "$TARGET_SERVER_DIR/logs/conflicts-$d.csv")
-  if ! run_on src "${SOURCE_FILE_SUDO:-} test -d $q_sdir"; then
+  if ! remote_test src "${SOURCE_FILE_SUDO:-} test -d $q_sdir"; then
     echo "$d: skipped (not in $SOURCE_DATA_DIR)"
     continue
   fi

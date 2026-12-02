@@ -136,7 +136,7 @@ _setup() {
   qdir=$(printf '%q' "$dir"); qrepo=$(printf '%q' "$repo"); qurl=$(printf '%q' "$REPO_URL"); qref=$(printf '%q' "$REPO_REF")
   echo; echo "--- $label server: $dir ---"
 
-  if run_on "$side" "test -d $qrepo/.git"; then
+  if remote_test "$side" "test -d $qrepo/.git"; then
     # On a branch, the merge moves it forward to the fetched commit and fails the step if it can't (local changes or
     # commits); on a tag or commit (detached HEAD) there is nothing to merge.
     _work "$side" "git -C $qrepo fetch --tags && git -C $qrepo checkout $qref && if git -C $qrepo symbolic-ref -q HEAD >/dev/null; then git -C $qrepo merge --ff-only '@{u}'; fi"

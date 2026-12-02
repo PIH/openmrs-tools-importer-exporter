@@ -19,7 +19,7 @@ require_settings TARGET_RUNTIME_PROPERTIES TARGET_RESTART_CMD TARGET_WAIT_URL TA
 # The restart would cut a running import or verification short, and indexing must stay off until both have ended.
 refuse_while_running tgt "the target must not be restarted and re-indexed during the import or the verification" import-users import-patients verify
 for marker in import-patients.done verify.done; do
-  if ! run_on tgt "[ -f $(printf '%q' "$TARGET_SERVER_DIR/logs/$marker") ]"; then
+  if ! remote_test tgt "[ -f $(printf '%q' "$TARGET_SERVER_DIR/logs/$marker") ]"; then
     echo "$TARGET_SERVER_DIR/logs/$marker is missing on the target: run 17-import-patients-and-relationships.sh and 19-verify.sh to the end first (each writes its marker when it has finished). Nothing changed." >&2
     exit 1
   fi

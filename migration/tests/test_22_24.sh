@@ -91,6 +91,11 @@ test_clean_source_logs_copy_declined_stops() { _seed24; _l24env
   _run24 'n\n'; assert_eq 1 $rc "$out"; assert_not_contains "$out" "team on the ground"
   [ ! -e "$WORKDIR/7z.argv" ] && [ -d "$S/logs" ] || { echo "went on"; exit 1; }
 }
+test_clean_stops_when_source_unreachable() { _seed24; _l24env SOURCE_HOST=no-such-host.invalid
+  _run24 'y\ny\ny\ny\ny\ny\ny\n'; assert_eq 2 $rc "$out"
+  assert_contains "$out" "Could not check on the src server"; assert_not_contains "$out" "nothing to copy"
+  [ -d "$T/exports" ] && [ ! -e "$WORKDIR/7z.argv" ] || { echo "went on"; exit 1; }
+}
 test_clean_without_source_logs_archives_the_rest() { _seed24; _l24env; rm -rf "$S/logs"
   _run24 'y\ny\nn\n'; assert_eq 1 $rc "$out"
   assert_contains "$out" "no logs folder on the source"
