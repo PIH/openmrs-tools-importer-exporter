@@ -49,6 +49,15 @@ echo "Please share these with the team on the ground via the usual channels befo
 a=$(ask "Shared, continue with the archive? [y/N]")
 is_yes "$a" || { echo "Not confirmed, stopping before the archive and before anything is deleted." >&2; exit 1; }
 
+# 22's list of mapped users retired on the target is on this machine: copy it into the target's logs/ so it is archived.
+retired_list="$WORKDIR/logs/mapped-users-retired-on-target-$SOURCE_NAME.csv"
+if [ -f "$retired_list" ]; then
+  dest="$tdir/logs/$(basename "$retired_list")"
+  _dim "[target cmd] cat > $(printf '%q' "$dest") (from $retired_list)"
+  confirm "copy $retired_list into $tdir/logs on the TARGET server, for the archive"
+  run_on tgt "mkdir -p $q_tdir/logs && umask 077 && cat > $(printf '%q' "$dest")" < "$retired_list"
+fi
+
 # What goes in the archive: the folders that exist (7z stops on a missing one).
 items=$(run_on tgt "cd $q_tdir && for d in exports logs source-logs mappings; do [ -e \$d ] && echo \$d; done; true" | tr '\n' ' ')
 items=${items% }

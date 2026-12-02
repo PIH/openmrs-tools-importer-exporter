@@ -68,8 +68,9 @@ else
 fi
 
 # Mapped users keep their target account's state, so a user active on the source whose target account is retired
-# (09's fyi-retired-differs.csv: source 0, target 1) can't log in after the migration. Nothing is changed here: the
-# accounts still retired are listed (uuid, username, retire reason) in a file on this machine, not on the screen.
+# (09's fyi-retired-differs.csv: source 0, target 1) can't log in after the migration (HAI-1321). The accounts still
+# retired are listed (uuid, username, retire reason) in a file on this machine, not on the screen, and 22 offers to
+# un-retire them; anything but yes leaves them retired. 24 puts the file in the archive.
 echo "--- mapped users active on the source whose target account is retired"
 fyi="$WORKDIR/mappings/fyi-retired-differs.csv"
 if [ ! -f "$fyi" ]; then
@@ -86,7 +87,17 @@ else
     } > "$list"
     n=$(( $(wc -l < "$list") - 1 ))
     echo "$n mapped user(s) are active on the source and still retired on the target; list (with usernames) in $list"
-    [ "$n" -eq 0 ] || echo "Not changed here: reactivate by hand (account management) the ones who still work at $SOURCE_NAME."
+    if [ "$n" -gt 0 ]; then
+      sql="update users set retired = 0, retire_reason = null, retired_by = null, date_retired = null where retired = 1 and uuid in ($in_list)"
+      _dim "[target SQL] $sql"
+      a=$(ask "Un-retire these $n target account(s)? Check the list first; some may have been retired on purpose. [y/N]")
+      if is_yes "$a"; then
+        _mysql_run tgt "$sql"
+        echo "Un-retired $n target account(s)."
+      else
+        echo "Left retired; reactivate by hand (account management) the ones who still work at $SOURCE_NAME."
+      fi
+    fi
   fi
 fi
 
