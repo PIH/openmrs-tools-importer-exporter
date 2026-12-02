@@ -12,7 +12,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/lib.sh"
 load_settings "${1:-}"
 step_header 22 "open the target"
-require_settings TARGET_MYSQL_CONTAINER TARGET_DB SOURCE_NAME TARGET_RUNTIME_PROPERTIES
+require_settings TARGET_MYSQL_CONTAINER TARGET_DB SOURCE_NAME TARGET_RUNTIME_PROPERTIES DOSSIER_PREFIX SOURCE_FACILITY_UUID
 
 is_yes() { case "$1" in y|Y|yes|YES|Yes) return 0 ;; esac; return 1; }
 
@@ -32,6 +32,31 @@ if [ "$flush" != 1 ]; then
   echo "!!! Set it back to 1 (durable commits) before the target goes live." >&2
 else
   echo "innodb_flush_log_at_trx_commit = 1 (ok)"
+fi
+
+# Dossier numbers for new patients at the source facility: the target's generator with DOSSIER_PREFIX must be seeded
+# (08), have automatic generation on for the facility, and not hand out a number already in use. pihcore turns the
+# option on at startup once the generator is seeded (HAI-1248), except where allowUnseededIdentifierGenerators is set
+# (e.g. a local test server). Read-only: only warns.
+qp=$(sql_quote "$DOSSIER_PREFIX")
+dossier=$(tgt_sql "select o.id, o.automatic_generation_enabled, s.next_sequence_value, (select count(*) from patient_identifier i where i.identifier_type = o.identifier_type and i.voided = 0 and i.identifier like concat(s.prefix, '%') and i.identifier regexp concat('^', s.prefix, '[0-9]+\$') and cast(substring(i.identifier, char_length(s.prefix) + 1) as unsigned) >= s.next_sequence_value) from idgen_auto_generation_option o join location l on l.location_id = o.location join idgen_seq_id_gen s on s.id = o.source where l.uuid = $(sql_quote "$SOURCE_FACILITY_UUID") and s.prefix = $qp")
+read -r opt_id auto_on next_seq in_use <<<"$dossier" || true
+if [ -z "$opt_id" ]; then
+  echo "!!! WARNING: no dossier generator with prefix '$DOSSIER_PREFIX' is set up for the source facility ($SOURCE_FACILITY_UUID) on the target." >&2
+  echo "!!! New patients registered there get no dossier number. Not changed by this script." >&2
+elif [ "$next_seq" -lt 0 ] 2>/dev/null; then
+  echo "!!! WARNING: the '$DOSSIER_PREFIX' dossier generator on the target is not seeded (next_sequence_value $next_seq): run 08 part 1. Not changed by this script." >&2
+elif [ "$auto_on" != 1 ]; then
+  echo "!!! WARNING: automatic dossier generation is OFF for the source facility on the target (idgen_auto_generation_option id $opt_id):" >&2
+  echo "!!! registering a patient there fails with 'Unable to generate dossier number'. pihcore turns it on at startup once the" >&2
+  echo "!!! generator is seeded, unless the server allows unseeded generators (allowUnseededIdentifierGenerators, e.g. a local" >&2
+  echo "!!! config). Turn it on: update idgen_auto_generation_option set automatic_generation_enabled = 1 where id = $opt_id;" >&2
+  echo "!!! then restart the target. Not changed by this script." >&2
+elif [ "${in_use:-0}" -gt 0 ]; then
+  echo "!!! WARNING: $in_use '$DOSSIER_PREFIX' dossier number(s) on the target are at or above the generator's next value ($next_seq):" >&2
+  echo "!!! the generator would hand out numbers already in use. Not changed by this script." >&2
+else
+  echo "dossier numbers: '$DOSSIER_PREFIX' generator seeded (next $next_seq), automatic generation on for the source facility, no number in use at or above it (ok)"
 fi
 
 echo

@@ -167,6 +167,33 @@ test_open_target_lists_and_offers_to_unretire_mapped_users() {
   assert_contains "$out" "fyi-retired-differs.csv is not there"
   rm -f "$WORKDIR/logs/mapped-users-retired-on-target-TestSource.csv"
 }
+# Dossier generator for the source facility (test.env: DOSSIER_PREFIX=TST, SOURCE_FACILITY_UUID=1111...).
+_dossier22() { local seq=$1 auto=$2; shift 2
+  testdb.sh sql tgt_db "delete from idgen_auto_generation_option; delete from idgen_seq_id_gen; delete from patient_identifier;
+    insert ignore into location(name,date_created,uuid) values('Facility',now(),'11111111-1111-1111-1111-111111111111');
+    insert into idgen_seq_id_gen(id,next_sequence_value,base_character_set,first_identifier_base,prefix) values(1,$seq,'0123456789','0','TST');
+    insert into idgen_auto_generation_option(identifier_type,source,automatic_generation_enabled,location,uuid)
+      select 4,1,$auto,location_id,'opt1' from location where uuid = '11111111-1111-1111-1111-111111111111'"
+  local n; for n in "$@"; do testdb.sh sql tgt_db "insert into patient_identifier(patient_id,identifier,identifier_type,uuid) values(1,'$n',4,uuid())"; done
+}
+test_open_target_checks_dossier_generator() { _seed22; _l22env
+  _dossier22 100 1 TST000099 TST000005
+  out=$(printf 'y\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
+  assert_contains "$out" "dossier numbers: 'TST' generator seeded (next 100), automatic generation on"
+  _dossier22 100 0
+  out=$(printf 'y\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
+  assert_contains "$out" "automatic dossier generation is OFF"; assert_contains "$out" "where id = "
+  _dossier22 -1 0
+  out=$(printf 'y\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
+  assert_contains "$out" "is not seeded (next_sequence_value -1)"
+  _dossier22 100 1 TST000100 TST000250
+  out=$(printf 'y\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
+  assert_contains "$out" "2 'TST' dossier number(s) on the target are at or above"
+  testdb.sh sql tgt_db "delete from idgen_auto_generation_option"
+  out=$(printf 'y\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
+  assert_contains "$out" "no dossier generator with prefix 'TST'"
+  testdb.sh sql tgt_db "delete from idgen_seq_id_gen; delete from patient_identifier"
+}
 test_open_target_banner_and_items() { _seed22; _l22env
   out=$(printf 'y\ny\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
   assert_contains "$out" "lets users log in to the TARGET (production in real mode)"
