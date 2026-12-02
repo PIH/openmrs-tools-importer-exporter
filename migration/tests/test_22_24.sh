@@ -72,7 +72,7 @@ test_clean_asks_about_site_reports_before_archive() { _seed24; _l24env
   assert_contains "$out" "$T/logs/visits-before-birthdate-TestSource.csv: 2 rows"
   assert_contains "$out" "$T/source-logs/source-data-review-TestSource.csv: 0 rows"
   assert_contains "$out" "$T/source-logs/source-data-fixes*.csv: none"
-  assert_contains "$out" "team on the ground"; assert_contains "$out" "not Jira"
+  assert_contains "$out" "team on the ground"; assert_not_contains "$out" "Jira"
   [ -d "$T/exports" ] && [ -f "$T/logs/invalid-identifiers-TestSource.csv" ] || { echo "changed"; exit 1; }
   [ ! -e "$WORKDIR/7z.argv" ] || { echo "7z ran"; exit 1; }
 }

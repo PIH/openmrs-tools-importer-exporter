@@ -45,7 +45,7 @@ fi
 # in source-logs/ (copied above). Row counts only.
 echo "--- reports for the team on the ground ---"
 run_on tgt "cd $q_tdir && for p in logs/invalid-identifiers logs/visits-before-birthdate source-logs/source-data-fixes source-logs/source-data-review; do found=; for f in \$p*.csv; do [ -f \"\$f\" ] || continue; found=1; n=\$(wc -l < \"\$f\"); echo \"  $tdir/\$f: \$(( n > 0 ? n - 1 : 0 )) rows\"; done; [ -n \"\$found\" ] || echo \"  $tdir/\$p*.csv: none\"; done"
-echo "Please share these with the team on the ground via the usual channels (not Jira) before continuing with the archive."
+echo "Please share these with the team on the ground via the usual channels before continuing with the archive."
 a=$(ask "Shared, continue with the archive? [y/N]")
 is_yes "$a" || { echo "Not confirmed, stopping before the archive and before anything is deleted." >&2; exit 1; }
 
