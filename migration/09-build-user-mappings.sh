@@ -128,6 +128,7 @@ for kind in user provider; do
 done
 echo "Files in $map_dir: user_mappings.csv provider_mappings.csv (+ UnknownProvider line), review-email-conflicts.csv, fyi-retired-differs.csv, unmatched-users.csv"
 echo "Read review-email-conflicts.csv (nothing is mapped for those) and fyi-retired-differs.csv; unmatched users are created by the import."
+echo "fyi-retired-differs.csv rows active on the source and retired on the target: 16 gives those target accounts the source password and 22 un-retires them (HAI-1321)."
 echo "Put your own decisions in user_mappings.manual.csv / provider_mappings.manual.csv (never edit the generated files: every run of 09 rewrites them)."
 
 next_step "10-build-concept-name-mappings.sh" "run this on the day after steps 03 and 06 (so the lists are current); for a 2nd or later site the earlier import is already in, so its users match too; read the review lists"

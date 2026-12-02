@@ -150,7 +150,7 @@ test_open_target_lists_and_offers_to_unretire_mapped_users() {
   # declined: list written, accounts stay retired, the step still finishes
   out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_contains "$out" "2 mapped user(s) are active on the source and still retired on the target"
-  assert_not_contains "$out" "erin"; assert_contains "$out" "Left retired"; assert_contains "$out" "Next: 23-shutdown-source.sh"
+  assert_not_contains "$out" "erin"; assert_contains "$out" "HAI-1321: these are un-retired"; assert_contains "$out" "Left retired"; assert_contains "$out" "Next: 23-shutdown-source.sh"
   list="$WORKDIR/logs/mapped-users-retired-on-target-TestSource.csv"
   assert_eq 3 "$(wc -l < "$list" | tr -d ' ')"; assert_contains "$(cat "$list")" "$U1,erin,bulk retired after system migration"
   assert_eq 2 "$(testdb.sh sql tgt_db "select count(*) from users where retired=1 and user_id in (15,16)")"
