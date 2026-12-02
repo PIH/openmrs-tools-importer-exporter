@@ -51,8 +51,11 @@ wait_for_target
 echo "--- Part 3: rebuild the search index as $MIGRATING_USERNAME (synchronous, up to ${WAIT_TIMEOUT_SECONDS}s)"
 pw=$(ask_secret "OpenMRS password of $MIGRATING_USERNAME on the target (not shown):")
 start=$SECONDS
-tgt_cmd_write_stdin "curl --fail -sS --max-time $WAIT_TIMEOUT_SECONDS --config - -X POST -H 'Content-Type: application/json' -H 'Accept: application/json' -d '{\"async\": false}' -o /dev/null -w 'HTTP result: %{http_code}\n' $(q "$TARGET_OPENMRS_URL/ws/rest/v1/searchindexupdate")" \
-  "$(curl_user_config "$MIGRATING_USERNAME" "$pw")"
+rebuild="curl --fail -sS --max-time $WAIT_TIMEOUT_SECONDS --config - -X POST -H 'Content-Type: application/json' -H 'Accept: application/json' -d '{\"async\": false}' -o /dev/null -w 'HTTP result: %{http_code}\n' $(q "$TARGET_OPENMRS_URL/ws/rest/v1/searchindexupdate")"
+# As tgt_cmd_write_stdin, with a "still running" line every minute while the server rebuilds.
+_dim "[target cmd] $rebuild (credentials on stdin)"
+confirm "run this command on the TARGET server"
+run_with_progress "index rebuild" run_on tgt "$rebuild" < <(printf '%s\n' "$(curl_user_config "$MIGRATING_USERNAME" "$pw")")
 unset pw
 echo "The index is rebuilt (took $((SECONDS - start))s); puppet can run on the target again now."
 

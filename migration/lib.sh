@@ -376,16 +376,36 @@ start_in_tmux() {
   run_on "$side" "tmux new-session -d -s $session $(printf '%q' "$cmd")"
 }
 
-# wait_for_target: polls TARGET_WAIT_URL (curl on the target server) every 10 s, up to WAIT_TIMEOUT_SECONDS.
+# wait_for_target: polls TARGET_WAIT_URL (curl on the target server) every 10 s, up to WAIT_TIMEOUT_SECONDS. Says it is
+# still waiting every PROGRESS_SECONDS (default 60), so a slow start doesn't look like a hang.
 wait_for_target() {
   local url=${TARGET_WAIT_URL:?TARGET_WAIT_URL not set} timeout=${WAIT_TIMEOUT_SECONDS:-1800} start=$SECONDS left
+  local every=${PROGRESS_SECONDS:-60} next
+  next=$every
   echo "Waiting for $url (up to ${timeout}s)..." >&2
   while ! run_on tgt "curl -fsS -o /dev/null '$url'" >/dev/null 2>&1; do
     left=$(( timeout - (SECONDS - start) ))
     if [ "$left" -le 0 ]; then echo "Timed out waiting for $url" >&2; return 1; fi
+    if [ $((SECONDS - start)) -ge "$next" ]; then
+      echo "  still waiting for $url ($((SECONDS - start))s of up to ${timeout}s)" >&2
+      next=$((next + every))
+    fi
     sleep $(( left < 10 ? left : 10 ))
   done
-  echo "$url is up" >&2
+  echo "$url is up (after $((SECONDS - start))s)" >&2
+}
+
+# run_with_progress LABEL CMD [ARGS...]: runs CMD (its stdin, stdout and exit status are CMD's) and prints
+# "  LABEL: still running (Ns)" to stderr every PROGRESS_SECONDS (default 60) until it ends.
+run_with_progress() {
+  local label=$1 every=${PROGRESS_SECONDS:-60} began ticker rc=0; shift
+  began=$(date +%s)
+  ( while sleep "$every"; do echo "  $label: still running ($(( $(date +%s) - began ))s)" >&2; done ) </dev/null &
+  ticker=$!
+  "$@" || rc=$?
+  kill "$ticker" 2>/dev/null || true
+  wait "$ticker" 2>/dev/null || true
+  return "$rc"
 }
 
 step_header() {

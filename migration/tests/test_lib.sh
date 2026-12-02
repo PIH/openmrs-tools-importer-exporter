@@ -22,6 +22,12 @@ test_pipe_src_to_tgt_streams()       { assert_eq "abc" "$(pipe_src_to_tgt 'echo 
 test_pipe_src_to_tgt_fails_if_source_fails() { assert_exit 1 pipe_src_to_tgt 'exit 1' 'cat'; }
 test_sql_quote_escapes_quote()       { assert_eq "'O''Brien'" "$(sql_quote "O'Brien")"; assert_eq "'a\\\\b'" "$(sql_quote 'a\b')"; }
 test_wait_for_target_times_out()     { TARGET_WAIT_URL=http://127.0.0.1:9/ WAIT_TIMEOUT_SECONDS=1 assert_exit 1 wait_for_target; }
+test_wait_for_target_says_still_waiting() { out=$(TARGET_WAIT_URL=http://127.0.0.1:9/ WAIT_TIMEOUT_SECONDS=12 PROGRESS_SECONDS=1 wait_for_target 2>&1); assert_eq 1 $?; assert_contains "$out" "still waiting for http://127.0.0.1:9/"; }
+test_run_with_progress_ticks_and_keeps_status_and_io() {
+  out=$(echo in | PROGRESS_SECONDS=1 run_with_progress job bash -c 'cat; sleep 2.5; exit 3' 2>"$WORKDIR/err"); assert_eq 3 $?
+  assert_eq in "$out"; assert_contains "$(cat "$WORKDIR/err")" "job: still running ("
+  out=$(PROGRESS_SECONDS=5 run_with_progress quick echo done 2>&1); assert_eq 0 $?; assert_eq done "$out"
+}
 test_skip_in_test_mode_exits_0()     { out=$( (MIGRATION_MODE=test; skip_in_test_mode "why"; echo after) 2>&1 ); assert_eq 0 $?; assert_contains "$out" "skipped in test mode: why"; assert_not_contains "$out" after; }
 test_tmux_refuses_duplicate_session() { s=hai1309-t$$; yes | start_in_tmux src "$s" work 'sleep 30' >/dev/null 2>&1; tmux_running src "$s" || { echo "not running"; exit 1; }; assert_exit 1 start_in_tmux src "$s" work 'sleep 30'; tmux kill-session -t "$s"; }
 test_tmux_cmd_refused_on_src_in_test_mode() { MIGRATION_MODE=test; assert_exit 3 start_in_tmux src hai1309-never cmd 'sleep 30'; ! tmux_running src hai1309-never || { echo started; exit 1; }; }
