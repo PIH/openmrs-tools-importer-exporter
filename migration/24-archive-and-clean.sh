@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Step 24: archive the migration's files (password protected), then delete what the migration left behind (HAI-1309).
 #   24-archive-and-clean.sh [settings-file]
-# Order: (1) invalid-identifiers*.csv must have been passed on, (2) the source logs/ (export-side report CSVs) streamed
-# through this machine into <TARGET_SERVER_DIR>/source-logs, (3) 7z archive on the target of exports, logs, source-logs
+# Order: (1) the source logs/ (export-side report CSVs) streamed through this machine into
+# <TARGET_SERVER_DIR>/source-logs, (2) the reports for the site team (invalid-identifiers, visits-before-birthdate,
+# source-data-fixes, source-data-review) must have been shared with the team on the ground, (3) 7z archive on the target of exports, logs, source-logs
 # and mappings (7z asks for the password itself on the server's terminal), (4) archive copied to the backup location,
 # (5) confirmed deletions.
 # Runs in both modes: everything deleted is a file under *_SERVER_DIR or the laptop work dir. The archive is kept.
@@ -27,12 +28,6 @@ if run_on tgt "test -e $(printf '%q' "$archive")"; then
   exit 2
 fi
 
-echo "--- invalid-identifiers (wiki 47) ---"
-run_on tgt "ls -l $(printf '%q' "$tdir/logs")/invalid-identifiers*.csv 2>/dev/null || echo 'no invalid-identifiers*.csv in $tdir/logs'"
-echo "File(s): $tdir/logs/invalid-identifiers*.csv on the target server."
-a=$(ask "Has it been copied to the Haiti team through the usual channel (not Jira)? [y/N]")
-is_yes "$a" || { echo "Not confirmed, stopping before anything is deleted." >&2; exit 1; }
-
 q_tdir=$(printf '%q' "$tdir"); q_slogs=$(printf '%q' "$sdir/logs")
 echo "--- source logs (export report CSVs) into $tdir/source-logs, so they go into the archive ---"
 if run_on src "[ -d $q_slogs ]"; then
@@ -45,6 +40,14 @@ if run_on src "[ -d $q_slogs ]"; then
 else
   echo "There is no logs folder on the source ($sdir/logs); nothing to copy."
 fi
+
+# The reports the site team follows up on (wiki 47 named only invalid-identifiers): import side in logs/, export side
+# in source-logs/ (copied above). Row counts only.
+echo "--- reports for the team on the ground ---"
+run_on tgt "cd $q_tdir && for p in logs/invalid-identifiers logs/visits-before-birthdate source-logs/source-data-fixes source-logs/source-data-review; do found=; for f in \$p*.csv; do [ -f \"\$f\" ] || continue; found=1; n=\$(wc -l < \"\$f\"); echo \"  $tdir/\$f: \$(( n > 0 ? n - 1 : 0 )) rows\"; done; [ -n \"\$found\" ] || echo \"  $tdir/\$p*.csv: none\"; done"
+echo "Please share these with the team on the ground via the usual channels before continuing with the archive."
+a=$(ask "Shared, continue with the archive? [y/N]")
+is_yes "$a" || { echo "Not confirmed, stopping before the archive and before anything is deleted." >&2; exit 1; }
 
 # What goes in the archive: the folders that exist (7z stops on a missing one).
 items=$(run_on tgt "cd $q_tdir && for d in exports logs source-logs mappings; do [ -e \$d ] && echo \$d; done; true" | tr '\n' ' ')

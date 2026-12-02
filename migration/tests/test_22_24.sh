@@ -65,10 +65,15 @@ _seed24() { _stub7z; S="$WORKDIR/srv24"; T="$WORKDIR/tsrv24"
 _l24env() { _l22env "SOURCE_SERVER_DIR=$WORKDIR/srv24" "TARGET_SERVER_DIR=$WORKDIR/tsrv24" "$@"; }
 _run24() { out=$(printf "$1" | ./24-archive-and-clean.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 
-test_clean_asks_about_invalid_identifiers_first() { _seed24; _l24env
-  _run24 'n\n'; assert_eq 1 $rc "$out"
-  assert_contains "$out" "invalid-identifiers"; assert_contains "$out" "not Jira"
-  [ -d "$T/exports" ] && [ -f "$T/logs/invalid-identifiers-TestSource.csv" ] && [ ! -e "$T/source-logs" ] || { echo "changed"; exit 1; }
+test_clean_asks_about_site_reports_before_archive() { _seed24; _l24env
+  printf 'h\n1\n2\n' > "$T/logs/visits-before-birthdate-TestSource.csv"
+  _run24 'y\nn\n'; assert_eq 1 $rc "$out"
+  assert_contains "$out" "$T/logs/invalid-identifiers-TestSource.csv: 0 rows"
+  assert_contains "$out" "$T/logs/visits-before-birthdate-TestSource.csv: 2 rows"
+  assert_contains "$out" "$T/source-logs/source-data-review-TestSource.csv: 0 rows"
+  assert_contains "$out" "$T/source-logs/source-data-fixes*.csv: none"
+  assert_contains "$out" "team on the ground"; assert_not_contains "$out" "Jira"
+  [ -d "$T/exports" ] && [ -f "$T/logs/invalid-identifiers-TestSource.csv" ] || { echo "changed"; exit 1; }
   [ ! -e "$WORKDIR/7z.argv" ] || { echo "7z ran"; exit 1; }
 }
 test_clean_archive_holds_exports_logs_source_logs_mappings() { _seed24; _l24env
@@ -83,7 +88,7 @@ test_clean_archive_holds_exports_logs_source_logs_mappings() { _seed24; _l24env
   ls "$T"/TestSource-exports-*.7z >/dev/null
 }
 test_clean_source_logs_copy_declined_stops() { _seed24; _l24env
-  _run24 'y\nn\n'; assert_eq 1 $rc "$out"
+  _run24 'n\n'; assert_eq 1 $rc "$out"; assert_not_contains "$out" "team on the ground"
   [ ! -e "$WORKDIR/7z.argv" ] && [ -d "$S/logs" ] || { echo "went on"; exit 1; }
 }
 test_clean_without_source_logs_archives_the_rest() { _seed24; _l24env; rm -rf "$S/logs"
