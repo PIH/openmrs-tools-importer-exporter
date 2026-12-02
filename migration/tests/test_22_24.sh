@@ -96,6 +96,13 @@ test_clean_stops_when_source_unreachable() { _seed24; _l24env SOURCE_HOST=no-suc
   assert_contains "$out" "Could not check on the src server"; assert_not_contains "$out" "nothing to copy"
   [ -d "$T/exports" ] && [ ! -e "$WORKDIR/7z.argv" ] || { echo "went on"; exit 1; }
 }
+test_clean_archives_the_retired_mapped_users_list() { _seed24; _l24env
+  printf 'target_uuid,target_username,retire_reason\nu1,erin,old\n' > "$WORKDIR/logs/mapped-users-retired-on-target-TestSource.csv"
+  _run24 'y\ny\ny\ny\nn\n'; assert_eq 1 $rc "$out"
+  assert_eq "$(printf 'target_uuid,target_username,retire_reason\nu1,erin,old')" "$(cat "$T/logs/mapped-users-retired-on-target-TestSource.csv")"
+  assert_contains "$(cat "$WORKDIR/7z.argv")" ".7z exports logs source-logs mappings"
+  rm -f "$WORKDIR/logs/mapped-users-retired-on-target-TestSource.csv"
+}
 test_clean_without_source_logs_archives_the_rest() { _seed24; _l24env; rm -rf "$S/logs"
   _run24 'y\ny\nn\n'; assert_eq 1 $rc "$out"
   assert_contains "$out" "no logs folder on the source"
@@ -131,6 +138,35 @@ test_clean_refuses_when_archive_exists() { _seed24; _l24env
   assert_contains "$out" "already exists"; [ -d "$T/exports" ] && [ ! -e "$WORKDIR/7z.argv" ] && [ ! -e "$T/source-logs" ] || exit 1
 }
 
+test_open_target_lists_and_offers_to_unretire_mapped_users() {
+  local U1=11111111-1111-1111-1111-111111111111 U2=22222222-2222-2222-2222-222222222222 U3=33333333-3333-3333-3333-333333333333
+  _seed22; _l22env
+  testdb.sh sql tgt_db "insert into person(person_id,date_created,uuid,creator) values(5,now(),'u5',1),(6,now(),'u6',1);
+    insert into users(user_id,system_id,username,person_id,date_created,creator,uuid,retired,retire_reason,retired_by,date_retired) values
+    (15,'e','erin',5,now(),1,'$U1',1,'bulk retired after system migration',11,now()),
+    (16,'f','frank',6,now(),1,'$U2',1,'retired during account management',11,now())"
+  mkdir -p "$WORKDIR/mappings"
+  printf 'source_uuid,source_username,target_uuid,target_username,source_retired_ignoring_migration_lock,target_retired_ignoring_temp_lock\ns1,erin,%s,erin,0,1\ns2,frank,%s,frank,0,1\ns3,x,%s,x,1,0\n' "$U1" "$U2" "$U3" > "$WORKDIR/mappings/fyi-retired-differs.csv"
+  # declined: list written, accounts stay retired, the step still finishes
+  out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  assert_contains "$out" "2 mapped user(s) are active on the source and still retired on the target"
+  assert_not_contains "$out" "erin"; assert_contains "$out" "Left retired"; assert_contains "$out" "Next: 23-shutdown-source.sh"
+  list="$WORKDIR/logs/mapped-users-retired-on-target-TestSource.csv"
+  assert_eq 3 "$(wc -l < "$list" | tr -d ' ')"; assert_contains "$(cat "$list")" "$U1,erin,bulk retired after system migration"
+  assert_eq 2 "$(testdb.sh sql tgt_db "select count(*) from users where retired=1 and user_id in (15,16)")"
+  # accepted: both un-retired, nobody else
+  out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\ny\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  assert_contains "$out" "Un-retired 2 target account(s)."
+  assert_eq 0 "$(testdb.sh sql tgt_db "select count(*) from users where retired=1 and user_id in (15,16)")"
+  assert_eq "carol" "$(_retired22)"
+  # nothing left: no question
+  out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  assert_contains "$out" "0 mapped user(s) are active on the source and still retired"; assert_not_contains "$out" "Un-retire these"
+  rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
+  out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  assert_contains "$out" "fyi-retired-differs.csv is not there"
+  rm -f "$WORKDIR/logs/mapped-users-retired-on-target-TestSource.csv"
+}
 test_open_target_banner_and_items() { _seed22; _l22env
   out=$(printf 'y\ny\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
   assert_contains "$out" "lets users log in to the TARGET (production in real mode)"

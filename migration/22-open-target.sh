@@ -67,4 +67,38 @@ else
   unretire "Migrating from $SOURCE_NAME" ""
 fi
 
+# Mapped users keep their target account's state, so a user active on the source whose target account is retired
+# (09's fyi-retired-differs.csv: source 0, target 1) can't log in after the migration (HAI-1321). The accounts still
+# retired are listed (uuid, username, retire reason) in a file on this machine, not on the screen, and 22 offers to
+# un-retire them; anything but yes leaves them retired. 24 puts the file in the archive.
+echo "--- mapped users active on the source whose target account is retired"
+fyi="$WORKDIR/mappings/fyi-retired-differs.csv"
+if [ ! -f "$fyi" ]; then
+  echo "$fyi is not there (written by 09): check by hand whether mapped users' target accounts are retired."
+else
+  uuids=$(awk -F, 'NR > 1 && $(NF-1) == 0 && $NF == 1 { print $3 }' "$fyi" | grep -E '^[0-9A-Fa-f-]{36}$' || true)
+  if [ -z "$uuids" ]; then
+    echo "None in $fyi."
+  else
+    in_list=$(printf '%s\n' "$uuids" | sed "s/.*/'&'/" | paste -sd, -)
+    list="$WORKDIR/logs/mapped-users-retired-on-target-$SOURCE_NAME.csv"
+    { echo "target_uuid,target_username,retire_reason"
+      tgt_sql "select concat_ws(',', uuid, username, replace(ifnull(retire_reason, ''), ',', ' ')) from users where retired = 1 and uuid in ($in_list) order by username" 2>/dev/null
+    } > "$list"
+    n=$(( $(wc -l < "$list") - 1 ))
+    echo "$n mapped user(s) are active on the source and still retired on the target; list (with usernames) in $list"
+    if [ "$n" -gt 0 ]; then
+      sql="update users set retired = 0, retire_reason = null, retired_by = null, date_retired = null where retired = 1 and uuid in ($in_list)"
+      _dim "[target SQL] $sql"
+      a=$(ask "Un-retire these $n target account(s)? Check the list first; some may have been retired on purpose. [y/N]")
+      if is_yes "$a"; then
+        _mysql_run tgt "$sql"
+        echo "Un-retired $n target account(s)."
+      else
+        echo "Left retired; reactivate by hand (account management) the ones who still work at $SOURCE_NAME."
+      fi
+    fi
+  fi
+fi
+
 next_step "23-shutdown-source.sh" "that users can log in to the target again, flush is 1, a backup was run and 2FA is back on"
