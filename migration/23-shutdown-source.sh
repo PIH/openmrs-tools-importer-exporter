@@ -13,5 +13,5 @@ require_settings SOURCE_COMPOSE_DIR SOURCE_DOCKER
 src_cmd_write "cd $(printf '%q' "$SOURCE_COMPOSE_DIR") && $SOURCE_DOCKER compose down"
 
 echo "Reminders (do these by hand):"
-echo "  - backups are off on the source (cron entry stays disabled) [41]"
+echo "  - backups are off on the source: the mysql-backup and backup-az lines in root's crontab stay commented out [41]"
 next_step "24-archive-and-clean.sh" "that the source containers are stopped"

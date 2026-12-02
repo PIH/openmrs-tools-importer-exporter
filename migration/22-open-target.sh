@@ -44,7 +44,8 @@ for q in "16: have the password hashes been copied after the last 15 run?" "17: 
 done
 
 echo "Before users get in (do these by hand, right after if not yet done):"
-echo "  - re-enable backups in cron on the target and run one backup [42]"
+echo "  - re-enable backups in cron on the target and run one backup [42]: sudo crontab -e (root's crontab), un-comment the"
+echo "    mysql-backup and backup-az lines, then run sudo /usr/local/sbin/mysqlbackup.sh once"
 echo "  - re-enable 2FA for the migrating user${MIGRATING_USERNAME:+ ($MIGRATING_USERNAME)} [43]"
 
 unretire() { # reason expected_zero_note

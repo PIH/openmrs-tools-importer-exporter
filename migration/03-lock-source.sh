@@ -18,5 +18,7 @@ fi
 
 echo "Reminders (do these by hand):"
 echo "  - disable 2FA for $MIGRATING_USERNAME on the source [6.1]"
-echo "  - disable backups in cron on the source and on the target [7, 11]"
+echo "  - disable backups in cron on the source and on the target [7, 11]: sudo crontab -e (root's crontab) and comment out"
+echo "    the mysql-backup (/usr/local/sbin/mysqlbackup.sh) and backup-az (/usr/local/sbin/backupAzure.sh) lines;"
+echo "    mysql-archive stays on"
 next_step "04-check-no-sessions.sh" "that only the migrating user can still log in; 2FA and cron backups are off"
