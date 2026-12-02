@@ -141,6 +141,7 @@ test_dossier_not_found() { _l20env; _stub_curl; _PWFILE; _seed21
   echo '{"results":[]}' > "$WORKDIR/curl.reply"
   out=$(_run21 $'TST7\n\n'); assert_eq 0 $? "$out"
   assert_contains "$out" "TST7: NOT found"
+  assert_contains "$out" "looked up by hand"
 }
 test_dossier_rejects_odd_characters() { _l20env; _stub_curl; _PWFILE; _seed21
   out=$(_run21 $'a&b=c\n\n'); assert_eq 0 $? "$out"

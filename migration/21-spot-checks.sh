@@ -28,9 +28,11 @@ while IFS=$'\t' read -r value count; do
 done <<<"$rows"
 
 echo "--- Dossier numbers"
+echo "Type the dossier numbers of a few patients from the source, looked up by hand (for example in the source UI);"
+echo "each is searched on the target. Empty line to finish."
 numbers=()
 while :; do
-  n=$(ask "Dossier number to look up (empty line to finish):")
+  n=$(ask "Dossier number to look up:")
   [ -n "$n" ] || break
   case "$n" in
     *[!A-Za-z0-9._-]*) echo "  '$n' skipped: only letters, digits, . _ - are allowed" ;;
