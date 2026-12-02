@@ -112,3 +112,10 @@ test('missing or unparseable dates change nothing', () => {
   assert.equal(normalizePatientDateCreatedForVerification({}, {}), 0);
   assert.equal(normalizePatientDateCreatedForVerification(dated('x', 'y'), dated('2020-01-01T10:00:00.000+0000', 'z')), 0);
 });
+
+test('a patient less than a second before its person is left to the audit-date tolerance', () => {
+  const file = dated('2020-01-01T10:02:00.000+0000', '2020-01-01T10:02:00.400+0000');
+  const target = dated('2020-01-01T10:02:00.400+0000', '2020-01-01T10:02:00.400+0000');
+  assert.equal(normalizePatientDateCreatedForVerification(target, file), 0);
+  assert.equal(target.patient.dateCreated, '2020-01-01T10:02:00.400+0000');
+});
