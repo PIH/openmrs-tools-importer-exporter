@@ -9,6 +9,7 @@
 //   person's dateCreated with the patient (importerService.js, personDateCreated), and the target's patient comes back
 //   with the person's dateCreated. When the export's patient is dated before its person and the target's patient
 //   dateCreated is the export's person dateCreated (within the audit-date tolerance), the export's value is put back.
+//   A patient less than the tolerance before its person is left to the audit-date tolerance, which counts it.
 // - Obs location: when an obs is added to an encounter, core gives an obs without a location the encounter's location,
 //   group members included (Encounter.addObs). For an obs (matched by uuid) with no location in the export whose target
 //   location is its encounter's location, the target's location is removed.
@@ -33,6 +34,10 @@ export function normalizePatientDateCreatedForVerification(targetRecord, fileRec
     return 0;
   }
   if (Math.abs(targetPatient - filePerson) > AUDIT_DATE_TOLERANCE_MS) {
+    return 0;
+  }
+  // Within the tolerance of the export's own patient date: left to the audit-date tolerance (and counted there)
+  if (Math.abs(targetPatient - filePatient) <= AUDIT_DATE_TOLERANCE_MS) {
     return 0;
   }
   target.dateCreated = fileRecord.patient.dateCreated;
