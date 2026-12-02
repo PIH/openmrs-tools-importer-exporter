@@ -131,7 +131,7 @@ test_clean_refuses_when_archive_exists() { _seed24; _l24env
   assert_contains "$out" "already exists"; [ -d "$T/exports" ] && [ ! -e "$WORKDIR/7z.argv" ] && [ ! -e "$T/source-logs" ] || exit 1
 }
 
-test_open_target_reactivates_mapped_users_retired_on_target() {
+test_open_target_lists_mapped_users_retired_on_target() {
   local U1=11111111-1111-1111-1111-111111111111 U2=22222222-2222-2222-2222-222222222222 U3=33333333-3333-3333-3333-333333333333
   _seed22; _l22env
   testdb.sh sql tgt_db "insert into person(person_id,date_created,uuid,creator) values(5,now(),'u5',1),(6,now(),'u6',1);
@@ -140,21 +140,16 @@ test_open_target_reactivates_mapped_users_retired_on_target() {
     (16,'f','frank',6,now(),1,'$U2',1,'retired during account management',11,now())"
   mkdir -p "$WORKDIR/mappings"
   printf 'source_uuid,source_username,target_uuid,target_username,source_retired_ignoring_migration_lock,target_retired_ignoring_temp_lock\ns1,erin,%s,erin,0,1\ns2,frank,%s,frank,0,1\ns3,x,%s,x,1,0\n' "$U1" "$U2" "$U3" > "$WORKDIR/mappings/fyi-retired-differs.csv"
-  # declined: list written, accounts stay retired, the step still finishes
-  out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_contains "$out" "2 mapped user(s) are active on the source and still retired on the target"
-  assert_not_contains "$out" "erin"; assert_contains "$out" "Not reactivated"; assert_contains "$out" "Next: 23-shutdown-source.sh"
+  assert_not_contains "$out" "erin"; assert_contains "$out" "reactivate by hand"; assert_contains "$out" "Next: 23-shutdown-source.sh"
   list="$WORKDIR/logs/mapped-users-retired-on-target-TestSource.csv"
   assert_eq 3 "$(wc -l < "$list" | tr -d ' ')"; assert_contains "$(cat "$list")" "$U1,erin,bulk retired after system migration"
   assert_eq 2 "$(testdb.sh sql tgt_db "select count(*) from users where retired=1 and user_id in (15,16)")"
-  # accepted: both reactivated, nobody else
-  out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\ny\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
-  assert_contains "$out" "Reactivated 2 target account(s)."
-  assert_eq 0 "$(testdb.sh sql tgt_db "select count(*) from users where retired=1 and user_id in (15,16)")"
-  assert_eq "carol" "$(_retired22)"
-  # nothing left to do
+  # reactivated meanwhile: nothing left to list
+  testdb.sh sql tgt_db "update users set retired=0 where user_id in (15,16)"
   out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
-  assert_contains "$out" "0 mapped user(s) are active on the source and still retired"
+  assert_contains "$out" "0 mapped user(s) are active on the source and still retired"; assert_not_contains "$out" "reactivate by hand"
   rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
   out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_contains "$out" "fyi-retired-differs.csv is not there"

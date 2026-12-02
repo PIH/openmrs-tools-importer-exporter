@@ -68,8 +68,8 @@ else
 fi
 
 # Mapped users keep their target account's state, so a user active on the source whose target account is retired
-# (09's fyi-retired-differs.csv: source 0, target 1) can't log in after the migration. Offer to reactivate those target
-# accounts; the list (uuid, username, retire reason) goes to a file on this machine, not on the screen.
+# (09's fyi-retired-differs.csv: source 0, target 1) can't log in after the migration. Nothing is changed here: the
+# accounts still retired are listed (uuid, username, retire reason) in a file on this machine, not on the screen.
 echo "--- mapped users active on the source whose target account is retired"
 fyi="$WORKDIR/mappings/fyi-retired-differs.csv"
 if [ ! -f "$fyi" ]; then
@@ -86,17 +86,7 @@ else
     } > "$list"
     n=$(( $(wc -l < "$list") - 1 ))
     echo "$n mapped user(s) are active on the source and still retired on the target; list (with usernames) in $list"
-    if [ "$n" -gt 0 ]; then
-      sql="update users set retired = 0, retire_reason = null, retired_by = null, date_retired = null where retired = 1 and uuid in ($in_list)"
-      _dim "[target SQL] $sql"
-      a=$(ask "Reactivate these $n target account(s)? Check the list first; some may have been retired on purpose. [y/N]")
-      if is_yes "$a"; then
-        _mysql_run tgt "$sql"
-        echo "Reactivated $n target account(s)."
-      else
-        echo "Not reactivated; reactivate any of them by hand (account management) if they still work at $SOURCE_NAME."
-      fi
-    fi
+    [ "$n" -eq 0 ] || echo "Not changed here: reactivate by hand (account management) the ones who still work at $SOURCE_NAME."
   fi
 fi
 
