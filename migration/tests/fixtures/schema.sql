@@ -482,6 +482,35 @@ CREATE TABLE `idgen_identifier_source` (
 /*!40101 SET character_set_client = @saved_cs_client */;
 /*!40101 SET @saved_cs_client     = @@character_set_client */;
 /*!40101 SET character_set_client = utf8 */;
+CREATE TABLE `patient_identifier` (
+  `patient_identifier_id` int(11) NOT NULL AUTO_INCREMENT,
+  `patient_id` int(11) NOT NULL DEFAULT '0',
+  `identifier` varchar(50) NOT NULL DEFAULT '',
+  `identifier_type` int(11) NOT NULL DEFAULT '0',
+  `preferred` tinyint(1) NOT NULL DEFAULT '0',
+  `location_id` int(11) DEFAULT NULL,
+  `creator` int(11) NOT NULL DEFAULT '0',
+  `date_created` datetime NOT NULL DEFAULT '0000-00-00 00:00:00',
+  `voided` tinyint(1) NOT NULL DEFAULT '0',
+  `uuid` char(38) NOT NULL,
+  PRIMARY KEY (`patient_identifier_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+/*!40101 SET character_set_client = @saved_cs_client */;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8 */;
+CREATE TABLE `idgen_auto_generation_option` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `identifier_type` int(11) NOT NULL,
+  `source` int(11) NOT NULL,
+  `manual_entry_enabled` tinyint(1) NOT NULL DEFAULT '1',
+  `automatic_generation_enabled` tinyint(1) NOT NULL DEFAULT '1',
+  `location` int(11) DEFAULT NULL,
+  `uuid` char(36) NOT NULL,
+  PRIMARY KEY (`id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8;
+/*!40101 SET character_set_client = @saved_cs_client */;
+/*!40101 SET @saved_cs_client     = @@character_set_client */;
+/*!40101 SET character_set_client = utf8 */;
 CREATE TABLE `global_property` (
   `property` varchar(255) NOT NULL DEFAULT '',
   `property_value` text,
