@@ -220,7 +220,7 @@ test_hash_copy_skips_preexisting_target_users() { _seed16
 test_hash_copy_output_has_no_hashes() { _seed16
   _run16 $'y\n'; assert_eq 0 $rc "$out"
   assert_not_contains "$out" "HASHSEED"; assert_not_contains "$out" "SALT-"
-  assert_contains "$out" "Password hashes copied for 2 users"
+  assert_contains "$out" "Password hashes updated for 2 imported users"
   assert_eq 0 "$(grep -rl "HASHSEED\|SALT-\|TARGETHASH" "$WORKDIR/logs" 2>/dev/null | wc -l | tr -d ' ')"
 }
 test_hash_copy_nothing_written_to_workdir() { _seed16
@@ -257,15 +257,19 @@ test_hash_copy_mapped_users_retired_on_target_only() { _seed16_mapped
   assert_eq "TARGETHASH-8/SALT-8" "$(_pwof "$(_h 1 28)")"     # active on both: target password kept
   assert_eq "TARGETHASH-9/SALT-9" "$(_pwof "$(_h 1 29)")"     # retired only by 06's lock
   assert_eq "TARGETHASH-10/SALT-10" "$(_pwof "$(_h 1 30)")"   # retired on the source for its own reason
-  assert_contains "$out" "Password hashes copied for 2 users"
-  assert_contains "$out" "Password hashes copied for 2 mapped users retired on the target"
+  assert_contains "$out" "Password hashes updated for 2 imported users"
+  assert_contains "$out" "Password hashes updated for 2 mapped users retired on the target"
+  _run16 $'y\n'; assert_eq 0 $rc "$out"   # re-run: nothing changes, nothing counted
+  assert_contains "$out" "Password hashes updated for 0 imported users"; assert_contains "$out" "a re-run shows 0"
+  assert_contains "$out" "Password hashes updated for 0 mapped users"
+  assert_eq "HASHSEED-6/SALT-6" "$(_pwof "$(_h 1 26)")"
   assert_not_contains "$out" "HASHSEED"
   rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
 }
 test_hash_copy_without_fyi_file_copies_imported_only() { _seed16; rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
   _run16 $'y\n'; assert_eq 0 $rc "$out"
   assert_contains "$out" "fyi-retired-differs.csv not found"
-  assert_contains "$out" "Password hashes copied for 0 mapped users"
+  assert_contains "$out" "Password hashes updated for 0 mapped users"
 }
 test_hash_copy_refuses_without_before_list() { _seed16
   rm -f "$WORKDIR/target-users-before-import.txt"

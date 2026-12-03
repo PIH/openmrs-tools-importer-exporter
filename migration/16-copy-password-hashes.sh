@@ -81,7 +81,8 @@ result=$(pipe_src_to_tgt "$(mysql_cmd src "$flags")" "$(mysql_cmd tgt "$flags")"
   < <(mysql_input src "$src_gen") 2> >(sed -E "s/'[^']*'/'<hidden>'/g" >&2))
 count=$(printf '%s\n' "$result" | tail -n 2 | head -n 1); count_mapped=$(printf '%s\n' "$result" | tail -n 1)
 case "$count$count_mapped" in ''|*[!0-9]*) echo "Unexpected result from the target (expected two row counts)" >&2; exit 1 ;; esac
-echo "Password hashes copied for $count users"
-echo "Password hashes copied for $count_mapped mapped users retired on the target but active on the source (HAI-1321; 22 un-retires them)"
+# MySQL counts only rows that change: a user who already has the source's hash (an earlier run of 16) isn't counted.
+echo "Password hashes updated for $count imported users (users who already had the source's hash are not counted, so a re-run shows 0)"
+echo "Password hashes updated for $count_mapped mapped users retired on the target but active on the source (HAI-1321; 22 un-retires them; same counting)"
 
-next_step "17-import-patients-and-relationships.sh" "the count above equals the number of users the import created (15 printed the users count); users that failed to import have no hash"
+next_step "17-import-patients-and-relationships.sh" "on the first run, the imported-users count above equals the number of users the import created (15 printed the users count); users that failed to import have no hash"
