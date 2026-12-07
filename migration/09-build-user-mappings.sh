@@ -20,7 +20,7 @@ require_settings SOURCE_MYSQL_CONTAINER SOURCE_DB TARGET_MYSQL_CONTAINER TARGET_
 
 map_dir="$WORKDIR/mappings"
 mkdir -p "$map_dir"
-unknown_provider='f9badd80-ab76-11e2-9e96-0800200c9a66 UnknownProvider,f9badd80-ab76-11e2-9e96-0800200c9a66'
+unknown_provider="$UNKNOWN_PROVIDER_UUID UnknownProvider,$UNKNOWN_PROVIDER_UUID"
 temp_reason='Temp - migrating data'
 source_reason="Migrating from $SOURCE_NAME"
 

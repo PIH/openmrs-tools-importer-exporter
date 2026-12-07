@@ -2,9 +2,9 @@
 
 test_example_has_every_setting_used() {
   # Every ALL-CAPS variable referenced in migration/*.sh must be a setting in the example,
-  # except lib-internal / harness-only / shell and awk names (NF), and names a script refuses in a settings file
+  # except lib-internal (UNKNOWN_PROVIDER_UUID: a fixed PIH uuid) / harness-only / shell and awk names (NF), and names a script refuses in a settings file
   # (EXPORT_CONCEPT_NAME_MAPPINGS_FILE: no longer a setting, 12 stops when it is set).
-  local excluded=" MIGRATION_LIB_DIR MIGRATION_UNDER_TEST MIGRATION_CONFIRM_INPUT MIGRATION_PROMPT_PW_FILE MIGRATION_PROGRESS_SECONDS SKIP_NPM_CI EXPORT_CONCEPT_NAME_MAPPINGS_FILE MIGRATION_ENV HOME PATH SECONDS LINENO BASH_SOURCE PWD BASH_REMATCH MYSQL_ROOT_PASSWORD NF "
+  local excluded=" MIGRATION_LIB_DIR UNKNOWN_PROVIDER_UUID MIGRATION_UNDER_TEST MIGRATION_CONFIRM_INPUT MIGRATION_PROMPT_PW_FILE MIGRATION_PROGRESS_SECONDS SKIP_NPM_CI EXPORT_CONCEPT_NAME_MAPPINGS_FILE MIGRATION_ENV HOME PATH SECONDS LINENO BASH_SOURCE PWD BASH_REMATCH MYSQL_ROOT_PASSWORD NF "
   local name missing=""
   for name in $(grep -ohE '\$\{?[A-Z][A-Z0-9_]*' ./*.sh | tr -d '${' | sort -u); do
     case "$excluded" in *" $name "*) continue ;; esac
