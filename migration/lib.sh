@@ -65,6 +65,9 @@ load_settings() {
   exec > >(tee -a "$WORKDIR/logs/${_SCRIPT_NAME}.$(date +%Y%m%d-%H%M%S).log") 2>&1
 }
 
+# PIH's Unknown Provider: the same uuid on every server. 09 always maps it to itself, so 02 does not count it.
+UNKNOWN_PROVIDER_UUID='f9badd80-ab76-11e2-9e96-0800200c9a66'
+
 # ssh options for every connection: a keepalive every 30 s keeps long silent commands (index rebuild, big streams)
 # from being dropped by idle timeouts, and a dead connection is given up after 6 missed answers (3 minutes).
 _SSH_OPTS=(-o ServerAliveInterval=30 -o ServerAliveCountMax=6 -o ConnectTimeout=20)

@@ -41,8 +41,8 @@ for side in src tgt; do
 done
 
 echo "--- providers (source) ---"
-n=$(src_sql "select count(*) from provider p where p.retired = 0 and not exists (select 1 from users u where u.person_id = p.person_id)")
-echo "  non-retired providers whose person has no user: $n"
+n=$(src_sql "select count(*) from provider p where p.retired = 0 and p.uuid <> '$UNKNOWN_PROVIDER_UUID' and not exists (select 1 from users u where u.person_id = p.person_id)")
+echo "  non-retired providers whose person has no user: $n (Unknown Provider not counted: 09 maps it)"
 
 echo "--- not covered by this migration, handle separately ---"
 echo "  [5] ID/card printing"
