@@ -3,17 +3,19 @@
 #   13-export.sh [settings-file]
 # Runs the importer's export scripts in a docker container inside tmux session "export" on the source
 # (it only reads the source through REST and writes JSON under <SOURCE_SERVER_DIR>/exports), with the
-# console output copied to <SOURCE_SERVER_DIR>/logs/export-console.log. Run it again while the session
-# is running to see progress (it starts nothing then). Run it again after it ended: it says whether the export
-# finished (logs/export.done) or stopped early, and offers to retry the failures only (the exporter skips what is
-# already exported) or to clear everything and start over.
+# console output copied to <SOURCE_SERVER_DIR>/logs/export-console.log. It waits for the session to end, with a
+# progress line every 60 s (exported files per type); Ctrl-C and a lost connection leave the export running. Run it
+# again while the session runs: it shows progress and waits on (it starts nothing then). Once the session has ended
+# (or when run after it ended) it says whether the export finished (logs/export.done) or stopped early, and offers to
+# retry the failures only (the exporter skips what is already exported) or to clear everything and start over.
 # Before the first start it saves object counts of the source and target databases (and per-table
 # counts of the target) in $WORKDIR/counts/ for the verification step; existing files are kept.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
-load_settings "${1:-}"
+settings_arg=${1:-}
+load_settings "$settings_arg"
 step_header 13 "export from the source server"
 require_settings SOURCE_SERVER_DIR NODE_IMAGE SOURCE_DOCKER SOURCE_NAME DOSSIER_PREFIX
 
@@ -33,12 +35,27 @@ show_progress() {
   run_on src "$(export_counts_cmd "$SOURCE_SERVER_DIR/exports")" | sed 's/ \([0-9]*\)$/: \1/'
 }
 
+# One line: the exported json files per type so far.
+progress13() {
+  local line
+  line=$(run_on src "$(export_counts_cmd "$SOURCE_SERVER_DIR/exports")" 2>/dev/null | awk '{ printf "%s%s %s", (NR > 1 ? ", " : ""), $1, $2 }') || return 0
+  echo "  ... exported so far: ${line:-nothing yet} after $1 s"
+}
+# Waits for the session to end (progress every 60 s; a lost connection is retried), then runs this script again: with
+# the session ended it prints the summary and offers a retry, a fresh start, or the next step.
+wait_for_export() {
+  wait_for_session src export 60 progress13 || exit $?
+  echo
+  echo "The export session has ended. Running this script again for the summary:"
+  exec "$here/13-export.sh" "$settings_arg"
+}
+
 if tmux_running src export; then
   echo "The export is running (tmux session 'export' on the source server; attach with: tmux attach -t export)."
   show_progress
   echo
-  echo "Nothing started. Run this script again to see progress; it says when the export has finished."
-  exit 0
+  echo "Nothing started. Waiting for it to end, with progress every 60 s (Ctrl-C is safe: the export keeps running)."
+  wait_for_export
 fi
 
 # The dossier number sequence 08 copied must still match: if the source moved on, someone could still register
@@ -166,8 +183,7 @@ echo "Counts in $counts: $(wc -l < "$counts/source-before.txt" | tr -d ' ') sour
 node_cmd="$SOURCE_DOCKER run --rm --user \"\$(id -u):\$(id -g)\" -e HOME=/tmp --network host -v $q_dir:$q_dir -w $q_dir/repo/src $NODE_IMAGE sh -c 'node exportUsers.js && node exportProviders.js && node exportPatients.js && node exportRelationships.js'"
 start_in_tmux src export work "mkdir -p $q_logs && rm -f $q_done && { $node_cmd && touch $q_done; } 2>&1 | tee -a $q_console"
 
-echo "Started. The export is running in the background now (tmux session 'export' on the source server); this script does not wait for it."
-echo "Run this script again to see progress (exported files per type); it says when the export has finished."
+echo "Started. Waiting for it to finish, with progress every 60 s. Ctrl-C is safe, and so is a lost connection: it keeps"
+echo "running in tmux on the source server; run this script again to see progress and wait on."
 echo "To watch it live: tmux attach -t export on the source server (Ctrl-b d leaves it running)."
-echo
-echo "Next: 13-export.sh again until it reports that the export has finished, then 14-copy-exports.sh"
+wait_for_export

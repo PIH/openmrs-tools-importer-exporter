@@ -30,7 +30,7 @@ FAKE
   { echo "SOURCE_SERVER_DIR=$WORKDIR/srv"; echo "TARGET_SERVER_DIR=$WORKDIR/tsrv"
     echo "SOURCE_DOCKER=$WORKDIR/bin/docker"; echo "TARGET_DOCKER=$WORKDIR/bin/docker"; } >> "$WORKDIR/l.env"
   _seq13 500 500
-  export TMUX_TMPDIR="$WORKDIR"
+  export TMUX_TMPDIR="$WORKDIR" MIGRATION_PROGRESS_SECONDS=1   # 13 waits for the export: check every second
   trap '_cleanup13' EXIT
 }
 # _seq13 SOURCE TARGET: the dossier sequence (prefix TST) on each test database.
@@ -49,18 +49,18 @@ _wait_gone() { local i; for i in $(seq 1 100); do tmux has-session -t =export 2>
 _run13() { out=$(printf '%s' "$1" | ./13-export.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 
 test_export_starts_session_with_node_command() { _skip_no_tmux && return 0; _setup13
-  _run13 $'y\n'; assert_eq 0 $rc "$out"
-  _wait_session || { echo "session did not start: $out"; exit 1; }
+  ( sleep 3; touch "$WORKDIR/release" ) &
+  _run13 $'y\nn\n'; wait; assert_eq 0 $rc "$out"
   assert_contains "$out" "tmux session 'export'"
   assert_contains "$out" 'run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp --network host -v '
   assert_contains "$out" "-v $WORKDIR/srv:$WORKDIR/srv"
   assert_contains "$out" "-w $WORKDIR/srv/repo/src mysql:5.6 sh -c 'node exportUsers.js && node exportProviders.js && node exportPatients.js && node exportRelationships.js'"
   assert_contains "$out" "export-console.log"
-  assert_contains "$out" "this script does not wait for it"; assert_not_contains "$out" "Done."
-  assert_contains "$out" "Next: 13-export.sh again until it reports that the export has finished, then 14-copy-exports.sh"
-  for _ in $(seq 1 50); do [ -s "$WORKDIR/docker.calls" ] && break; sleep 0.1; done
+  assert_contains "$out" "Started. Waiting for it to finish, with progress every 60 s"
+  assert_contains "$out" "... exported so far: patients 1, providers 0, relationships 0, users 1 after"
+  assert_contains "$out" "The export session has ended. Running this script again for the summary:"
+  assert_contains "$out" "The export has finished"; assert_contains "$out" "Next: 14-copy-exports.sh"
   assert_contains "$(cat "$WORKDIR/docker.calls")" "run --rm --user $(id -u):$(id -g) -e HOME=/tmp --network host -v $WORKDIR/srv:$WORKDIR/srv -w $WORKDIR/srv/repo/src mysql:5.6 sh -c node exportUsers.js"
-  touch "$WORKDIR/release"; _wait_gone
   assert_contains "$(cat "$WORKDIR/srv/logs/export-console.log")" "Export summary"
 }
 test_export_stops_when_dossier_sequence_differs_in_real_mode() { _skip_no_tmux && return 0; _setup13; _seq13 503 500
@@ -71,51 +71,54 @@ test_export_stops_when_dossier_sequence_differs_in_real_mode() { _skip_no_tmux &
   if tmux has-session -t =export 2>/dev/null; then echo "session started"; exit 1; fi
 }
 test_export_warns_when_dossier_sequence_differs_in_test_mode() { _skip_no_tmux && return 0; _setup13; _seq13 503 500
-  _run13 $'y\n'; assert_eq 0 $rc "$out"
-  assert_contains "$out" "WARNING (test mode"; _wait_session || { echo "session did not start: $out"; exit 1; }
-  touch "$WORKDIR/release"; _wait_gone
+  touch "$WORKDIR/release"
+  _run13 $'y\nn\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "WARNING (test mode"; assert_contains "$out" "The export has finished"
 }
 test_export_reports_matching_dossier_sequence() { _skip_no_tmux && return 0; _setup13
-  _run13 $'y\n'; assert_eq 0 $rc "$out"
-  assert_contains "$out" "matches on both sides: 500"; _wait_session
-  touch "$WORKDIR/release"; _wait_gone
+  touch "$WORKDIR/release"
+  _run13 $'y\nn\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "matches on both sides: 500"
 }
-test_export_refuses_when_session_running_shows_progress() { _skip_no_tmux && return 0; _setup13
-  _run13 $'y\n'; assert_eq 0 $rc "$out"; _wait_session
-  for _ in $(seq 1 50); do grep -q "Export summary" "$WORKDIR/srv/logs/export-console.log" 2>/dev/null && break; sleep 0.1; done
-  : > "$WORKDIR/docker.calls"
-  _run13 ""; assert_eq 0 $rc "$out"
+test_export_running_waits_with_progress_then_summary() { _skip_no_tmux && return 0; _setup13
+  # An export already running (as if this script was stopped with Ctrl-C): this run starts nothing, waits, then sums up.
+  mkdir -p "$WORKDIR/srv/exports" "$WORKDIR/srv/logs"
+  echo '{}' > "$WORKDIR/srv/exports/u1_user.json"; echo '{}' > "$WORKDIR/srv/exports/p1_patient.json"
+  echo 'Export summary: {"exported":1,"failed":0} in 1 s' > "$WORKDIR/srv/logs/export-console.log"
+  tmux new-session -d -s export "sleep 3; touch $WORKDIR/srv/logs/export.done"
+  _run13 $'n\n'; assert_eq 0 $rc "$out"
   assert_contains "$out" "The export is running"
   assert_contains "$out" 'Export summary: {"exported":1,"failed":0}'
   assert_contains "$out" "users: 1"; assert_contains "$out" "patients: 1"; assert_contains "$out" "providers: 0"; assert_contains "$out" "relationships: 0"
-  assert_not_contains "$out" "Proceed?"; assert_not_contains "$out" "Next:"
-  assert_eq 0 "$(wc -c < "$WORKDIR/docker.calls" | tr -d ' ')"   # nothing started
-  touch "$WORKDIR/release"; _wait_gone
+  assert_contains "$out" "Nothing started. Waiting for it to end, with progress every 60 s"
+  assert_contains "$out" "... exported so far: patients 1, providers 0, relationships 0, users 1 after"
+  assert_contains "$out" "The export has finished"; assert_contains "$out" "Next: 14-copy-exports.sh"
+  assert_not_contains "$out" "Proceed?"
+  [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }   # nothing started
 }
 test_export_saves_counts_and_keeps_existing() { _skip_no_tmux && return 0; _setup13
-  _run13 $'y\n'; assert_eq 0 $rc "$out"; touch "$WORKDIR/release"; _wait_gone
+  touch "$WORKDIR/release"
+  _run13 $'y\nn\n'; assert_eq 0 $rc "$out"
   assert_contains "$(cat "$WORKDIR/counts/source-before.txt")" "PATIENTS"
   assert_contains "$(cat "$WORKDIR/counts/target-before.txt")" "PATIENTS"
   tab=$(printf '\t')
   assert_contains "$(cat "$WORKDIR/counts/target-tables-before.txt")" "${tab}"; grep -qE "^users${tab}[0-9]+\$" "$WORKDIR/counts/target-tables-before.txt" || { echo "no users row"; exit 1; }
   assert_not_contains "$(cat "$WORKDIR/counts/target-tables-before.txt")" "="
-  echo keep > "$WORKDIR/counts/source-before.txt"; rm -f "$WORKDIR/release"
-  _run13 $'r\ny\n'; assert_eq 0 $rc "$out"; _wait_session
+  echo keep > "$WORKDIR/counts/source-before.txt"
+  _run13 $'r\ny\nn\n'; assert_eq 0 $rc "$out"
   assert_contains "$out" "Keeping the existing"
   assert_eq keep "$(cat "$WORKDIR/counts/source-before.txt")"
-  touch "$WORKDIR/release"; _wait_gone
 }
 test_export_rerun_after_finish_keeps_exports_clear_removes_them() { _skip_no_tmux && return 0; _setup13
-  _run13 $'y\n'; assert_eq 0 $rc "$out"; touch "$WORKDIR/release"; _wait_gone
-  rm -f "$WORKDIR/release"; echo '{}' > "$WORKDIR/srv/exports/old_user.json"
-  _run13 $'r\ny\n'; assert_eq 0 $rc "$out"; _wait_session
+  touch "$WORKDIR/release"
+  _run13 $'y\nn\n'; assert_eq 0 $rc "$out"
+  echo '{}' > "$WORKDIR/srv/exports/old_user.json"
+  _run13 $'r\ny\nn\n'; assert_eq 0 $rc "$out"
   assert_contains "$out" "The export has finished"; assert_contains "$out" "Export summary: "
   [ -e "$WORKDIR/srv/exports/old_user.json" ] || { echo "re-run removed exports"; exit 1; }
-  touch "$WORKDIR/release"; _wait_gone; rm -f "$WORKDIR/release"
-  _run13 $'c\ny\ny\n'; assert_eq 0 $rc "$out"; _wait_session
+  _run13 $'c\ny\ny\nn\n'; assert_eq 0 $rc "$out"
   assert_contains "$out" "rm -rf"
   [ ! -e "$WORKDIR/srv/exports/old_user.json" ] || { echo "old export not cleared"; exit 1; }
-  touch "$WORKDIR/release"; _wait_gone
 }
 test_export_stop_answer_changes_nothing() { _skip_no_tmux && return 0; _setup13
   mkdir -p "$WORKDIR/srv/exports"; echo '{}' > "$WORKDIR/srv/exports/a_user.json"
@@ -125,7 +128,8 @@ test_export_stop_answer_changes_nothing() { _skip_no_tmux && return 0; _setup13
   assert_not_contains "$(tmux ls 2>&1 || true)" "export:"
 }
 test_export_finished_then_done_answer_points_to_14() { _skip_no_tmux && return 0; _setup13
-  _run13 $'y\n'; assert_eq 0 $rc "$out"; touch "$WORKDIR/release"; _wait_gone
+  touch "$WORKDIR/release"
+  _run13 $'y\nn\n'; assert_eq 0 $rc "$out"
   [ -f "$WORKDIR/srv/logs/export.done" ] || { echo "no finished marker"; exit 1; }
   : > "$WORKDIR/docker.calls"
   _run13 $'n\n'; assert_eq 0 $rc "$out"
@@ -134,7 +138,8 @@ test_export_finished_then_done_answer_points_to_14() { _skip_no_tmux && return 0
 }
 test_export_failed_run_leaves_no_marker() { _skip_no_tmux && return 0; _setup13
   touch "$WORKDIR/fail" "$WORKDIR/release"
-  _run13 $'y\n'; assert_eq 0 $rc "$out"; _wait_gone
+  _run13 $'y\nn\n'; assert_eq 1 $rc "$out"   # it waits, then the summary says it did not finish; "n" = stop
+  assert_contains "$out" "did not finish"
   [ ! -e "$WORKDIR/srv/logs/export.done" ] || { echo "marker written for a failed run"; exit 1; }
   _run13 $'n\n'; assert_eq 1 $rc "$out"; assert_contains "$out" "did not finish"
   rm -f "$WORKDIR/fail"
@@ -145,8 +150,8 @@ test_export_clear_not_confirmed_keeps_files() { _skip_no_tmux && return 0; _setu
   [ -e "$WORKDIR/srv/exports/a_user.json" ] || { echo "cleared without confirm"; exit 1; }
 }
 test_export_runs_in_test_mode_on_source() { _skip_no_tmux && return 0; _setup13
-  _run13 $'y\n'; assert_eq 0 $rc "$out"; assert_not_contains "$out" "Refused in test mode"
-  touch "$WORKDIR/release"; _wait_gone
+  touch "$WORKDIR/release"
+  _run13 $'y\nn\n'; assert_eq 0 $rc "$out"; assert_not_contains "$out" "Refused in test mode"
 }
 
 # Fixture: a finished export with review warnings in app.log and the two report CSVs.
