@@ -3,7 +3,7 @@
 #   24-archive-and-clean.sh [settings-file]
 # Order: (1) the source logs/ (export-side report CSVs) streamed through this machine into
 # <TARGET_SERVER_DIR>/source-logs, (2) the reports for the site team (invalid-identifiers, visits-before-birthdate,
-# source-data-fixes, source-data-review) must have been shared with the team on the ground, (3) 7z archive on the target of exports, logs, source-logs
+# source-data-fixes, source-data-review, encounters-outside-visit) must have been shared with the team on the ground, (3) 7z archive on the target of exports, logs, source-logs
 # and mappings (7z asks for the password itself on the server's terminal), (4) archive copied to the backup location,
 # (5) confirmed deletions.
 # Runs in both modes: everything deleted is a file under *_SERVER_DIR or the laptop work dir. The archive is kept.
@@ -44,7 +44,7 @@ fi
 # The reports the site team follows up on (wiki 47 named only invalid-identifiers): import side in logs/, export side
 # in source-logs/ (copied above). Row counts only.
 echo "--- reports for the team on the ground ---"
-run_on tgt "cd $q_tdir && for p in logs/invalid-identifiers logs/visits-before-birthdate source-logs/source-data-fixes source-logs/source-data-review; do found=; for f in \$p*.csv; do [ -f \"\$f\" ] || continue; found=1; n=\$(wc -l < \"\$f\"); echo \"  $tdir/\$f: \$(( n > 0 ? n - 1 : 0 )) rows\"; done; [ -n \"\$found\" ] || echo \"  $tdir/\$p*.csv: none\"; done"
+run_on tgt "cd $q_tdir && for p in logs/invalid-identifiers logs/visits-before-birthdate source-logs/source-data-fixes source-logs/source-data-review source-logs/encounters-outside-visit; do found=; for f in \$p*.csv; do [ -f \"\$f\" ] || continue; found=1; n=\$(wc -l < \"\$f\"); echo \"  $tdir/\$f: \$(( n > 0 ? n - 1 : 0 )) rows\"; done; [ -n \"\$found\" ] || echo \"  $tdir/\$p*.csv: none\"; done"
 echo "Please share these with the team on the ground via the usual channels before continuing with the archive."
 a=$(ask "Shared, continue with the archive? [y/N]")
 is_yes "$a" || { echo "Not confirmed, stopping before the archive and before anything is deleted." >&2; exit 1; }
