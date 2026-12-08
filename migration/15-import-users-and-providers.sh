@@ -4,7 +4,8 @@
 # Saves the uuids of the users that exist on the target before the import (needed by step 16; needs the
 # counts step 13 saved), sets innodb_flush_log_at_trx_commit = 2 for the
 # import, and runs importUsers.js, then importProviders.js (providers point at users; patients, in 17, at providers),
-# in docker containers in tmux session "import-users" on the target, with the console output copied to
+# (importUsers again for the users that failed, as long as each pass imports some: a user fails while the user who
+# created it is not imported yet) in docker containers in tmux session "import-users" on the target, with the console output copied to
 # <TARGET_SERVER_DIR>/logs/import-users-console.log. It waits for the session to end, with progress every 15 s, and
 # prints a summary. Ctrl-C and a lost connection leave the import running. Run it again while the session is running:
 # it shows progress and waits on (it starts nothing then).
@@ -151,7 +152,10 @@ fi
 # $(id -u) and $(id -g) expand on the server (tmux runs the command there). The server dir is mounted at the same path so the host paths in the importer .env exist in the container.
 # Providers after users: a provider points at its user.
 node_cmd() { printf '%s' "$TARGET_DOCKER run --rm --user \"\$(id -u):\$(id -g)\" -e HOME=/tmp --network host -v $q_dir:$q_dir -w $q_dir/repo/src $NODE_IMAGE node $1.js"; }
-start_in_tmux tgt import-users cmd "mkdir -p $q_logs && { $(node_cmd importUsers) && $(node_cmd importProviders); } 2>&1 | tee -a $q_console"
+# A user whose creator is another user of this export fails while that creator is not imported yet (creator cannot be
+# null), so failed users are moved back and imported again, as long as each pass imports some of them. Then the providers.
+retry_users="prev=; pass=1; while :; do n=\$(find $q_exports/failed -maxdepth 1 -name '*_user.json' | wc -l); [ \"\$n\" -gt 0 ] || break; if [ -n \"\$prev\" ] && [ \"\$n\" -ge \"\$prev\" ]; then echo \"\$n user(s) still failed and the last pass imported none of them: no more retries\"; break; fi; prev=\$n; pass=\$((pass + 1)); echo \"Retrying \$n failed user(s), pass \$pass (a user fails while the user who created it is not imported yet)\"; find $q_exports/failed -maxdepth 1 -name '*_user.json' -exec mv -t $q_exports {} +; $(node_cmd importUsers); done"
+start_in_tmux tgt import-users cmd "mkdir -p $q_logs && { $(node_cmd importUsers) && $retry_users && $(node_cmd importProviders); } 2>&1 | tee -a $q_console"
 
 echo "Started. Waiting for it to finish, with progress every 15 s. Ctrl-C is safe, and so is a lost connection: it keeps"
 echo "running in tmux on the target; run this script again to see progress."

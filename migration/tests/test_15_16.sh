@@ -33,7 +33,8 @@ if [ "\$1" = run ]; then
   case "\$*" in *importUsers.js) t=user ;; *importProviders.js) t=provider ;; *) t=none ;; esac
   for f in \$e/*_\$t.json; do
     [ -e "\$f" ] || continue
-    case "\$f" in *w_user.json) ;; *b_user.json|*vf_provider.json) mv "\$f" \$e/failed/ ;; *) mv "\$f" \$e/successful/ ;; esac
+    # dep_user fails in the first importUsers pass only (its creator is imported in that pass).
+    case "\$f" in *w_user.json) ;; *dep_user.json) if [ "\$(grep -c importUsers $WORKDIR/docker.calls)" = 1 ]; then mv "\$f" \$e/failed/; else mv "\$f" \$e/successful/; fi ;; *b_user.json|*vf_provider.json) mv "\$f" \$e/failed/ ;; *) mv "\$f" \$e/successful/ ;; esac
   done
   echo "INFO All files processed."
   for i in \$(seq 1 100); do [ -e $WORKDIR/release ] && break; sleep 0.2; done
@@ -70,6 +71,19 @@ test_import_users_saves_uuid_list_and_runs_node() { _skip_no_tmux && return 0; _
   assert_contains "$out" "node importUsers.js && "
   assert_contains "$out" "Next: 16-copy-password-hashes.sh"; assert_not_contains "$out" "Run 16 right away"
   assert_not_contains "$out" "NOT ALL USERS"
+}
+test_import_users_retries_users_whose_creator_was_not_imported_yet() { _skip_no_tmux && return 0; _setup15
+  rm -f "$WORKDIR"/tsrv/exports/*.json
+  echo '{}' > "$WORKDIR/tsrv/exports/a_user.json"; echo '{}' > "$WORKDIR/tsrv/exports/dep_user.json"
+  echo '{}' > "$WORKDIR/tsrv/exports/b_user.json"; echo '{}' > "$WORKDIR/tsrv/exports/p_provider.json"
+  touch "$WORKDIR/release"
+  _run15 $'y\ny\n'
+  # Pass 1: dep and b fail. Pass 2: dep is imported, b fails. Pass 3: b fails again, so no more retries.
+  assert_eq "importUsers.js importUsers.js importUsers.js importProviders.js" "$(sed 's/.* node //' "$WORKDIR/docker.calls" | tr '\n' ' ' | sed 's/ $//')"
+  assert_contains "$(cat "$WORKDIR/tsrv/logs/import-users-console.log")" "Retrying 2 failed user(s), pass 2"
+  assert_contains "$(cat "$WORKDIR/tsrv/logs/import-users-console.log")" "1 user(s) still failed and the last pass imported none of them"
+  assert_eq 1 "$(ls "$WORKDIR"/tsrv/exports/failed/*_user.json | wc -l | tr -d ' ')"
+  assert_contains "$out" "NOT ALL USERS ARE IMPORTED: 1 failed"
 }
 test_import_users_shows_progress_while_waiting() { _skip_no_tmux && return 0; _setup15
   echo '{}' > "$WORKDIR/tsrv/exports/c_user.json"; echo '{}' > "$WORKDIR/tsrv/exports/d_user.json"
