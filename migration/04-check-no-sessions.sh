@@ -13,7 +13,7 @@ step_header 04 "check no sessions on the source"
 skip_in_test_mode "the source is never restarted in test mode"
 require_settings SOURCE_NAME
 
-: "${SOURCE_RESTART_CMD:=cd ${SOURCE_COMPOSE_DIR:?SOURCE_COMPOSE_DIR not set} && sudo docker compose restart}"
+: "${SOURCE_RESTART_CMD:=cd ${SOURCE_COMPOSE_DIR:?SOURCE_COMPOSE_DIR not set} && sudo docker compose restart tomcat}"
 echo "All source users except the migrating user are retired now and cannot log back in,"
 echo "but sessions that were already open stay valid until OpenMRS restarts [17]."
 echo "Restart command: $SOURCE_RESTART_CMD"
