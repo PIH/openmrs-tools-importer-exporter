@@ -16,7 +16,9 @@
 //   visitStopForEncounters (FIX_VISIT_STOP_FOR_ENCOUNTERS): an encounter dated after its visit's stop (the visit
 //   was ended, then a form was entered for it later the same day). ZL Central imports it without its visit. Fix:
 //   extend the visit's stop to the encounter, but only for an encounter on the same day as the visit's stop and
-//   only if that doesn't reach a later visit of the patient; otherwise it's logged for review and left as it is.
+//   only if that doesn't reach a later visit of the patient; otherwise it's left as it is. The encounters left after
+//   the stop aren't logged for review: encounters-outside-visit.csv (HAI-1328) lists every encounter outside its
+//   visit.
 //   orderBeforeEncounter (FIX_ORDER_BEFORE_ENCOUNTER): an order activated before its encounter
 //   (Order.error.encounterDatetimeAfterDateActivated). The encounter was moved later to fit its visit (the visit's
 //   start was edited, or the encounter was put in a visit created after it) and its orders weren't moved with it.
@@ -525,14 +527,13 @@ function fixVisitStopForEncounters(record, fixes) {
     const start = toSecond(visit.startDatetime);
     const reachesLaterVisit = newStop && visits.some(v => v !== visit && toSecond(v.startDatetime) > start
       && toSecond(v.startDatetime) <= newStop);
+    // The encounters still after the stop are listed in encounters-outside-visit.csv (HAI-1328), not for review here
     if (!latest || reachesLaterVisit || sameDay.length < after.length) {
       const extended = latest && !reachesLaterVisit;
-      const leftOut = after.filter(e => !sameDay.includes(e)).map(e => e.uuid).join(' ');
-      review(record, 'visitStopForEncounters', 'visits', visit.uuid, extended ? 'partly changed' : 'left as it is',
-        `visit ${visit.uuid} has ${after.length} encounter(s) after its stop`
-        + (extended ? `; extended only over the ${sameDay.length} on the same day, still after it: ${leftOut}` : '; left as it is')
-        + ' (review)');
-      increment('HAI-1306 encounters after their visit stop left for review', after.length - (latest && !reachesLaterVisit ? sameDay.length : 0));
+      logger.info(`Patient ${record.patient.uuid}: visit ${visit.uuid} has ${after.length} encounter(s) after its stop`
+        + (extended ? `; extended only over the ${sameDay.length} on the same day` : '; left as it is')
+        + ' (see encounters-outside-visit.csv)');
+      increment('HAI-1306 encounters after their visit stop left as they are', after.length - (extended ? sameDay.length : 0));
     }
     if (!latest || reachesLaterVisit) {
       continue;
