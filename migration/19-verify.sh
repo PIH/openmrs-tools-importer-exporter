@@ -166,7 +166,13 @@ restart_needed=0
 if remote_test tgt "[ -f $q_done ]"; then
   echo "The verification has finished. Summary:"
   report
-  if ! ( confirm "start the verification again (the console log is moved aside; verified patient files are not checked again)" ); then
+  echo
+  echo "The verification is done: answer N to finish (next: step 20)."
+  echo "Run it again only after changing something, e.g. patient files moved back to exports/successful or patients"
+  echo "imported again. A new run checks only the patient files in exports/successful (\"not verified\" above): files"
+  echo "already verified or with differences are not checked again. The relationship, user and complex obs verifiers"
+  echo "run again in full."
+  if ! ( confirm "start the verification again (the console log is moved aside)" ); then
     next_step "20-rebuild-index.sh" "the numbers above are what you expect: failed patients, table count changes, missing complex obs, report file rows"
     exit 0
   fi

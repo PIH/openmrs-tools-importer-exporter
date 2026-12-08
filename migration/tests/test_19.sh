@@ -71,6 +71,8 @@ test_verify_running_waits_with_progress_then_summary() { _skip_no_tmux && return
   assert_contains "$out" "Nothing started. Waiting for it to end"
   assert_contains "$out" "... verifyPatients: 3 of 4 patients checked (2 without differences, 1 with differences, 1 errors) after"
   assert_contains "$out" "The verification has finished. Summary:"; assert_contains "$out" "Next: 20-rebuild-index.sh"
+  assert_contains "$out" "The verification is done: answer N to finish (next: step 20)."
+  assert_contains "$out" "Run it again only after changing something"
   [ ! -s "$WORKDIR/docker.calls" ] || { echo "something started"; exit 1; }
 }
 # The stage comes from the console log's end-of-verifier lines; a missing console log means verifyPatients.
