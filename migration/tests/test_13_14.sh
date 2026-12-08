@@ -171,6 +171,14 @@ test_export_review_check_adds_up() { _skip_no_tmux && return 0; _setup13; _seed_
   _run13 $'y\nx\n'; assert_eq 1 $rc "$out"
   assert_contains "$out" "review warnings in export app.log: 5; rows in source-data-review*.csv: 2; changed cases with a review note in source-data-fixes*.csv: 3 (B + C should equal A)"
   assert_not_contains "$out" "DOES NOT ADD UP"
+  assert_contains "$out" "encounters outside their visit (imported without it, see encounters-outside-visit*.csv): 0"
+}
+test_export_counts_encounters_outside_visit() { _skip_no_tmux && return 0; _setup13; _seed_review 0 0 0
+  local l="$WORKDIR/srv/logs"
+  printf 'patient,encounter\np1,e1\np1,e2\n' > "$l/encounters-outside-visit.csv"
+  printf 'patient,encounter\np2,e3\n' > "$l/encounters-outside-visit-TestSource.csv"   # from an earlier run, already renamed
+  _run13 $'y\nx\n'; assert_eq 1 $rc "$out"
+  assert_contains "$out" "encounters outside their visit (imported without it, see encounters-outside-visit*.csv): 3"
 }
 test_export_review_check_mismatch_reports_only() { _skip_no_tmux && return 0; _setup13; _seed_review 6 2 3
   _run13 $'y\nx\n'; assert_eq 1 $rc "$out"   # 1 = our "x" stop answer, not a failure of the check

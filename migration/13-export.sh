@@ -103,6 +103,12 @@ review_check() {
     echo "DOES NOT ADD UP ($b + $c is not $a) - look at the export app.log review lines"
   fi
 }
+# HAI-1328: encounters dated outside their visit, which the target imports without it (row count only).
+outside_visit_check() {
+  local n
+  n=$(run_on src "cd $q_logs 2>/dev/null || exit 0; t=0; for f in encounters-outside-visit*.csv; do [ -f \"\$f\" ] || continue; t=\$(( t + \$(wc -l < \"\$f\") - 1 )); done; echo \$t" | tail -n 1)
+  echo "encounters outside their visit (imported without it, see encounters-outside-visit*.csv): ${n:-0}"
+}
 # Put the site name on the CSV reports (idempotent); asks only when there is something to rename.
 suffix_csvs() {
   local pending; pending=$(run_on src "$(csv_suffix_pending_cmd "$SOURCE_SERVER_DIR/logs")")
@@ -124,6 +130,7 @@ if remote_test src "[ -n \"\$(ls -A $q_exports $q_logs 2>/dev/null)\" ]"; then
   fi
   show_progress
   review_check
+  outside_visit_check
   suffix_csvs
   echo
   if [ "$finished" = 1 ]; then

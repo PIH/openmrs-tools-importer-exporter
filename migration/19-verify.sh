@@ -43,7 +43,7 @@ counts="$WORKDIR/counts"
 
 # Row counts (header excluded) of the report files in the target logs; "absent" when there is none.
 csv_row_counts() {
-  local patterns="source-data-fixes*.csv source-data-review*.csv visits-before-birthdate*.csv invalid-identifiers*.csv verify-users*.csv complex-obs-missing*.csv verify-failures*.csv"
+  local patterns="source-data-fixes*.csv source-data-review*.csv encounters-outside-visit*.csv visits-before-birthdate*.csv invalid-identifiers*.csv verify-users*.csv complex-obs-missing*.csv verify-failures*.csv"
   run_on tgt "cd $q_logs 2>/dev/null || { echo 'no logs directory: $TARGET_SERVER_DIR/logs'; exit 0; }; for p in $patterns; do found=0; for f in \$p; do [ -f \"\$f\" ] || continue; found=1; echo \"\$f: \$(( \$(wc -l < \"\$f\") - 1 )) rows\"; done; [ \$found = 1 ] || echo \"\$p: absent\"; done" | absent_reasons
 }
 
@@ -52,7 +52,7 @@ absent_reasons() {
   local line
   while IFS= read -r line; do
     case "$line" in
-      source-data-fixes\*.csv:\ absent|source-data-review\*.csv:\ absent)
+      source-data-fixes\*.csv:\ absent|source-data-review\*.csv:\ absent|encounters-outside-visit\*.csv:\ absent)
         echo "$line (written on the source server by the export, not here; step 24 copies it into source-logs/)" ;;
       visits-before-birthdate\*.csv:\ absent) echo "$line (none: written only when a patient has visits before their birthdate)" ;;
       invalid-identifiers\*.csv:\ absent) echo "$line (none: written only when the import had to change an identifier)" ;;

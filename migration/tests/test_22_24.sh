@@ -58,7 +58,7 @@ test_shutdown_runs_compose_down_with_setting() { mkdir -p "$WORKDIR/stub" "$WORK
 _seed24() { _stub7z; S="$WORKDIR/srv24"; T="$WORKDIR/tsrv24"
   rm -rf "$S" "$T" "$WORKDIR/lists" "$WORKDIR/mappings"
   mkdir -p "$S/exports" "$S/logs" "$S/lists" "$S/repo/src" "$T/exports/successful" "$T/logs" "$T/mappings" "$T/repo/src" "$T/patients-failed-pass1" "$WORKDIR/lists" "$WORKDIR/mappings"
-  : > "$S/repo/src/.env"; : > "$S/files-a.zip"; : > "$S/exports/p_patient.json"; : > "$S/lists/x.csv"; echo review > "$S/logs/source-data-review-TestSource.csv"
+  : > "$S/repo/src/.env"; : > "$S/files-a.zip"; : > "$S/exports/p_patient.json"; : > "$S/lists/x.csv"; echo review > "$S/logs/source-data-review-TestSource.csv"; printf 'h\n1\n' > "$S/logs/encounters-outside-visit-TestSource.csv"
   : > "$T/repo/src/.env"; : > "$T/files-a.zip"; : > "$T/exports/successful/p_patient.json"; : > "$T/mappings/user_mappings.csv"
   : > "$T/logs/invalid-identifiers-TestSource.csv"; : > "$T/logs/app.log"
   : > "$WORKDIR/lists/x.csv"; : > "$WORKDIR/mappings/user_mappings.csv"; }
@@ -72,6 +72,7 @@ test_clean_asks_about_site_reports_before_archive() { _seed24; _l24env
   assert_contains "$out" "$T/logs/visits-before-birthdate-TestSource.csv: 2 rows"
   assert_contains "$out" "$T/source-logs/source-data-review-TestSource.csv: 0 rows"
   assert_contains "$out" "$T/source-logs/source-data-fixes*.csv: none"
+  assert_contains "$out" "$T/source-logs/encounters-outside-visit-TestSource.csv: 1 rows"
   assert_contains "$out" "team on the ground"; assert_not_contains "$out" "Jira"
   [ -d "$T/exports" ] && [ -f "$T/logs/invalid-identifiers-TestSource.csv" ] || { echo "changed"; exit 1; }
   [ ! -e "$WORKDIR/7z.argv" ] || { echo "7z ran"; exit 1; }

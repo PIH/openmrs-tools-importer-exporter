@@ -57,6 +57,12 @@ usual channels (not Jira).
 - `source-data-review.csv` (export): the HAI-1306 cases left as they are for review, nothing changed (the warnings
   in `app.log` ending in "left as it is" or "left as they are"). One row per case: `rule`, `patient` (uuid), `list`,
   `uuid` and `details` (the warning). A case is in one of the two files, never both.
+- `encounters-outside-visit.csv` (export, HAI-1328): every encounter still dated outside its visit after the source
+  data fixes (before the visit's start, or after its stop). ZL Central imports these without their visit, so they
+  don't show in the visit views. One row per encounter: `patient`, `encounter`, `encounterType`, `encounterDatetime`,
+  `reason` (`before start` or `after stop`), `visit`, `visitType`, `visitLocation`, `visitStart`, `visitStop`,
+  `visitDateChanged` and `visitHasAdmission` (`yes` when the visit has an admission encounter: a hospital stay). The
+  input for putting them back in a visit on the target after the migration.
 - `visits-before-birthdate.csv` (import): the HAI-1311 patients, see below.
 - `verify-users.csv` (`verifyUsers.js`): the imported users that are missing on the target or whose
   `allowedVisitLocations` don't give them the source facility (or list a location twice, or one that isn't a visit
