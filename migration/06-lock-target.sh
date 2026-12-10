@@ -6,7 +6,7 @@
 # Three parts, each shown and confirmed; saying no to one stops the script. Safe to run again: each part writes only
 # what is not done yet (the restart is asked every time).
 # If the migration is called off after this step: remove the indexing line again (or run 20) and un-retire the users
-# (22's 'Temp - migrating data' query).
+# (21's 'Temp - migrating data' query).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091

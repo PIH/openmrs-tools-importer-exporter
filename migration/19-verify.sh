@@ -57,7 +57,7 @@ absent_reasons() {
   while IFS= read -r line; do
     case "$line" in
       source-data-fixes\*.csv:\ absent|source-data-review\*.csv:\ absent|encounters-outside-visit\*.csv:\ absent)
-        echo "$line (written on the source server by the export, not here; step 24 copies it into source-logs/)" ;;
+        echo "$line (written on the source server by the export, not here; step 23 copies it into source-logs/)" ;;
       visits-before-birthdate\*.csv:\ absent) echo "$line (none: written only when a patient has visits before their birthdate)" ;;
       invalid-identifiers\*.csv:\ absent) echo "$line (none: written only when the import had to change an identifier)" ;;
       verify-users\*.csv:\ absent) echo "$line (none: written only when a user has a problem)" ;;

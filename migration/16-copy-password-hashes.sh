@@ -8,7 +8,7 @@
 # The hashes go straight from ssh source to ssh target: nothing is written to disk here and nothing
 # is printed or logged (the work dir holds only uuids). Run it right after step 15, before anyone can log in.
 # Also (HAI-1321): a source user mapped onto a target account that is retired on the target but active on the source
-# (09's fyi-retired-differs.csv, source 0 / target 1) gets the source user's hash on that target account; 22 then
+# (09's fyi-retired-differs.csv, source 0 / target 1) gets the source user's hash on that target account; 21 then
 # un-retires it. Checked again here: the target account is still retired for its own reason (not 06's temporary
 # lock) and the source user is active or retired only by 03's lock. Users active on both keep the target password.
 set -euo pipefail
@@ -83,6 +83,6 @@ count=$(printf '%s\n' "$result" | tail -n 2 | head -n 1); count_mapped=$(printf 
 case "$count$count_mapped" in ''|*[!0-9]*) echo "Unexpected result from the target (expected two row counts)" >&2; exit 1 ;; esac
 # MySQL counts only rows that change: a user who already has the source's hash (an earlier run of 16) isn't counted.
 echo "Password hashes updated for $count imported users (users who already had the source's hash are not counted, so a re-run shows 0)"
-echo "Password hashes updated for $count_mapped mapped users retired on the target but active on the source (HAI-1321; 22 un-retires them; same counting)"
+echo "Password hashes updated for $count_mapped mapped users retired on the target but active on the source (HAI-1321; 21 un-retires them; same counting)"
 
 next_step "17-import-patients-and-relationships.sh" "on the first run, the imported-users count above equals the number of users the import created (15 printed the users count); users that failed to import have no hash"

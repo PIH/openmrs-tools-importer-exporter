@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Step 24: archive the migration's files (password protected), then delete what the migration left behind (HAI-1309).
-#   24-archive-and-clean.sh [settings-file]
+# Step 23: archive the migration's files (password protected), then delete what the migration left behind (HAI-1309).
+#   23-archive-and-clean.sh [settings-file]
 # Order: (1) the source logs/ (export-side report CSVs) streamed through this machine into
 # <TARGET_SERVER_DIR>/source-logs, (2) the reports for the site team (invalid-identifiers, visits-before-birthdate,
 # source-data-fixes, source-data-review, encounters-outside-visit; copied to $WORKDIR/reports-for-site) must have been
@@ -13,7 +13,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 load_settings "${1:-}"
-step_header 24 "archive and clean"
+step_header 23 "archive and clean"
 require_settings SOURCE_SERVER_DIR TARGET_SERVER_DIR SOURCE_NAME
 
 for d in "$SOURCE_SERVER_DIR" "$TARGET_SERVER_DIR"; do
@@ -60,7 +60,7 @@ echo "Please share them with the team on the ground via the usual channels befor
 a=$(ask "Shared, continue with the archive? [y/N]")
 is_yes "$a" || { echo "Not confirmed, stopping before the archive and before anything is deleted." >&2; exit 1; }
 
-# 22's list of mapped users retired on the target is on this machine: copy it into the target's logs/ so it is archived.
+# 21's list of mapped users retired on the target is on this machine: copy it into the target's logs/ so it is archived.
 retired_list="$WORKDIR/logs/mapped-users-retired-on-target-$SOURCE_NAME.csv"
 if [ -f "$retired_list" ]; then
   dest="$tdir/logs/$(basename "$retired_list")"
