@@ -10,6 +10,7 @@ load_settings "${1:-}"
 step_header 07 "backup target"
 require_settings TARGET_BACKUP_CMDS
 clear_marker backup-target
+while_this_runs "08-save-counts.sh, and 09 to 14 (mappings, lists, export, copy) once 05 is done. The backup takes 60 to 80 minutes on ZL Central; 15 waits for it"
 
 IFS=';' read -r -a cmds <<< "$TARGET_BACKUP_CMDS"
 for cmd in "${cmds[@]}"; do

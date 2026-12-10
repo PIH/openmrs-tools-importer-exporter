@@ -66,6 +66,7 @@ if tmux_running tgt import-patients; then
   show_progress
   echo
   echo "Nothing started. Waiting for it to end, with progress every 60 s (Ctrl-C is safe: the import keeps running)."
+  while_this_runs "18-copy-files.sh (19 waits for both)"
   wait_for_patients
 fi
 
@@ -141,6 +142,7 @@ retry_prep="{ mkdir -p $q_pass1; cp $q_exp/failed/*_patient.json $q_pass1/ 2>/de
 chain="$(node_cmd importPatients) && $retry_prep && $(node_cmd importPatients) && $(node_cmd importRelationships)"
 start_in_tmux tgt import-patients cmd "mkdir -p $q_logs && rm -f $q_done && { $chain && touch $q_done; } 2>&1 | tee -a $q_console"
 
+while_this_runs "18-copy-files.sh (19 waits for both)"
 echo "Started. It takes hours; this script waits, with progress every 60 s. Ctrl-C is safe, and so is a lost connection"
 echo "or the laptop sleeping: the import keeps running in tmux on the target. Run this script again to see progress."
 wait_for_patients
