@@ -99,4 +99,4 @@ run_with_progress "index rebuild" run_on tgt "$rebuild" < <(printf '%s\n' "$(cur
 unset pw
 echo "The index is rebuilt (took $((SECONDS - start))s); puppet can run on the target again now."
 
-next_step "22-open-target.sh" "that a patient search in the target UI finds a migrated patient"
+next_step "21-open-target.sh" "that a patient search in the target UI finds a migrated patient"

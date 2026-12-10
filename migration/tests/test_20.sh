@@ -46,7 +46,7 @@ test_dossier_sequence_copied_before_restart() { _env20; _seq20 500 100; _idx
   assert_contains "$out" "Target next_sequence_value is now 500 (same as the source)"
   w=${out%%Target next_sequence_value is now*}; r=${out%%restart the target*}
   [ ${#w} -lt ${#r} ] || { echo "sequence not copied before the restart"; exit 1; }
-  assert_eq restarted "$(cat "$WORKDIR/tgt.restart")"; assert_contains "$out" "Next: 22-open-target.sh"
+  assert_eq restarted "$(cat "$WORKDIR/tgt.restart")"; assert_contains "$out" "Next: 21-open-target.sh"
 }
 test_dossier_equal_skips_write() { _env20; _idx
   out=$(printf 'y\ny\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
@@ -101,7 +101,7 @@ test_indexing_line_removed() { _env20
   assert_eq 0 "$(grep -c 'indexing' "$WORKDIR/openmrs-runtime.properties")"
   assert_eq "a=b c=d" "$(tr '\n' ' ' < "$WORKDIR/openmrs-runtime.properties" | sed 's/ $//')"
   assert_eq restarted "$(cat "$WORKDIR/tgt.restart")"
-  assert_contains "$out" "puppet can run on the target again now"; assert_contains "$out" "Next: 22-open-target.sh"
+  assert_contains "$out" "puppet can run on the target again now"; assert_contains "$out" "Next: 21-open-target.sh"
 }
 test_indexing_line_absent_skips() { _env20
   printf 'a=b\n' > "$WORKDIR/openmrs-runtime.properties"
@@ -114,7 +114,7 @@ test_missing_properties_file_fails() { _env20
   out=$(printf 'y\ny\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); rc=$?
   assert_eq 2 "$rc" "$out"
   assert_contains "$out" "$WORKDIR/openmrs-runtime.properties"; assert_not_contains "$out" "nothing to remove"
-  assert_not_contains "$out" "Next: 22"; [ ! -e "$WORKDIR/tgt.restart" ] || exit 1
+  assert_not_contains "$out" "Next: 21"; [ ! -e "$WORKDIR/tgt.restart" ] || exit 1
   [ ! -s "$WORKDIR/curl.stdin" ] || exit 1
 }
 test_failing_sudo_is_not_treated_as_absent() { _env20
@@ -124,7 +124,7 @@ test_failing_sudo_is_not_treated_as_absent() { _env20
   out=$(printf 'y\ny\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); rc=$?
   assert_eq 2 "$rc" "$out"
   assert_contains "$out" "$WORKDIR/openmrs-runtime.properties"; assert_not_contains "$out" "nothing to remove"
-  assert_not_contains "$out" "Next: 22"; [ ! -e "$WORKDIR/tgt.restart" ] || exit 1
+  assert_not_contains "$out" "Next: 21"; [ ! -e "$WORKDIR/tgt.restart" ] || exit 1
   [ ! -s "$WORKDIR/curl.stdin" ] || exit 1
   assert_eq 1 "$(grep -c indexing "$WORKDIR/openmrs-runtime.properties")"
 }
@@ -145,7 +145,7 @@ test_rebuild_curl_failure_fails() { _env20; export STUB_CURL_FAIL=1
   : > "$WORKDIR/openmrs-runtime.properties"
   out=$(printf 'y\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); rc=$?; unset STUB_CURL_FAIL
   [ "$rc" -ne 0 ] || { echo "expected failure: $out"; exit 1; }
-  assert_not_contains "$out" "Next: 22"; assert_not_contains "$out" "puppet can run"
+  assert_not_contains "$out" "Next: 21"; assert_not_contains "$out" "puppet can run"
 }
 test_indexing_line_uses_file_sudo_prefix() { _env20 TARGET_FILE_SUDO=env
   printf 'hibernate.search.indexing.listeners.enabled=false\n' > "$WORKDIR/openmrs-runtime.properties"

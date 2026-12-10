@@ -2,7 +2,7 @@
 
 This is the way to run a migration. It replaces the wiki page "Merging Systems: Migration Steps" (page 3785490446, v126). The page stays for reference, but where the two differ, this file wins.
 
-The scripts in this folder are numbered `00` to `24`. Run them in order, from your laptop. Each script:
+The scripts in this folder are numbered `00` to `23`. Run them in order, from your laptop. Each script:
 
 - says what it is about to do,
 - prints the exact command or SQL before it runs it,
@@ -23,7 +23,7 @@ The migration is run by a person with these scripts. Nothing here needs any othe
 
 ### Servers (source and target)
 
-- `docker`, `tmux`, `python3`, `git` on both servers, and `7z` (p7zip) on the target (24 makes the encrypted archive with it). 01 checks all of them.
+- `docker`, `tmux`, `python3`, `git` on both servers, and `7z` (p7zip) on the target (23 makes the encrypted archive with it). 01 checks all of them.
 - The ssh user can run `sudo` without a password (MySQL runs in a docker container, and the OpenMRS data folders are owned by tomcat).
 - A work folder owned by the ssh user, for example `/home/<you>/migration` (`SOURCE_SERVER_DIR` and `TARGET_SERVER_DIR`). The importer checkout, the export files, the mappings and the logs go there. Nothing is installed on the host: node runs in a docker container (`NODE_IMAGE`, pulled if missing) against a git checkout of this repo in `<SERVER_DIR>/repo`.
 - The servers must be able to reach github (for the checkout) and the docker registry (for the node image), or have both already.
@@ -61,14 +61,14 @@ Tell the other scripts where it is, either way:
 **Test mode** is for trying the run with a production source and a target that is not production. Nothing is changed on the source:
 
 - Any SQL write or service command on the source is refused inside `lib.sh` (exit 3).
-- 03 (lock source), 04 (check no sessions), 05 (backup source) and 23 (shut down source) print "skipped in test mode" and do nothing.
+- 03 (lock source), 04 (check no sessions), 05 (backup source) and 22 (shut down source) print "skipped in test mode" and do nothing.
 - Read-only SQL on the source still runs (counts, mapping inputs, lists, hashes).
-- On the source, only files in `SOURCE_SERVER_DIR` are written: the repo checkout, the lists, the export JSON, and the node image pulled by docker. 24 removes the files.
-- Because the source users are not retired, 22 finds no `Migrating from <source>` users to un-retire. It says so. That is expected.
+- On the source, only files in `SOURCE_SERVER_DIR` are written: the repo checkout, the lists, the export JSON, and the node image pulled by docker. 23 removes the files.
+- Because the source users are not retired, 21 finds no `Migrating from <source>` users to un-retire. It says so. That is expected.
 - 16 (copy password hashes) still runs, so it is tested. Set `SKIP_HASH_COPY_IN_TEST=true` to skip it.
 - The export reads the live source through REST. Run it at a quiet time.
 
-**Real mode** is the actual migration. Both servers are locked, and the target is opened at step 22.
+**Real mode** is the actual migration. Both servers are locked, and the target is opened at step 21.
 
 **Laptop as target:** set `TARGET_HOST=local`. Commands for the target then run directly on the laptop instead of over SSH. Set `TARGET_DOCKER=docker` (no sudo), `TARGET_FILE_SUDO=` (empty) if you do not need sudo, and the container, restart command and wait URL for your local server (for example the SDK's `mysql-openmrs` and a command that restarts it). The copy steps then become `ssh <source> tar c | tar x` into the local folder. `SOURCE_HOST=local` works the same way.
 
@@ -80,7 +80,7 @@ The source and target servers cannot SSH to each other at the moment. So everyth
 
     ssh source '...' | ssh target '...'
 
-This applies to the export JSON (14), the user, provider and concept rows used for the mappings (09, 10), the password hashes (16), the file zips (18) and the source logs for the archive (24). The laptop does not store these streams (only the mapping and list files in `WORKDIR`, see below).
+This applies to the export JSON (14), the user, provider and concept rows used for the mappings (09, 10), the password hashes (16), the file zips (18) and the source logs for the archive (23). The laptop does not store these streams (only the mapping and list files in `WORKDIR`, see below).
 
 This may change. It is to be researched with IT. If the servers can reach each other, these steps can be simplified (copy directly with `rsync` or `scp`, and no laptop in the middle). The helper is `pipe_src_to_tgt` in `lib.sh`, which has the same comment.
 
@@ -95,7 +95,7 @@ Most steps run one after the other, but the long waits can overlap (HAI-1327). U
 | Join | 15 starts only when 14 is done and 07 has written `backup-target.done` | |
 | Import | 17 import patients (hours); 18 copy files alongside it | |
 | Check | 19 verify; 20 can start in another terminal as soon as 19 says the verifiers have ended | |
-| Open | 22 open the target, 23 shut down the source, 24 archive and clean | |
+| Open | 21 open the target, 22 shut down the source, 23 archive and clean | |
 
 Times are from the HSN migration into ZL Central (December 2026).
 
@@ -190,19 +190,19 @@ Run these after both servers are locked, so users and concepts added on the day 
 **20 `20-rebuild-index.sh`** Sets the target's dossier number sequence (found by `DOSSIER_PREFIX` in `idgen_seq_id_gen`) to the source's value, and warns if the source value is lower [13-15]. Then it removes the indexing line added by 06, restarts the target, waits, and rebuilds the search index with a synchronous call (asks for the migrating user's OpenMRS password). [36] The sequence is copied before the restart because pihcore turns automatic dossier generation on at startup only once the generator is seeded (HAI-1248); if the sequence changed and the indexing line is already gone, it still restarts. It refuses, with nothing changed, while `import-users`, `import-patients` or `verify` is running on the target, and until 17 and 19 have finished (`logs/import-patients.done` and `logs/verify.done` in `TARGET_SERVER_DIR`). It can start as soon as the verifiers have ended, while 19 is still printing its summary.
 - Check: the dossier sequence is as printed, and a patient search in the target UI finds a migrated patient.
 
-There is no step 21 any more (HAI-1327): verifyPatients compares every patient's identifiers, and the Health Center counts are in 19's summary.
+The spot checks step was removed (HAI-1327): verifyPatients compares every patient's identifiers, and the Health Center counts are in 19's summary. The steps after it moved up by one: open the target is now 21, shut down the source 22, archive and clean 23.
 
 ### Open the server
 
-**22 `22-open-target.sh`** The step that lets users in. Run it only when everything above is done and checked. It refuses, with nothing changed, while the indexing line added by 06 (`hibernate.search.indexing.listeners.enabled=false`) is still in `TARGET_RUNTIME_PROPERTIES` (run 20 first), or when it cannot read that file. It compares the dossier sequence on both sides: in real mode a difference (the source handed out dossier numbers after 20 copied the sequence) stops it, in test mode it only warns. It checks the dossier generator for the source facility: seeded, automatic generation on, and how many of the next 1,000 and 10,000 numbers (prefix and 6 digits) are already in use (HAI-1333); it only warns. It asks whether 16 (password hashes copied after the last 15 run), 17, 18, 19 and 20 are finished and reviewed (anything but yes stops with nothing changed). Then it un-retires users retired by this migration only: reason `Temp - migrating data` and `Migrating from <SOURCE_NAME>` [40]. Users retired for any other reason stay retired. It warns if `innodb_flush_log_at_trx_commit` is not 1. Mapped users keep the state of their target account, so a user active on the source whose target account is retired (`fyi-retired-differs.csv` from 09) couldn't log in: 22 writes those still retired to `WORKDIR/logs/mapped-users-retired-on-target-<SOURCE_NAME>.csv` (uuid, username, retire reason) and un-retires them after a confirmation, as decided in HAI-1321 (16 gave them the source password); anything but yes leaves them retired. 24 puts that file in the archive. (Un-retiring is SQL in this script until the importer does it.)
+**21 `21-open-target.sh`** The step that lets users in. Run it only when everything above is done and checked. It refuses, with nothing changed, while the indexing line added by 06 (`hibernate.search.indexing.listeners.enabled=false`) is still in `TARGET_RUNTIME_PROPERTIES` (run 20 first), or when it cannot read that file. It compares the dossier sequence on both sides: in real mode a difference (the source handed out dossier numbers after 20 copied the sequence) stops it, in test mode it only warns. It checks the dossier generator for the source facility: seeded, automatic generation on, and how many of the next 1,000 and 10,000 numbers (prefix and 6 digits) are already in use (HAI-1333); it only warns. It asks whether 16 (password hashes copied after the last 15 run), 17, 18, 19 and 20 are finished and reviewed (anything but yes stops with nothing changed). Then it un-retires users retired by this migration only: reason `Temp - migrating data` and `Migrating from <SOURCE_NAME>` [40]. Users retired for any other reason stay retired. It warns if `innodb_flush_log_at_trx_commit` is not 1. Mapped users keep the state of their target account, so a user active on the source whose target account is retired (`fyi-retired-differs.csv` from 09) couldn't log in: 21 writes those still retired to `WORKDIR/logs/mapped-users-retired-on-target-<SOURCE_NAME>.csv` (uuid, username, retire reason) and un-retires them after a confirmation, as decided in HAI-1321 (16 gave them the source password); anything but yes leaves them retired. 23 puts that file in the archive. (Un-retiring is SQL in this script until the importer does it.)
 - Do by hand: re-enable backups in cron on the target and run one [42]: `sudo crontab -e`, un-comment the `mysql-backup` and `backup-az` lines, then run `sudo /usr/local/sbin/mysqlbackup.sh` once. Re-enable 2FA for the migrating user [43].
 - Check: users can log in to the target, flush is 1, a backup ran, 2FA is on.
 
-**23 `23-shutdown-source.sh`** `docker compose down` in `SOURCE_COMPOSE_DIR` on the source. [41] Skipped in test mode.
-- Do by hand: keep the backups off on the source (the `mysql-backup` and `backup-az` lines in root's crontab stay commented out). Remove the site from the data warehouse (PETL) and do a zl-etl release, so the warehouse is redeployed without it (HAI-1332); 23 reminds you.
+**22 `22-shutdown-source.sh`** `docker compose down` in `SOURCE_COMPOSE_DIR` on the source. [41] Skipped in test mode.
+- Do by hand: keep the backups off on the source (the `mysql-backup` and `backup-az` lines in root's crontab stay commented out). Remove the site from the data warehouse (PETL) and do a zl-etl release, so the warehouse is redeployed without it (HAI-1332); 22 reminds you.
 - Check: the source containers are stopped.
 
-**24 `24-archive-and-clean.sh`** Streams the source `logs/` (export console log, export-side `source-data-fixes`, `source-data-review` and `encounters-outside-visit` CSVs) through the laptop into `<TARGET_SERVER_DIR>/source-logs/` (confirmed). Then lists the reports for the team on the ground with their row counts, `invalid-identifiers*` and `visits-before-birthdate*` (import side) and `source-data-fixes*`, `source-data-review*` and `encounters-outside-visit*` (export side), copies them to `WORKDIR/reports-for-site/` on the laptop, and asks you to share them with the team on the ground via the usual channels before continuing with the archive [47]. Copies 22's `mapped-users-retired-on-target-<SOURCE_NAME>.csv` (if there is one) from the laptop into the target's `logs/` (confirmed). Creates a password-protected 7z archive `<SOURCE_NAME>-exports-<date>.7z` on the target holding `exports/`, `logs/` (importer and verifier logs, `app.log`, `visits-before-birthdate*`, `verify-users*`, `complex-obs-missing*`, `verify-failures*`, `conflicts-*`, `invalid-identifiers*` and the other report CSVs), `source-logs/` and `mappings/` (7z asks for the password on the server's terminal). It copies the archive to `WORKDIR/archive/` on the laptop (and compares the sizes), for the upload to the Azure backup. It asks whether the archive was copied to the backup location, then deletes the migration's leftovers from both servers and the laptop. [46] The archive is kept on the target.
+**23 `23-archive-and-clean.sh`** Streams the source `logs/` (export console log, export-side `source-data-fixes`, `source-data-review` and `encounters-outside-visit` CSVs) through the laptop into `<TARGET_SERVER_DIR>/source-logs/` (confirmed). Then lists the reports for the team on the ground with their row counts, `invalid-identifiers*` and `visits-before-birthdate*` (import side) and `source-data-fixes*`, `source-data-review*` and `encounters-outside-visit*` (export side), copies them to `WORKDIR/reports-for-site/` on the laptop, and asks you to share them with the team on the ground via the usual channels before continuing with the archive [47]. Copies 21's `mapped-users-retired-on-target-<SOURCE_NAME>.csv` (if there is one) from the laptop into the target's `logs/` (confirmed). Creates a password-protected 7z archive `<SOURCE_NAME>-exports-<date>.7z` on the target holding `exports/`, `logs/` (importer and verifier logs, `app.log`, `visits-before-birthdate*`, `verify-users*`, `complex-obs-missing*`, `verify-failures*`, `conflicts-*`, `invalid-identifiers*` and the other report CSVs), `source-logs/` and `mappings/` (7z asks for the password on the server's terminal). It copies the archive to `WORKDIR/archive/` on the laptop (and compares the sizes), for the upload to the Azure backup. It asks whether the archive was copied to the backup location, then deletes the migration's leftovers from both servers and the laptop. [46] The archive is kept on the target.
 - Do by hand: copy the archive (from `WORKDIR/archive/`) to the Azure backup; use the default backup password [46.2-46.3].
 
 **A later site into the same target** needs this site's exports and user mappings for `EARLIER_IMPORTS` (19 runs verifyUsers for them). Extract them from the archive under `TARGET_SERVER_DIR` on the target (the node container only sees that folder), for example for HSN:
@@ -238,31 +238,31 @@ Run 16 right after 15, and again after any later 15 pass that created more users
 
 | File | Written by | Contents | Deleted by |
 |---|---|---|---|
-| settings file (wherever you put it) | 00 | hosts, **user data** (migrating username), uuids, no passwords. Not in the repo. | not deleted by 24; delete or protect by hand |
-| `logs/<script>.<timestamp>.log` | every script | the full output of each script: commands, counts, **patient data** (failure uuids from 17 and 19) and **user data** (usernames). No passwords or hashes. | not deleted by 24; 24 lists it as left behind. Delete or protect by hand |
-| `mappings/user_mappings.csv`, `provider_mappings.csv` | 09 | **user data** (uuid, username) | 24 |
-| `mappings/user_mappings.manual.csv`, `provider_mappings.manual.csv` | you (09 only reads them) | **user data** (uuid, username) | 24 |
-| `mappings/review-email-conflicts.csv`, `unmatched-users.csv`, `fyi-retired-differs.csv` | 09 | **user data** (usernames, emails) | 24 |
-| `mappings/concept_name_mappings.csv`, `concept-names-no-candidate.csv` | 10 | concept names and uuids, no personal data | 24 |
-| `lists/users.csv`, `providers.csv`, `patients.csv`, `relationships.csv` | 11 | uuids only; **patient data** (patient and relationship uuids) | 24 |
-| `counts/*.txt` (object counts, table counts) | 08, 19 | counts only | not deleted by 24; delete or protect by hand |
-| `reports-for-site/*.csv` | 24 | the reports for the team on the ground: **patient data** | not deleted by 24; delete or protect by hand once shared |
-| `archive/<SOURCE_NAME>-exports-<date>.7z` | 24 | copy of the encrypted archive, for the upload to the backup | not deleted by 24; delete once uploaded |
-| `backup-target.done`, `copy-files.done` | 07, 18 | first line `# target=<host> db=<db> source=<SOURCE_NAME> mode=<mode>`, then the time it finished. 15 and 19 wait for them | not deleted by 24 |
-| `target-users-before-import.txt` | 15 | uuids of target users, **user data**. First line `# target=<host> db=<db> source=<SOURCE_NAME>`: 15 and 16 refuse a list made for another target or site | not deleted by 24; delete or protect by hand |
+| settings file (wherever you put it) | 00 | hosts, **user data** (migrating username), uuids, no passwords. Not in the repo. | not deleted by 23; delete or protect by hand |
+| `logs/<script>.<timestamp>.log` | every script | the full output of each script: commands, counts, **patient data** (failure uuids from 17 and 19) and **user data** (usernames). No passwords or hashes. | not deleted by 23; 23 lists it as left behind. Delete or protect by hand |
+| `mappings/user_mappings.csv`, `provider_mappings.csv` | 09 | **user data** (uuid, username) | 23 |
+| `mappings/user_mappings.manual.csv`, `provider_mappings.manual.csv` | you (09 only reads them) | **user data** (uuid, username) | 23 |
+| `mappings/review-email-conflicts.csv`, `unmatched-users.csv`, `fyi-retired-differs.csv` | 09 | **user data** (usernames, emails) | 23 |
+| `mappings/concept_name_mappings.csv`, `concept-names-no-candidate.csv` | 10 | concept names and uuids, no personal data | 23 |
+| `lists/users.csv`, `providers.csv`, `patients.csv`, `relationships.csv` | 11 | uuids only; **patient data** (patient and relationship uuids) | 23 |
+| `counts/*.txt` (object counts, table counts) | 08, 19 | counts only | not deleted by 23; delete or protect by hand |
+| `reports-for-site/*.csv` | 23 | the reports for the team on the ground: **patient data** | not deleted by 23; delete or protect by hand once shared |
+| `archive/<SOURCE_NAME>-exports-<date>.7z` | 23 | copy of the encrypted archive, for the upload to the backup | not deleted by 23; delete once uploaded |
+| `backup-target.done`, `copy-files.done` | 07, 18 | first line `# target=<host> db=<db> source=<SOURCE_NAME> mode=<mode>`, then the time it finished. 15 and 19 wait for them | not deleted by 23 |
+| `target-users-before-import.txt` | 15 | uuids of target users, **user data**. First line `# target=<host> db=<db> source=<SOURCE_NAME>`: 15 and 16 refuse a list made for another target or site | not deleted by 23; delete or protect by hand |
 
-Everything the scripts create (here and, for `TARGET_HOST=local`, on this machine) is readable by you only: `load_settings` sets `umask 077`. Password hashes are never written on the laptop. At the end, 24 prints a "Left on this laptop" list of the reports, the archive copy, the logs, counts, `target-users-before-import.txt` and the settings file. It deletes none of them.
+Everything the scripts create (here and, for `TARGET_HOST=local`, on this machine) is readable by you only: `load_settings` sets `umask 077`. Password hashes are never written on the laptop. At the end, 23 prints a "Left on this laptop" list of the reports, the archive copy, the logs, counts, `target-users-before-import.txt` and the settings file. It deletes none of them.
 
 ### Source server (`SOURCE_SERVER_DIR`)
 
 | File | Written by | Contents | Deleted by |
 |---|---|---|---|
 | `repo/` | 12 | importer checkout | stays |
-| `repo/src/.env` | 12 | OpenMRS password for the importer (mode 600) | 24 |
-| `lists/*.csv` | 12 | uuids, **patient data** | 24 |
-| `exports/` | 13 | export JSON: **patient data and user data** | 24 (after the archive is made) |
-| `logs/` (`export-console.log`, importer logs, source-data-fixes, source-data-review and encounters-outside-visit CSVs) | 13 | **patient data** | 24 (after it is copied to the target's `source-logs/` and archived) |
-| `files-<folder>.zip` | 18 | zip of complex obs, storage or person images: **patient data** | 24 |
+| `repo/src/.env` | 12 | OpenMRS password for the importer (mode 600) | 23 |
+| `lists/*.csv` | 12 | uuids, **patient data** | 23 |
+| `exports/` | 13 | export JSON: **patient data and user data** | 23 (after the archive is made) |
+| `logs/` (`export-console.log`, importer logs, source-data-fixes, source-data-review and encounters-outside-visit CSVs) | 13 | **patient data** | 23 (after it is copied to the target's `source-logs/` and archived) |
+| `files-<folder>.zip` | 18 | zip of complex obs, storage or person images: **patient data** | 23 |
 
 Also on the source, a docker image for node is pulled on the server, and a backup from 05 (outside the work folder).
 
@@ -270,14 +270,14 @@ Also on the source, a docker image for node is pulled on the server, and a backu
 
 | File | Written by | Contents | Deleted by |
 |---|---|---|---|
-| `repo/`, `repo/src/.env` | 12 | importer checkout, OpenMRS password (mode 600) | `.env` by 24 |
-| `mappings/` | 12 | mapping files from the laptop: **user data** | 24 (after the archive is made) |
-| `exports/` | 14 | export JSON: **patient data and user data** | 24 (after the archive is made) |
-| `logs/` (console logs, importer logs, `conflicts-<folder>.csv`, `invalid-identifiers*.csv`, report CSVs) | 15, 17, 18, 19 | **patient data** | 24 (after the archive is made) |
-| `source-logs/` | 24 | copy of the source `logs/` for the archive: **patient data** | 24 (after the archive is made) |
-| `patients-failed-pass1/` | 17 | failed patient JSON between passes: **patient data** | 24 |
-| `files-<folder>.zip` | 18 | **patient data** | 24 |
-| `<SOURCE_NAME>-exports-<date>.7z` | 24 | encrypted archive of `exports/`, `logs/`, `source-logs/`, `mappings/`: **patient data and user data** | kept (copy it to the backup) |
+| `repo/`, `repo/src/.env` | 12 | importer checkout, OpenMRS password (mode 600) | `.env` by 23 |
+| `mappings/` | 12 | mapping files from the laptop: **user data** | 23 (after the archive is made) |
+| `exports/` | 14 | export JSON: **patient data and user data** | 23 (after the archive is made) |
+| `logs/` (console logs, importer logs, `conflicts-<folder>.csv`, `invalid-identifiers*.csv`, report CSVs) | 15, 17, 18, 19 | **patient data** | 23 (after the archive is made) |
+| `source-logs/` | 23 | copy of the source `logs/` for the archive: **patient data** | 23 (after the archive is made) |
+| `patients-failed-pass1/` | 17 | failed patient JSON between passes: **patient data** | 23 |
+| `files-<folder>.zip` | 18 | **patient data** | 23 |
+| `<SOURCE_NAME>-exports-<date>.7z` | 23 | encrypted archive of `exports/`, `logs/`, `source-logs/`, `mappings/`: **patient data and user data** | kept (copy it to the backup) |
 
 Other changes on the target (not files in the work folder): backups (07), the runtime properties line (06, removed by 20), merged files in `TARGET_DATA_DIR` (18).
 
@@ -290,7 +290,7 @@ What happened to each open item on the old wiki page.
 | "update to show how to run locally" | Covered by the scripts and this file (test mode, `TARGET_HOST=local`). |
 | Step 10: "test ccIntegrationUser" | Still to do: test on a local ZL Central copy (see Open items). |
 | Step 8: sentence cut off ("and make s...") | Fixed here. Step 03 locks the source and says what to do by hand (2FA, cron backups). |
-| Steps 8.2/8.3 "temporary until HAI-1314" | Hash copy added as step 16. Un-retiring stays SQL in step 22 until the importer does it. |
+| Steps 8.2/8.3 "temporary until HAI-1314" | Hash copy added as step 16. Un-retiring stays SQL in step 21 until the importer does it. |
 | 18.3.1 providers without users | Counted in 02. |
 | Step 18: ETL-server queries, cange/mirebalais examples | Replaced by 09. |
 | Steps 7 and 11 both disable target backups | One reminder, in 03. |

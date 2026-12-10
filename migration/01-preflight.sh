@@ -71,7 +71,7 @@ for side in src tgt; do
       case "$tfa" in
         '') ok "2FA off for $MIGRATING_USERNAME on $name" "no second authentication method" ;;
         '?') problem "2FA for $MIGRATING_USERNAME on $name" "could not read user_property" ;;
-        *) problem "2FA for $MIGRATING_USERNAME on $name" "two-factor authentication is on ($tfa): the importer logs in with username and password only, so every REST call fails with 401. Turn it off before 13 (export) and 15 (import); 22 reminds you to turn it back on" ;;
+        *) problem "2FA for $MIGRATING_USERNAME on $name" "two-factor authentication is on ($tfa): the importer logs in with username and password only, so every REST call fails with 401. Turn it off before 13 (export) and 15 (import); 21 reminds you to turn it back on" ;;
       esac
     fi
   fi
@@ -80,7 +80,7 @@ for side in src tgt; do
   # python3: report CSV checks (13) and the file copy tools (18); git: the importer checkout (12).
   check "python3 $name" "installed" run_on "$side" "command -v python3"
   check "git $name" "installed" run_on "$side" "command -v git"
-  if [ "$side" = tgt ]; then check "7z target" "installed (24 makes the encrypted archive with it)" run_on tgt "command -v 7z"; fi
+  if [ "$side" = tgt ]; then check "7z target" "installed (23 makes the encrypted archive with it)" run_on tgt "command -v 7z"; fi
   if run_on "$side" "$docker image inspect $NODE_IMAGE" >/dev/null 2>&1; then
     ok "node image $name" "$NODE_IMAGE present"
   elif ( work_write_on "$side" "$docker pull $NODE_IMAGE" ); then

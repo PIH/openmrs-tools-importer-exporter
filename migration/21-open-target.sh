@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Step 22: open the target again for its users (HAI-1309).
-#   22-open-target.sh [settings-file]
+# Step 21: open the target again for its users (HAI-1309).
+#   21-open-target.sh [settings-file]
 # Refuses (nothing changed) while step 06's hibernate.search.indexing.listeners.enabled=false line is still in
 # TARGET_RUNTIME_PROPERTIES (step 20 not done). Then asks one question per earlier step (anything but yes stops with
 # nothing changed). Checks the dossier number sequence copied by 20 still matches the source (real mode: refuses
@@ -12,7 +12,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 load_settings "${1:-}"
-step_header 22 "open the target"
+step_header 21 "open the target"
 require_settings SOURCE_MYSQL_CONTAINER SOURCE_DB TARGET_MYSQL_CONTAINER TARGET_DB SOURCE_NAME TARGET_RUNTIME_PROPERTIES DOSSIER_PREFIX \
   SOURCE_FACILITY_UUID
 
@@ -126,7 +126,7 @@ fi
 # Mapped users keep their target account's state, so a user active on the source whose target account is retired
 # (09's fyi-retired-differs.csv: source 0, target 1) couldn't log in after the migration. HAI-1321 decided to un-retire
 # them (16 gave them the source password). The accounts still retired are listed (uuid, username, retire reason) in a
-# file on this machine, not on the screen, then un-retired after a confirmation. 24 puts the file in the archive.
+# file on this machine, not on the screen, then un-retired after a confirmation. 23 puts the file in the archive.
 echo "--- mapped users active on the source whose target account is retired"
 fyi="$WORKDIR/mappings/fyi-retired-differs.csv"
 if [ ! -f "$fyi" ]; then
@@ -158,4 +158,4 @@ else
   fi
 fi
 
-next_step "23-shutdown-source.sh" "that users can log in to the target again, flush is 1, a backup was run and 2FA is back on"
+next_step "22-shutdown-source.sh" "that users can log in to the target again, flush is 1, a backup was run and 2FA is back on"
