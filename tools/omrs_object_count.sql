@@ -9,12 +9,14 @@ select count(*) into @allergy_reactions from allergy a, allergy_reaction ae, pat
 select count(*) into @conditions from conditions c, patient p where c.patient_id = p.patient_id and c.voided = 0 and p.voided = 0;
 select count(*) into @drug_orders from drug_order do, orders o, patient p where do.order_id = o.order_id and o.patient_id = p.patient_id and o.voided = 0 and p.voided = 0;
 select count(*) into @encounter_diagnoses from encounter_diagnosis ed, encounter e, patient p where p.patient_id = e.patient_id and ed.encounter_id = e.encounter_id and p.voided = 0 and e.voided = 0 and ed.voided = 0;
-select count(*) into @encounter_providers from encounter_provider ep, encounter e, patient p where p.patient_id = e.patient_id and ep.encounter_id = e.encounter_id and p.voided = 0 and e.voided = 0 and ep.voided = 0;
+-- straight_join: read encounter_provider in table order and look up encounter and patient by id (about 3x faster than starting from patient)
+select count(*) into @encounter_providers from encounter_provider ep straight_join encounter e on e.encounter_id = ep.encounter_id straight_join patient p on p.patient_id = e.patient_id where p.voided = 0 and e.voided = 0 and ep.voided = 0;
 select count(*) into @encounters from patient p, encounter e where p.patient_id = e.patient_id and p.voided=0 and e.voided=0;
 select count(*) into @medication_dispenses from medication_dispense md, patient p where md.patient_id = p.patient_id and md.voided = 0 and p.voided = 0;
 select count(*) into @notes from note n;  -- no voided on note?
 -- obs whose group parent is voided are left out: REST (and so the export) doesn't return the members of a voided group
-select count(*) into @obs from patient p join encounter e on e.patient_id = p.patient_id join obs o on o.encounter_id = e.encounter_id left join obs g on g.obs_id = o.obs_group_id where p.voided = 0 and e.voided = 0 and o.voided = 0 and (g.obs_id is null or g.voided = 0);
+-- straight_join: read obs in table order and look up encounter and patient by id, instead of one random obs lookup per row (about 3x faster on ZL Central)
+select count(*) into @obs from obs o straight_join encounter e on e.encounter_id = o.encounter_id straight_join patient p on p.patient_id = e.patient_id left join obs g on g.obs_id = o.obs_group_id where p.voided = 0 and e.voided = 0 and o.voided = 0 and (g.obs_id is null or g.voided = 0);
 select count(*) into @order_attributes from order_attribute oa, orders o, patient p where oa.order_id = o.order_id and o.patient_id = p. patient_id and oa.voided =0 and  o.voided = 0 and p.voided = 0;
 select count(*) into @orders from orders o, patient p where o.patient_id = p. patient_id and o.voided = 0 and p.voided = 0;
 select count(*) into @patients from patient where voided = 0;
