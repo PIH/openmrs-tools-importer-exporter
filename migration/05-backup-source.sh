@@ -7,6 +7,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/lib.sh"
 load_settings "${1:-}"
 step_header 05 "backup source"
+while_this_runs "06-lock-target.sh, then 07-backup-target.sh and 08-save-counts.sh (09 to 14 follow this step)"
 skip_in_test_mode "the source is never written to in test mode"
 require_settings SOURCE_BACKUP_CMDS
 

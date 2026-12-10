@@ -26,6 +26,10 @@ test_preflight_all_ok_on_testdb() { _seed12; _env12
   out=$(_pf); assert_eq 0 $? "$out"; assert_not_contains "$out" "PROBLEM"
   assert_contains "$out" "OK       SOURCE_FACILITY_UUID"; assert_contains "$out" "OK       node image"
   assert_contains "$out" "OK       tmux"; assert_contains "$out" "free disk"
+  # HAI-1327: the monitoring session is recommended first, and the footer names the step
+  assert_contains "$out" "MONITOR-PROMPT.md"; assert_contains "$out" "with <WORKDIR> = $WORKDIR"
+  assert_contains "$out" "Step 01 finished. Before going on, look at: all checks above say OK"
+  [ -f migration/MONITOR-PROMPT.md ] || [ -f MONITOR-PROMPT.md ] || { echo "no MONITOR-PROMPT.md"; exit 1; }
 }
 test_preflight_reports_2fa_on_migrating_user() { _seed12; _env12
   testdb.sh sql tgt_db "insert into user_property(user_id,property,property_value) values(1,'authentication.secondaryType','totp')"

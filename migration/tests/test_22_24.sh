@@ -46,13 +46,14 @@ test_open_target_warns_when_flush_not_1() { _seed22; _l22env
 }
 test_shutdown_skipped_in_test_mode() { _l22env SOURCE_COMPOSE_DIR="$WORKDIR"
   out=$(printf 'y\n' | ./23-shutdown-source.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
-  assert_contains "$out" "skipped in test mode"; assert_not_contains "$out" "Proceed?"
+  assert_contains "$out" "skipped in test mode"; assert_not_contains "$out" "Proceed?"; assert_not_contains "$out" "PETL"
 }
 test_shutdown_runs_compose_down_with_setting() { mkdir -p "$WORKDIR/stub" "$WORKDIR/compose"
   printf '#!/usr/bin/env bash\necho "$*" >> "$WORKDIR/dk.argv"\n' > "$WORKDIR/stub/mydocker"; chmod +x "$WORKDIR/stub/mydocker"; rm -f "$WORKDIR/dk.argv"
   _l22env MIGRATION_MODE=real SOURCE_COMPOSE_DIR="$WORKDIR/compose" "SOURCE_DOCKER=$WORKDIR/stub/mydocker"
   out=$(printf 'y\n' | ./23-shutdown-source.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_eq "compose down" "$(cat "$WORKDIR/dk.argv")"; assert_contains "$out" "[41]"; assert_contains "$out" "backup-az"; assert_contains "$out" "Next: 24-archive-and-clean.sh"
+  assert_contains "$out" "remove TestSource from PETL and do a zl-etl release"; assert_contains "$out" "HAI-1332"
 }
 
 # 24 with separate server dirs: S = source ($WORKDIR/srv24), T = target ($WORKDIR/tsrv24); the laptop keeps $WORKDIR.
@@ -68,12 +69,16 @@ _run24() { out=$(printf "$1" | ./24-archive-and-clean.sh "$WORKDIR/l.env" 2>&1);
 
 test_clean_asks_about_site_reports_before_archive() { _seed24; _l24env
   printf 'h\n1\n2\n' > "$T/logs/visits-before-birthdate-TestSource.csv"
+  local R="$WORKDIR/reports-for-site"; rm -rf "$R"
   _run24 'y\nn\n'; assert_eq 1 $rc "$out"
-  assert_contains "$out" "$T/logs/invalid-identifiers-TestSource.csv: 0 rows"
-  assert_contains "$out" "$T/logs/visits-before-birthdate-TestSource.csv: 2 rows"
-  assert_contains "$out" "$T/source-logs/source-data-review-TestSource.csv: 0 rows"
+  assert_contains "$out" "$R/invalid-identifiers-TestSource.csv: 0 rows (from $T/logs/invalid-identifiers-TestSource.csv)"
+  assert_contains "$out" "$R/visits-before-birthdate-TestSource.csv: 2 rows (from $T/logs/visits-before-birthdate-TestSource.csv)"
+  assert_contains "$out" "$R/source-data-review-TestSource.csv: 0 rows"
   assert_contains "$out" "$T/source-logs/source-data-fixes*.csv: none"
-  assert_contains "$out" "$T/source-logs/encounters-outside-visit-TestSource.csv: 1 rows"
+  assert_contains "$out" "$R/encounters-outside-visit-TestSource.csv: 1 rows"
+  # HAI-1327: the reports are copied to the laptop
+  assert_eq "$(printf 'h\n1\n2')" "$(cat "$R/visits-before-birthdate-TestSource.csv")"; assert_eq review "$(cat "$R/source-data-review-TestSource.csv")"
+  [ ! -e "$R/source-data-fixes*.csv" ] || { echo "copied a missing report"; exit 1; }
   assert_contains "$out" "team on the ground"; assert_not_contains "$out" "Jira"
   [ -d "$T/exports" ] && [ -f "$T/logs/invalid-identifiers-TestSource.csv" ] || { echo "changed"; exit 1; }
   [ ! -e "$WORKDIR/7z.argv" ] || { echo "7z ran"; exit 1; }
@@ -86,6 +91,9 @@ test_clean_archive_holds_exports_logs_source_logs_mappings() { _seed24; _l24env
   assert_contains "$(cat "$WORKDIR/7z.argv")" ".7z exports logs source-logs mappings"
   assert_eq "$T" "$(cat "$WORKDIR/7z.pwd")"
   assert_contains "$out" "[46.2-46.3]"
+  # HAI-1327: a copy of the archive on the laptop, sizes compared
+  ls "$WORKDIR"/archive/TestSource-exports-*.7z >/dev/null || { echo "no laptop copy"; exit 1; }
+  assert_eq archive "$(cat "$WORKDIR"/archive/TestSource-exports-*.7z)"; assert_contains "$out" "same as on the target"
   [ -d "$T/exports" ] && [ -f "$T/files-a.zip" ] && [ -d "$S/logs" ] || { echo "deleted before backup confirmed"; exit 1; }
   ls "$T"/TestSource-exports-*.7z >/dev/null
 }

@@ -10,6 +10,13 @@ source "$here/lib.sh"
 load_settings "${1:-}"
 require_settings SOURCE_MYSQL_CONTAINER TARGET_MYSQL_CONTAINER SOURCE_DB TARGET_DB NODE_IMAGE SOURCE_SERVER_DIR TARGET_SERVER_DIR
 step_header 01 "preflight checks"
+echo
+echo "Recommended (HAI-1327): start a second Claude Code session in another window to watch the migration. You still run"
+echo "every step yourself; it reads only the logs on this laptop, tells you how the run is going and which steps can run"
+echo "alongside each other, and never connects to a server without asking. The prompt to paste is in"
+echo "  $here/MONITOR-PROMPT.md"
+echo "with <WORKDIR> = $WORKDIR"
+echo
 
 problems=0
 ok() { printf 'OK       %s: %s\n' "$1" "$2"; }
