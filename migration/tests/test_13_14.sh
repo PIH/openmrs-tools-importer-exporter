@@ -98,6 +98,28 @@ test_export_finished_then_done_answer_points_to_14() { _skip_no_tmux && return 0
   assert_contains "$out" "The export has finished"; assert_contains "$out" "Next: 14-copy-exports.sh"
   [ ! -s "$WORKDIR/docker.calls" ] || { echo "started again"; exit 1; }
 }
+# HAI-1327: the prompt after a finished export compares the lists with the exported files; Enter is the likely answer.
+_lists13() { mkdir -p "$WORKDIR/srv/lists"; printf 'u1\n%s' "$1" > "$WORKDIR/srv/lists/users.csv"; printf 'p1\n' > "$WORKDIR/srv/lists/patients.csv"
+  : > "$WORKDIR/srv/lists/providers.csv"; : > "$WORKDIR/srv/lists/relationships.csv"; }
+test_export_finished_no_failures_enter_goes_on() { _skip_no_tmux && return 0; _setup13
+  touch "$WORKDIR/release"; _run13 $'y\nn\n'; assert_eq 0 $rc "$out"
+  _lists13 ""; : > "$WORKDIR/docker.calls"
+  _run13 $'\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "users: 1 of 1 exported"; assert_contains "$out" "patients: 1 of 1 exported"
+  assert_contains "$out" "The export finished with no failures"; assert_contains "$out" "Press Enter to go on to 14"
+  assert_contains "$out" "Step 13 finished. Before going on, look at: nothing: every listed item is exported"; assert_contains "$out" "Next: 14-copy-exports.sh"
+  [ ! -s "$WORKDIR/docker.calls" ] || { echo "started again"; exit 1; }
+}
+test_export_finished_with_failures_enter_retries() { _skip_no_tmux && return 0; _setup13
+  touch "$WORKDIR/release"; _run13 $'y\nn\n'; assert_eq 0 $rc "$out"
+  _lists13 $'u2\nu3\n'; : > "$WORKDIR/docker.calls"
+  _run13 $'\nn\n'; assert_eq 1 $rc "$out"   # Enter = retry; n = don't confirm the start
+  assert_contains "$out" "users: 1 of 3 exported"; assert_contains "$out" "2 listed item(s) were not exported"
+  assert_contains "$out" "Press Enter to retry them"; assert_contains "$out" "Proceed?"
+  _run13 $'n\n'; assert_eq 0 $rc "$out"   # n = go on without them
+  assert_contains "$out" "they will be missing on the target"; assert_contains "$out" "Next: 14-copy-exports.sh"
+  [ ! -s "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
+}
 test_export_failed_run_leaves_no_marker() { _skip_no_tmux && return 0; _setup13
   touch "$WORKDIR/fail" "$WORKDIR/release"
   _run13 $'y\nn\n'; assert_eq 1 $rc "$out"   # it waits, then the summary says it did not finish; "n" = stop

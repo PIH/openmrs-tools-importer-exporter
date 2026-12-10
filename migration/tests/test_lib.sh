@@ -114,3 +114,8 @@ test_wait_for_session_gives_up_after_long_outage() {
     wait_for_session tgt imp 1 prog 2>&1; echo "rc=$?" )
   assert_contains "$out" "rc=2"; assert_contains "$out" "run this script again to see progress"
 }
+
+test_next_step_names_the_step() {
+  out=$( _SCRIPT_NAME=07-backup-target.sh; next_step "08-save-counts.sh" "the files" ); assert_contains "$out" "Step 07 finished. Before going on, look at: the files"
+  assert_contains "$out" "Next: 08-save-counts.sh"; assert_not_contains "$out" "Done. Check"
+}

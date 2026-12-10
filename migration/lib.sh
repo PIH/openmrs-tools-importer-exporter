@@ -438,7 +438,11 @@ step_header() {
 }
 
 # next_step "NN-name.sh" "check first": footer, only reached when the script succeeded.
-next_step() { echo; echo "Done. Check: $2"; echo "Next: $1"; }
+next_step() { local n=${_SCRIPT_NAME:-$(basename "$0")}; echo; echo "Step ${n%%-*} finished. Before going on, look at: $2"; echo "Next: $1"; }
+
+# while_this_runs "what": which other steps can run in another terminal meanwhile (HAI-1327; README "Running steps
+# alongside each other").
+while_this_runs() { echo "While this runs, you can, in another terminal: $1"; }
 
 skip_in_test_mode() {
   if [ "${MIGRATION_MODE:-}" = test ]; then echo "skipped in test mode: $1"; exit 0; fi

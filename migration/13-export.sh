@@ -54,6 +54,7 @@ if tmux_running src export; then
   show_progress
   echo
   echo "Nothing started. Waiting for it to end, with progress every 60 s (Ctrl-C is safe: the export keeps running)."
+  while_this_runs "07-backup-target.sh and 08-save-counts.sh, if not done yet (14 copies the exports once this has finished; 15 also waits for 07)"
   wait_for_export
 fi
 
@@ -101,6 +102,26 @@ suffix_csvs() {
   src_work_write "$(csv_suffix_cmd "$SOURCE_SERVER_DIR/logs")"
 }
 
+# Per type, the uuids in the list (12 copied it to <SOURCE_SERVER_DIR>/lists) against the exported files: what is
+# listed but has no file failed (all four exporters skip what is already exported, so r retries exactly those).
+# Sets not_exported to the total, or to "unknown" when a list is missing.
+q_lists=$(printf '%q' "$SOURCE_SERVER_DIR/lists")
+check_not_exported() {
+  local rows type listed exported
+  not_exported=0
+  rows=$(run_on src "for t in user provider patient relationship; do l=$q_lists/\${t}s.csv; if [ -f \"\$l\" ]; then n=\$(grep -v '^[[:space:]]*\$' \"\$l\" | sort -u | wc -l | tr -d ' '); else n=-; fi; e=\$(find $q_exports -maxdepth 1 -type f -name \"*_\$t.json\" 2>/dev/null | wc -l | tr -d ' '); echo \"\$t \$n \$e\"; done")
+  echo "--- Listed (lists/*.csv) and exported, per type ---"
+  while read -r type listed exported; do
+    [ -n "$type" ] || continue
+    if [ "$listed" = - ]; then
+      echo "${type}s: $exported exported (no list: $SOURCE_SERVER_DIR/lists/${type}s.csv)"; not_exported=unknown
+    else
+      echo "${type}s: $exported of $listed exported"
+      if [ "$not_exported" != unknown ] && [ "$listed" -gt "$exported" ]; then not_exported=$((not_exported + listed - exported)); fi
+    fi
+  done <<<"$rows"
+}
+
 # Previous run: exports or logs present.
 if remote_test src "[ -n \"\$(ls -A $q_exports $q_logs 2>/dev/null)\" ]"; then
   finished=0
@@ -115,11 +136,24 @@ if remote_test src "[ -n \"\$(ls -A $q_exports $q_logs 2>/dev/null)\" ]"; then
   review_check
   outside_visit_check
   suffix_csvs
+  check_not_exported
   echo
-  if [ "$finished" = 1 ]; then
-    answer=$(ask "r = re-run (retries only the failures), c = clear exports and logs and start fresh, anything else = the export is done [r/c]:")
+  # The default (Enter) is what most likely comes next: go on when the export finished with nothing missing, else retry.
+  if [ "$finished" = 1 ] && [ "$not_exported" = 0 ]; then
+    echo "The export finished with no failures: everything in the lists is exported."
+    answer=$(ask "Press Enter to go on to 14 (r = re-run anyway, c = clear exports and logs and start fresh):")
+    [ -n "$answer" ] || answer=next
+  elif [ "$finished" = 1 ] && [ "$not_exported" = unknown ]; then
+    echo "The export finished. A list is missing, so this script can't tell whether anything failed: read the Export summary lines above."
+    answer=$(ask "Press Enter to go on to 14 (r = re-run, retries only what is not exported yet; c = clear exports and logs and start fresh):")
+    [ -n "$answer" ] || answer=next
+  elif [ "$finished" = 1 ]; then
+    echo "The export finished, but $not_exported listed item(s) were not exported (failed): see the console log for the errors."
+    answer=$(ask "Press Enter to retry them (n = go on to 14 without them, c = clear exports and logs and start fresh):")
+    [ -n "$answer" ] || answer=r
   else
-    answer=$(ask "r = re-run (retries only the failures), c = clear exports and logs and start fresh, anything else = stop [r/c]:")
+    answer=$(ask "Press Enter or r to re-run (retries only what is not exported yet), c = clear exports and logs and start fresh, anything else = stop:")
+    [ -n "$answer" ] || answer=r
   fi
   case "$answer" in
     r|R) ;;
@@ -127,7 +161,11 @@ if remote_test src "[ -n \"\$(ls -A $q_exports $q_logs 2>/dev/null)\" ]"; then
       src_work_write "rm -rf $q_exports $q_logs && mkdir -p $q_exports $q_logs" ;;
     *)
       if [ "$finished" = 1 ]; then
-        next_step "14-copy-exports.sh" "no failures in the Export summary lines above (or run this script again and answer r to retry them)"
+        if [ "$not_exported" = 0 ]; then
+          next_step "14-copy-exports.sh" "nothing: every listed item is exported"
+        else
+          next_step "14-copy-exports.sh" "the items that were not exported (above): they will be missing on the target"
+        fi
         exit 0
       fi
       echo "Stopping, nothing changed."; exit 1 ;;
@@ -138,6 +176,7 @@ fi
 node_cmd="$SOURCE_DOCKER run --rm --user \"\$(id -u):\$(id -g)\" -e HOME=/tmp --network host -v $q_dir:$q_dir -w $q_dir/repo/src $NODE_IMAGE sh -c 'node exportUsers.js && node exportProviders.js && node exportPatients.js && node exportRelationships.js'"
 start_in_tmux src export work "mkdir -p $q_logs && rm -f $q_done && { $node_cmd && touch $q_done; } 2>&1 | tee -a $q_console"
 
+while_this_runs "07-backup-target.sh and 08-save-counts.sh, if not done yet (14 copies the exports once this has finished; 15 also waits for 07)"
 echo "Started. Waiting for it to finish, with progress every 60 s. Ctrl-C is safe, and so is a lost connection: it keeps"
 echo "running in tmux on the source server; run this script again to see progress and wait on."
 echo "To watch it live: tmux attach -t export on the source server (Ctrl-b d leaves it running)."

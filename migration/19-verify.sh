@@ -179,6 +179,7 @@ if tmux_running tgt verify; then
   show_progress
   echo
   echo "Nothing started. Waiting for it to end, with progress every 60 s (Ctrl-C is safe: the verification keeps running)."
+  while_this_runs "nothing yet: 20-rebuild-index.sh can start as soon as the verifiers have ended (this script says when)"
   wait_for_verify
 fi
 
@@ -237,6 +238,7 @@ done
 echo "Verifiers: verifyPatients, verifyRelationships, verifyUsers, verifyComplexObs; verifyUsers again for $earlier earlier import(s)."
 start_in_tmux tgt verify work "mkdir -p $q_logs && rm -f $q_done && { $chain; touch $q_done; } 2>&1 | tee -a $q_console"
 
+while_this_runs "nothing yet: 20-rebuild-index.sh can start as soon as the verifiers have ended (this script says when)"
 echo "Started. It takes a long time; this script waits, with progress every 60 s. Ctrl-C is safe, and so is a lost connection"
 echo "or the laptop sleeping: the verification keeps running in tmux on the target. Run this script again to see progress."
 wait_for_verify

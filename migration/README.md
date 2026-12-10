@@ -84,6 +84,23 @@ This applies to the export JSON (14), the user, provider and concept rows used f
 
 This may change. It is to be researched with IT. If the servers can reach each other, these steps can be simplified (copy directly with `rsync` or `scp`, and no laptop in the middle). The helper is `pipe_src_to_tgt` in `lib.sh`, which has the same comment.
 
+## Running steps alongside each other
+
+Most steps run one after the other, but the long waits can overlap (HAI-1327). Use a second terminal for the second lane. Each script prints a "While this runs, you can…" line where this applies, and the scripts that must wait refuse to start early.
+
+| Phase | Lane 1: source and laptop | Lane 2: target |
+|---|---|---|
+| Lock | 03 lock source, 04 restart source | 06 lock target, switch indexing off, restart (after 04) |
+| Main wait | 05 backup source (~10 min), then 09 to 12, 13 export (~30 min), 14 copy (~20 min) | 07 backup target (60 to 80 minutes on ZL Central), 08 counts (~20 min) alongside it |
+| Join | 15 starts only when 14 is done and 07 has written `backup-target.done` | |
+| Import | 17 import patients (hours); 18 copy files alongside it | |
+| Check | 19 verify; 20 can start in another terminal as soon as 19 says the verifiers have ended | |
+| Open | 22 open the target, 23 shut down the source, 24 archive and clean | |
+
+Times are from the HSN migration into ZL Central (December 2026).
+
+**A second Claude Code session to watch the run (recommended).** You still run every step yourself. In another window, start Claude Code in this repo and paste the prompt in `MONITOR-PROMPT.md` (01 prints its path). It reads only the logs on the laptop, reports progress, timings and anything odd, says which steps can run alongside each other, never reads the logs of steps that print patient or employee data, and never connects to a server without asking.
+
 ## The steps
 
 Steps in order. Numbers in square brackets are the step numbers on the old wiki page. "Check" is what to look at before going on. Each script also prints its own "next step" line.
@@ -95,7 +112,7 @@ Steps 00 to 02 can be run days earlier, and again on the day.
 **00 `00-create-settings.sh`** Create or edit the settings file (see Setup).
 - Check: open the file once and look at the values.
 
-**01 `01-preflight.sh`** Checks every setting against the servers: SSH to both, sudo, docker containers, MySQL reachable, databases exist, facility uuid exists on both sides, the migrating user exists on both sides with two-factor authentication off (with 2FA on, every REST call of the export and import fails with 401), dossier prefix exists on the target, optional mapping files exist, `ORDER_NUMBER_PREFIX` is letters and digits only (the exporter refuses anything else), `tmux`, `python3`, `git` and the node image on both servers (offers to pull the image), `7z` on the target, free disk, PIH EMR versions of both sides side by side. [1]
+**01 `01-preflight.sh`** Starts by recommending the monitoring session (see "Running steps alongside each other"). Checks every setting against the servers: SSH to both, sudo, docker containers, MySQL reachable, databases exist, facility uuid exists on both sides, the migrating user exists on both sides with two-factor authentication off (with 2FA on, every REST call of the export and import fails with 401), dossier prefix exists on the target, optional mapping files exist, `ORDER_NUMBER_PREFIX` is letters and digits only (the exporter refuses anything else), `tmux`, `python3`, `git` and the node image on both servers (offers to pull the image), `7z` on the target, free disk, PIH EMR versions of both sides side by side. [1]
 - Check: every line says OK. Fix any PROBLEM in the settings file and run it again. Compare the two EMR versions.
 
 **02 `02-check-source-data.sh`** Read-only. Health Center attribute set on all source patients [2] and on the target [3]. Counts of data the migration does not carry over (both appointment types, conditions, diagnoses, notes, paper records) [4]. Providers without user accounts [18.3.1, as a count].
@@ -143,8 +160,8 @@ Run these after both servers are locked, so users and concepts added on the day 
 **12 `12-setup-servers.sh`** On each server: clones or updates the importer into `<SERVER_DIR>/repo` at `REPO_REF`, runs `npm ci` in a docker container, writes the importer's `src/.env` (mode 600). Copies the lists up to the source and the mapping files up to the target. The OpenMRS passwords are typed here and never printed or logged. When `REPO_REF` is a branch, an existing checkout is moved forward to the latest commit; if that is not possible (local commits or changes in the checkout), the step fails. It prints the commit that will run on each server. It stops before changing anything when two mapping files have the same file name (they would overwrite each other in `<TARGET_SERVER_DIR>/mappings`).
 - Check: the two `.env` files shown look right (passwords are masked), and the commit shown for each server is the one you expect.
 
-**13 `13-export.sh`** On the source, in tmux session `export`: exportUsers, exportProviders, exportPatients, exportRelationships. [21-25] It can run while 07 backs up the target. It asks before clearing old exports and logs. It waits for the export to end, with a progress line every 60 s (exported files per type); Ctrl-C and a lost connection leave the export running. Run it again while it runs to see progress and wait on. Once the export has ended it shows the summary (including the number of encounters dated outside their visit, `encounters-outside-visit*.csv`, HAI-1328, which the target will import without their visit) and offers a retry of the failures, a fresh start, or the next step.
-- Check: run it again until it says "The export has finished" (it writes `logs/export.done` when all four exporters ran to the end; without it, it says the export stopped early) and the "Export summary" lines show no failures. If there are failures, answer `r`: it retries only the failures. While the export runs, a re-run shows the number of exported files per type.
+**13 `13-export.sh`** On the source, in tmux session `export`: exportUsers, exportProviders, exportPatients, exportRelationships. [21-25] It can run while 07 backs up the target. It asks before clearing old exports and logs. It waits for the export to end, with a progress line every 60 s (exported files per type); Ctrl-C and a lost connection leave the export running. Run it again while it runs to see progress and wait on. Once the export has ended it shows the summary (including the number of encounters dated outside their visit, `encounters-outside-visit*.csv`, HAI-1328, which the target will import without their visit) and compares, per type, the uuids in the lists (11, 12) with the exported files. Then it asks what to do, with the likely answer as the default: when the export finished and everything listed is exported, Enter goes on to 14; when items are missing (failed), Enter retries only those (the exporters skip what is already exported). `c` clears everything and starts over.
+- Check: run it again until it says "The export has finished" (it writes `logs/export.done` when all four exporters ran to the end; without it, it says the export stopped early) and "no failures". While the export runs, a re-run shows the number of exported files per type.
 
 **14 `14-copy-exports.sh`** Streams `<SOURCE_SERVER_DIR>/exports` to the target as a tar stream through the laptop, printing a progress line about every 5% of the files. The exporters write all files flat in `exports/` (`<uuid>_user.json`, `_provider.json`, `_patient.json`, `_relationship.json`); 14 compares the number of files per type (and per sub-folder, if there are any) on both sides. It refuses, and copies nothing, once an import has started on the target (`exports/` there holds `successful/`, `failed/`, `mapped_to_existing/`, `verified/` or `failed_verification/`): the importers move processed files into those folders, and copying again would put them back at the top level, where they would be imported again.
 - Check: the counts match.
@@ -182,11 +199,11 @@ There is no step 21 any more (HAI-1327): verifyPatients compares every patient's
 - Check: users can log in to the target, flush is 1, a backup ran, 2FA is on.
 
 **23 `23-shutdown-source.sh`** `docker compose down` in `SOURCE_COMPOSE_DIR` on the source. [41] Skipped in test mode.
-- Do by hand: keep the backups off on the source (the `mysql-backup` and `backup-az` lines in root's crontab stay commented out).
+- Do by hand: keep the backups off on the source (the `mysql-backup` and `backup-az` lines in root's crontab stay commented out). Remove the site from the data warehouse (PETL) and do a zl-etl release, so the warehouse is redeployed without it (HAI-1332); 23 reminds you.
 - Check: the source containers are stopped.
 
-**24 `24-archive-and-clean.sh`** Streams the source `logs/` (export console log, export-side `source-data-fixes`, `source-data-review` and `encounters-outside-visit` CSVs) through the laptop into `<TARGET_SERVER_DIR>/source-logs/` (confirmed). Then lists the reports for the team on the ground with their row counts, `invalid-identifiers*` and `visits-before-birthdate*` (import side) and `source-data-fixes*`, `source-data-review*` and `encounters-outside-visit*` (export side), and asks you to share them with the team on the ground via the usual channels before continuing with the archive [47]. Copies 22's `mapped-users-retired-on-target-<SOURCE_NAME>.csv` (if there is one) from the laptop into the target's `logs/` (confirmed). Creates a password-protected 7z archive `<SOURCE_NAME>-exports-<date>.7z` on the target holding `exports/`, `logs/` (importer and verifier logs, `app.log`, `visits-before-birthdate*`, `verify-users*`, `complex-obs-missing*`, `verify-failures*`, `conflicts-*`, `invalid-identifiers*` and the other report CSVs), `source-logs/` and `mappings/` (7z asks for the password on the server's terminal). It asks whether the archive was copied to the backup location, then deletes the migration's leftovers from both servers and the laptop. [46] The archive is kept on the target.
-- Do by hand: copy the archive to the Azure backup; use the default backup password [46.2-46.3].
+**24 `24-archive-and-clean.sh`** Streams the source `logs/` (export console log, export-side `source-data-fixes`, `source-data-review` and `encounters-outside-visit` CSVs) through the laptop into `<TARGET_SERVER_DIR>/source-logs/` (confirmed). Then lists the reports for the team on the ground with their row counts, `invalid-identifiers*` and `visits-before-birthdate*` (import side) and `source-data-fixes*`, `source-data-review*` and `encounters-outside-visit*` (export side), copies them to `WORKDIR/reports-for-site/` on the laptop, and asks you to share them with the team on the ground via the usual channels before continuing with the archive [47]. Copies 22's `mapped-users-retired-on-target-<SOURCE_NAME>.csv` (if there is one) from the laptop into the target's `logs/` (confirmed). Creates a password-protected 7z archive `<SOURCE_NAME>-exports-<date>.7z` on the target holding `exports/`, `logs/` (importer and verifier logs, `app.log`, `visits-before-birthdate*`, `verify-users*`, `complex-obs-missing*`, `verify-failures*`, `conflicts-*`, `invalid-identifiers*` and the other report CSVs), `source-logs/` and `mappings/` (7z asks for the password on the server's terminal). It copies the archive to `WORKDIR/archive/` on the laptop (and compares the sizes), for the upload to the Azure backup. It asks whether the archive was copied to the backup location, then deletes the migration's leftovers from both servers and the laptop. [46] The archive is kept on the target.
+- Do by hand: copy the archive (from `WORKDIR/archive/`) to the Azure backup; use the default backup password [46.2-46.3].
 
 **A later site into the same target** needs this site's exports and user mappings for `EARLIER_IMPORTS` (19 runs verifyUsers for them). Extract them from the archive under `TARGET_SERVER_DIR` on the target (the node container only sees that folder), for example for HSN:
 
@@ -229,10 +246,12 @@ Run 16 right after 15, and again after any later 15 pass that created more users
 | `mappings/concept_name_mappings.csv`, `concept-names-no-candidate.csv` | 10 | concept names and uuids, no personal data | 24 |
 | `lists/users.csv`, `providers.csv`, `patients.csv`, `relationships.csv` | 11 | uuids only; **patient data** (patient and relationship uuids) | 24 |
 | `counts/*.txt` (object counts, table counts) | 08, 19 | counts only | not deleted by 24; delete or protect by hand |
+| `reports-for-site/*.csv` | 24 | the reports for the team on the ground: **patient data** | not deleted by 24; delete or protect by hand once shared |
+| `archive/<SOURCE_NAME>-exports-<date>.7z` | 24 | copy of the encrypted archive, for the upload to the backup | not deleted by 24; delete once uploaded |
 | `backup-target.done`, `copy-files.done` | 07, 18 | first line `# target=<host> db=<db> source=<SOURCE_NAME> mode=<mode>`, then the time it finished. 15 and 19 wait for them | not deleted by 24 |
 | `target-users-before-import.txt` | 15 | uuids of target users, **user data**. First line `# target=<host> db=<db> source=<SOURCE_NAME>`: 15 and 16 refuse a list made for another target or site | not deleted by 24; delete or protect by hand |
 
-Everything the scripts create (here and, for `TARGET_HOST=local`, on this machine) is readable by you only: `load_settings` sets `umask 077`. Password hashes are never written on the laptop. At the end, 24 prints a "Left on this laptop" list of the logs, counts, `target-users-before-import.txt` and the settings file. It deletes none of them.
+Everything the scripts create (here and, for `TARGET_HOST=local`, on this machine) is readable by you only: `load_settings` sets `umask 077`. Password hashes are never written on the laptop. At the end, 24 prints a "Left on this laptop" list of the reports, the archive copy, the logs, counts, `target-users-before-import.txt` and the settings file. It deletes none of them.
 
 ### Source server (`SOURCE_SERVER_DIR`)
 
