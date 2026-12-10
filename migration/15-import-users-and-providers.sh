@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Step 15: import the users, then the providers, on the target server (HAI-1314).
 #   15-import-users-and-providers.sh [settings-file]
-# Saves the uuids of the users that exist on the target before the import (needed by step 16; needs the
-# counts step 13 saved), sets innodb_flush_log_at_trx_commit = 2 for the
+# Refuses to start until the target backup (07) has finished and the counts (08) are saved. Saves the uuids of the
+# users that exist on the target before the import (needed by step 16), sets innodb_flush_log_at_trx_commit = 2 for the
 # import, and runs importUsers.js, then importProviders.js (providers point at users; patients, in 17, at providers),
 # (importUsers again for the users that failed, as long as each pass imports some: a user fails while the user who
 # created it is not imported yet) in docker containers in tmux session "import-users" on the target, with the console output copied to
@@ -100,15 +100,23 @@ if tmux_running tgt import-users; then
   wait_and_report
 fi
 
-# Per-table and object counts of both databases: step 13 saves them before the first export.
+# The import must not start before the target backup (07) has finished: it may run alongside the export (HAI-1327).
+if ! marker_done backup-target; then
+  echo "The target backup has not finished: $WORKDIR/backup-target.done is missing (or was written for another target, site or mode)." >&2
+  echo "Run 07-backup-target.sh to the end first (it writes the marker when every backup command has run). Nothing started." >&2
+  exit 2
+fi
+echo "The target backup has finished ($(sed -n 2p "$WORKDIR/backup-target.done"))."
+
+# Per-table and object counts of both databases: step 08 saves them before the import.
 counts="$WORKDIR/counts"
 for f in source-before.txt target-before.txt target-tables-before.txt; do
   if [ ! -f "$counts/$f" ]; then
-    echo "$counts/$f not found: run 13-export.sh first (it saves the counts before the export)." >&2
+    echo "$counts/$f not found: run 08-save-counts.sh first (it saves the counts before the import)." >&2
     exit 2
   fi
 done
-echo "Counts were already saved by step 13 in $counts (source-before.txt, target-before.txt, target-tables-before.txt)"
+echo "Counts were already saved by step 08 in $counts (source-before.txt, target-before.txt, target-tables-before.txt)"
 
 # Users on the target before the first import: step 16 must not touch their passwords.
 # First line "# target=<host> db=<db> source=<SOURCE_NAME>" says which target and which site's import the list belongs to.

@@ -23,6 +23,7 @@ _setup15() {
   mkdir -p "$WORKDIR/bin" "$WORKDIR/tsrv/exports" "$WORKDIR/counts"
   echo '{}' > "$WORKDIR/tsrv/exports/a_user.json"; echo '{}' > "$WORKDIR/tsrv/exports/v1_provider.json"
   echo x > "$WORKDIR/counts/source-before.txt"; echo x > "$WORKDIR/counts/target-before.txt"; echo x > "$WORKDIR/counts/target-tables-before.txt"
+  write_marker backup-target   # 07 finished for this target, site and mode
   cat > "$WORKDIR/bin/docker" <<FAKE
 #!/bin/bash
 if [ "\$1" = run ]; then
@@ -144,13 +145,23 @@ test_import_users_keeps_existing_uuid_list() { _skip_no_tmux && return 0; _setup
   assert_eq keepme "$(tail -n 1 "$WORKDIR/target-users-before-import.txt")"
   assert_contains "$out" "Keeping the existing $WORKDIR/target-users-before-import.txt"
 }
-test_import_users_needs_counts_from_13() { _skip_no_tmux && return 0; _setup15
+test_import_users_needs_counts_from_08() { _skip_no_tmux && return 0; _setup15
   rm -f "$WORKDIR/counts/target-tables-before.txt"
-  _run15 $'y\ny\n'; assert_eq 2 $rc "$out"; assert_contains "$out" "run 13-export.sh first"
+  _run15 $'y\ny\n'; assert_eq 2 $rc "$out"; assert_contains "$out" "run 08-save-counts.sh first"
   [ ! -e "$WORKDIR/target-users-before-import.txt" ] || { echo "list written before the check"; exit 1; }
   _setup15; touch "$WORKDIR/release"
   _run15 $'y\ny\n'; assert_eq 0 $rc "$out"
-  assert_contains "$out" "already saved by step 13 in $WORKDIR/counts"
+  assert_contains "$out" "already saved by step 08 in $WORKDIR/counts"; assert_contains "$out" "The target backup has finished (finished "
+}
+# HAI-1327: the import waits for the target backup (07), which may run alongside the export.
+test_import_users_needs_finished_target_backup() { _skip_no_tmux && return 0; _setup15
+  rm -f "$WORKDIR/backup-target.done"
+  _run15 $'y\ny\n'; assert_eq 2 $rc "$out"; assert_contains "$out" "Run 07-backup-target.sh to the end first"
+  [ ! -e "$WORKDIR/target-users-before-import.txt" ] && [ ! -e "$WORKDIR/docker.calls" ] || { echo "started without the backup"; exit 1; }
+  # a marker from another site (or mode) does not count
+  printf '# target=local db=tgt_db source=OtherSite mode=test\nfinished\n' > "$WORKDIR/backup-target.done"
+  _run15 $'y\ny\n'; assert_eq 2 $rc "$out"; assert_contains "$out" "written for another target, site or mode"
+  [ ! -e "$WORKDIR/docker.calls" ] || exit 1
 }
 test_import_users_refuses_list_from_other_target() { _skip_no_tmux && return 0; _setup15
   printf '# target=otherhost db=tgt_db\nxx\n' > "$WORKDIR/target-users-before-import.txt"

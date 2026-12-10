@@ -423,6 +423,15 @@ run_with_progress() {
   return "$rc"
 }
 
+# Markers on the laptop for steps that run alongside others and that a later step must wait for (07 target backup
+# before 15, 18 file copy before 19): $WORKDIR/<name>.done. The first line names the target, site and mode, so a
+# marker left by another migration or a test run in the same WORKDIR does not count.
+_marker_header() { printf '# target=%s db=%s source=%s mode=%s' "${TARGET_HOST:-}" "${TARGET_DB:-}" "${SOURCE_NAME:-}" "${MIGRATION_MODE:-}"; }
+clear_marker() { rm -f "$WORKDIR/$1.done"; }
+write_marker() { { _marker_header; echo; date '+finished %Y-%m-%d %H:%M:%S'; } > "$WORKDIR/$1.done"; }
+# marker_done NAME: 0 when $WORKDIR/NAME.done exists and was written for this target, site and mode.
+marker_done() { [ -f "$WORKDIR/$1.done" ] && [ "$(head -n 1 "$WORKDIR/$1.done")" = "$(_marker_header)" ]; }
+
 step_header() {
   echo "=== Step $1: $2 ==="
   echo "Mode: ${MIGRATION_MODE:-?}   ${SOURCE_NAME:-source} (${SOURCE_HOST:-?}) -> target (${TARGET_HOST:-?})"

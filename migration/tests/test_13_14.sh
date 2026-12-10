@@ -29,18 +29,8 @@ FAKE
   cp tests/fixtures/test.env "$WORKDIR/l.env"
   { echo "SOURCE_SERVER_DIR=$WORKDIR/srv"; echo "TARGET_SERVER_DIR=$WORKDIR/tsrv"
     echo "SOURCE_DOCKER=$WORKDIR/bin/docker"; echo "TARGET_DOCKER=$WORKDIR/bin/docker"; } >> "$WORKDIR/l.env"
-  _seq13 500 500
   export TMUX_TMPDIR="$WORKDIR" MIGRATION_PROGRESS_SECONDS=1   # 13 waits for the export: check every second
   trap '_cleanup13' EXIT
-}
-# _seq13 SOURCE TARGET: the dossier sequence (prefix TST) on each test database.
-_seq13() {
-  local db v
-  for db in src_db tgt_db; do
-    [ "$db" = src_db ] && v=$1 || v=$2
-    testdb.sh sql "$db" "delete from idgen_seq_id_gen"
-    testdb.sh sql "$db" "insert into idgen_seq_id_gen(id,next_sequence_value,base_character_set,first_identifier_base,prefix) values(1,$v,'0123456789','0','TST')"
-  done
 }
 # Only ever the private server under TMUX_TMPDIR, addressed by its socket (never a bare kill-server).
 _cleanup13() { tmux -S "$WORKDIR/tmux-$(id -u)/default" kill-server >/dev/null 2>&1 || true; }
@@ -62,23 +52,8 @@ test_export_starts_session_with_node_command() { _skip_no_tmux && return 0; _set
   assert_contains "$out" "The export has finished"; assert_contains "$out" "Next: 14-copy-exports.sh"
   assert_contains "$(cat "$WORKDIR/docker.calls")" "run --rm --user $(id -u):$(id -g) -e HOME=/tmp --network host -v $WORKDIR/srv:$WORKDIR/srv -w $WORKDIR/srv/repo/src mysql:5.6 sh -c node exportUsers.js"
   assert_contains "$(cat "$WORKDIR/srv/logs/export-console.log")" "Export summary"
-}
-test_export_stops_when_dossier_sequence_differs_in_real_mode() { _skip_no_tmux && return 0; _setup13; _seq13 503 500
-  echo "MIGRATION_MODE=real" >> "$WORKDIR/l.env"
-  _run13 $'y\n'; assert_eq 2 $rc "$out"
-  assert_contains "$out" "source next_sequence_value '503', target '500'"; assert_contains "$out" "Nothing started"
-  [ ! -s "$WORKDIR/docker.calls" ] || { echo "docker run was called"; exit 1; }
-  if tmux has-session -t =export 2>/dev/null; then echo "session started"; exit 1; fi
-}
-test_export_warns_when_dossier_sequence_differs_in_test_mode() { _skip_no_tmux && return 0; _setup13; _seq13 503 500
-  touch "$WORKDIR/release"
-  _run13 $'y\nn\n'; assert_eq 0 $rc "$out"
-  assert_contains "$out" "WARNING (test mode"; assert_contains "$out" "The export has finished"
-}
-test_export_reports_matching_dossier_sequence() { _skip_no_tmux && return 0; _setup13
-  touch "$WORKDIR/release"
-  _run13 $'y\nn\n'; assert_eq 0 $rc "$out"
-  assert_contains "$out" "matches on both sides: 500"
+  # HAI-1327: no counts and no dossier sequence check here any more (08 and 20 do them)
+  [ ! -e "$WORKDIR/counts" ] || { echo "13 saved counts"; exit 1; }; assert_not_contains "$out" "Dossier sequence"
 }
 test_export_running_waits_with_progress_then_summary() { _skip_no_tmux && return 0; _setup13
   # An export already running (as if this script was stopped with Ctrl-C): this run starts nothing, waits, then sums up.
@@ -95,19 +70,6 @@ test_export_running_waits_with_progress_then_summary() { _skip_no_tmux && return
   assert_contains "$out" "The export has finished"; assert_contains "$out" "Next: 14-copy-exports.sh"
   assert_not_contains "$out" "Proceed?"
   [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }   # nothing started
-}
-test_export_saves_counts_and_keeps_existing() { _skip_no_tmux && return 0; _setup13
-  touch "$WORKDIR/release"
-  _run13 $'y\nn\n'; assert_eq 0 $rc "$out"
-  assert_contains "$(cat "$WORKDIR/counts/source-before.txt")" "PATIENTS"
-  assert_contains "$(cat "$WORKDIR/counts/target-before.txt")" "PATIENTS"
-  tab=$(printf '\t')
-  assert_contains "$(cat "$WORKDIR/counts/target-tables-before.txt")" "${tab}"; grep -qE "^users${tab}[0-9]+\$" "$WORKDIR/counts/target-tables-before.txt" || { echo "no users row"; exit 1; }
-  assert_not_contains "$(cat "$WORKDIR/counts/target-tables-before.txt")" "="
-  echo keep > "$WORKDIR/counts/source-before.txt"
-  _run13 $'r\ny\nn\n'; assert_eq 0 $rc "$out"
-  assert_contains "$out" "Keeping the existing"
-  assert_eq keep "$(cat "$WORKDIR/counts/source-before.txt")"
 }
 test_export_rerun_after_finish_keeps_exports_clear_removes_them() { _skip_no_tmux && return 0; _setup13
   touch "$WORKDIR/release"

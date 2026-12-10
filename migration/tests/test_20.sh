@@ -1,4 +1,4 @@
-# Tests for 20-rebuild-index.sh and 21-spot-checks.sh (curl is a stub on PATH recording argv and stdin).
+# Tests for 20-rebuild-index.sh (curl is a stub on PATH recording argv and stdin).
 _l20env() { cp tests/fixtures/test.env "$WORKDIR/l.env"; local kv; for kv in "$@"; do echo "$kv" >> "$WORKDIR/l.env"; done; }
 
 _PWFILE() { printf '%s\n' 'S3cret"pw\x' > "$WORKDIR/pw"; export MIGRATION_PROMPT_PW_FILE="$WORKDIR/pw"; }
@@ -24,8 +24,56 @@ STUB
 _env20() { _l20env "$@"; _stub_curl; _PWFILE
   rm -f "$WORKDIR/openmrs-runtime.properties" "$WORKDIR/tgt.restart" "$WORKDIR/up"; : > "$WORKDIR/up"
   mkdir -p "$WORKDIR/logs"; : > "$WORKDIR/logs/import-patients.done"; : > "$WORKDIR/logs/verify.done"
+  _seq20 500 500
   export TMUX_TMPDIR="$WORKDIR"; trap 'tmux -S "$WORKDIR/tmux-$(id -u)/default" kill-server >/dev/null 2>&1 || true' EXIT
 }
+# _seq20 SOURCE TARGET: the dossier sequence (prefix TST) on each test database (empty = no row).
+_seq20() {
+  local db v
+  for db in src_db tgt_db; do
+    [ "$db" = src_db ] && v=$1 || v=$2
+    testdb.sh sql "$db" "delete from idgen_seq_id_gen"
+    [ -z "$v" ] || testdb.sh sql "$db" "insert into idgen_seq_id_gen(id,next_sequence_value,base_character_set,first_identifier_base,prefix) values(1,$v,'0123456789','0','TST')"
+  done
+}
+_tseq() { testdb.sh sql tgt_db "select next_sequence_value from idgen_seq_id_gen where prefix='TST'"; }
+_idx() { printf 'hibernate.search.indexing.listeners.enabled=false\n' > "$WORKDIR/openmrs-runtime.properties"; }
+
+# HAI-1327: the dossier sequence copy (was 08) runs before 20's restart: pihcore checks the generator at startup.
+test_dossier_sequence_copied_before_restart() { _env20; _seq20 500 100; _idx
+  out=$(printf 'y\ny\ny\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  assert_eq 500 "$(_tseq)"; assert_contains "$out" "next_sequence_value: source 500, target 100"
+  assert_contains "$out" "Target next_sequence_value is now 500 (same as the source)"
+  w=${out%%Target next_sequence_value is now*}; r=${out%%restart the target*}
+  [ ${#w} -lt ${#r} ] || { echo "sequence not copied before the restart"; exit 1; }
+  assert_eq restarted "$(cat "$WORKDIR/tgt.restart")"; assert_contains "$out" "Next: 22-open-target.sh"
+}
+test_dossier_equal_skips_write() { _env20; _idx
+  out=$(printf 'y\ny\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  assert_contains "$out" "already equal"; assert_eq 500 "$(_tseq)"
+}
+test_dossier_missing_row_stops() { _env20; _seq20 500 ""; _idx
+  out=$(printf 'y\ny\ny\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); assert_eq 2 $? "$out"
+  assert_contains "$out" "TST"; _assert20_untouched
+}
+test_dossier_lower_source_requires_retype() { _env20; _seq20 50 100; _idx
+  out=$(printf '50\ny\ny\ny\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  assert_eq 50 "$(_tseq)"; assert_contains "$out" "LOWER"
+  _env20; _seq20 50 100; _idx
+  out=$(printf '51\ny\ny\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
+  assert_eq 100 "$(_tseq)"; _assert20_untouched
+}
+test_dossier_declined_changes_nothing() { _env20; _seq20 500 100; _idx
+  printf 'n\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" >/dev/null 2>&1; assert_eq 1 $?
+  assert_eq 100 "$(_tseq)"; _assert20_untouched
+}
+test_dossier_changed_restarts_even_without_indexing_line() { _env20; _seq20 500 100
+  printf 'a=b\n' > "$WORKDIR/openmrs-runtime.properties"
+  out=$(printf 'y\ny\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  assert_eq 500 "$(_tseq)"; assert_eq restarted "$(cat "$WORKDIR/tgt.restart")"
+  assert_contains "$out" "the dossier sequence changed"
+}
+
 # I3: 20 must not restart the target or rebuild the index under a running import or verify, nor before both finished.
 _assert20_untouched() { assert_eq 1 "$(grep -c indexing "$WORKDIR/openmrs-runtime.properties")"; [ ! -e "$WORKDIR/tgt.restart" ] && [ ! -s "$WORKDIR/curl.stdin" ] || { echo "changed something"; exit 1; }; }
 test_rebuild_refuses_while_import_or_verify_runs() { command -v tmux >/dev/null || return 0
@@ -53,7 +101,7 @@ test_indexing_line_removed() { _env20
   assert_eq 0 "$(grep -c 'indexing' "$WORKDIR/openmrs-runtime.properties")"
   assert_eq "a=b c=d" "$(tr '\n' ' ' < "$WORKDIR/openmrs-runtime.properties" | sed 's/ $//')"
   assert_eq restarted "$(cat "$WORKDIR/tgt.restart")"
-  assert_contains "$out" "puppet can run on the target again now"; assert_contains "$out" "Next: 21-spot-checks.sh"
+  assert_contains "$out" "puppet can run on the target again now"; assert_contains "$out" "Next: 22-open-target.sh"
 }
 test_indexing_line_absent_skips() { _env20
   printf 'a=b\n' > "$WORKDIR/openmrs-runtime.properties"
@@ -66,7 +114,7 @@ test_missing_properties_file_fails() { _env20
   out=$(printf 'y\ny\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); rc=$?
   assert_eq 2 "$rc" "$out"
   assert_contains "$out" "$WORKDIR/openmrs-runtime.properties"; assert_not_contains "$out" "nothing to remove"
-  assert_not_contains "$out" "Next: 21"; [ ! -e "$WORKDIR/tgt.restart" ] || exit 1
+  assert_not_contains "$out" "Next: 22"; [ ! -e "$WORKDIR/tgt.restart" ] || exit 1
   [ ! -s "$WORKDIR/curl.stdin" ] || exit 1
 }
 test_failing_sudo_is_not_treated_as_absent() { _env20
@@ -76,7 +124,7 @@ test_failing_sudo_is_not_treated_as_absent() { _env20
   out=$(printf 'y\ny\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); rc=$?
   assert_eq 2 "$rc" "$out"
   assert_contains "$out" "$WORKDIR/openmrs-runtime.properties"; assert_not_contains "$out" "nothing to remove"
-  assert_not_contains "$out" "Next: 21"; [ ! -e "$WORKDIR/tgt.restart" ] || exit 1
+  assert_not_contains "$out" "Next: 22"; [ ! -e "$WORKDIR/tgt.restart" ] || exit 1
   [ ! -s "$WORKDIR/curl.stdin" ] || exit 1
   assert_eq 1 "$(grep -c indexing "$WORKDIR/openmrs-runtime.properties")"
 }
@@ -97,7 +145,7 @@ test_rebuild_curl_failure_fails() { _env20; export STUB_CURL_FAIL=1
   : > "$WORKDIR/openmrs-runtime.properties"
   out=$(printf 'y\ny\n' | ./20-rebuild-index.sh "$WORKDIR/l.env" 2>&1); rc=$?; unset STUB_CURL_FAIL
   [ "$rc" -ne 0 ] || { echo "expected failure: $out"; exit 1; }
-  assert_not_contains "$out" "Next: 21"; assert_not_contains "$out" "puppet can run"
+  assert_not_contains "$out" "Next: 22"; assert_not_contains "$out" "puppet can run"
 }
 test_indexing_line_uses_file_sudo_prefix() { _env20 TARGET_FILE_SUDO=env
   printf 'hibernate.search.indexing.listeners.enabled=false\n' > "$WORKDIR/openmrs-runtime.properties"
@@ -105,45 +153,3 @@ test_indexing_line_uses_file_sudo_prefix() { _env20 TARGET_FILE_SUDO=env
   assert_contains "$out" "env sed -i"
 }
 
-_seed21() {
-  local t
-  for t in person_attribute person_attribute_type patient person location; do testdb.sh sql tgt_db "delete from $t"; done
-  testdb.sh sql tgt_db "insert into location(name,date_created,uuid,creator) values('Other',now(),'33333333-3333-3333-3333-333333333333',1),('Test Clinic',now(),'11111111-1111-1111-1111-111111111111',1);
-    insert into person_attribute_type(name,date_created,uuid,creator) values('Health Center',now(),'22222222-2222-2222-2222-222222222222',1);
-    insert into person(date_created,uuid,creator) values(now(),'a',1),(now(),'b',1),(now(),'c',1),(now(),'d',1);
-    insert into patient(patient_id,date_created,creator,voided) select person_id,now(),1,0 from person;
-    update patient set voided=1 where patient_id=(select min(person_id) from person);"
-  testdb.sh sql tgt_db "insert into person_attribute(person_id,value,person_attribute_type_id,creator,date_created,voided,uuid)
-    select p.person_id,
-      case p.uuid when 'a' then (select location_id from location where name='Test Clinic') when 'b' then (select location_id from location where name='Test Clinic') else (select location_id from location where name='Other') end,
-      (select person_attribute_type_id from person_attribute_type where uuid='22222222-2222-2222-2222-222222222222'),1,now(),0,uuid() from person p"
-}
-_run21() { printf '%s' "$1" | ./21-spot-checks.sh "$WORKDIR/l.env" 2>&1; }
-
-test_health_center_counts_by_value() { _l20env; _stub_curl; _PWFILE; _seed21
-  out=$(_run21 $'\n'); assert_eq 0 $? "$out"
-  # a is voided patient: Test Clinic has 1 (b), Other has 2 (c, d)
-  tc=$(testdb.sh sql tgt_db "select location_id from location where name='Test Clinic'")
-  assert_contains "$out" "$tc"$'\t'"1"; assert_contains "$out" "source facility"
-  assert_contains "$out" "Next: 22-open-target.sh"
-  [ ! -e "$WORKDIR/curl.argv" ] || { echo "curl called without dossier numbers"; exit 1; }
-}
-test_dossier_found_prints_uuid_and_identifier_only() { _l20env; _stub_curl; _PWFILE; _seed21
-  echo '{"results":[{"uuid":"aaaa-1111","identifiers":[{"identifier":"TST100"},{"identifier":"OTHER9"}],"display":"TST100 - Jane Doe"}]}' > "$WORKDIR/curl.reply"
-  out=$(_run21 $'TST100\nTST404\n\n'); assert_eq 0 $? "$out"
-  assert_contains "$out" "TST100: found, patient aaaa-1111"
-  assert_not_contains "$out" "Jane"; assert_not_contains "$out" "OTHER9"
-  assert_not_contains "$(cat "$WORKDIR/curl.argv")" "S3cret"
-  assert_contains "$(cat "$WORKDIR/curl.argv")" "identifier=TST100"
-  assert_contains "$(cat "$WORKDIR/curl.stdin")" 'user = "migrator:'
-}
-test_dossier_not_found() { _l20env; _stub_curl; _PWFILE; _seed21
-  echo '{"results":[]}' > "$WORKDIR/curl.reply"
-  out=$(_run21 $'TST7\n\n'); assert_eq 0 $? "$out"
-  assert_contains "$out" "TST7: NOT found"
-  assert_contains "$out" "looked up by hand"
-}
-test_dossier_rejects_odd_characters() { _l20env; _stub_curl; _PWFILE; _seed21
-  out=$(_run21 $'a&b=c\n\n'); assert_eq 0 $? "$out"
-  assert_contains "$out" "skipped"; [ ! -e "$WORKDIR/curl.argv" ] || exit 1
-}

@@ -39,15 +39,17 @@ test_lock_source_quotes_username() { _seed_users src_db; _lenv MIGRATION_MODE=re
   printf 'y\n' | ./03-lock-source.sh "$WORKDIR/l.env" >/dev/null 2>&1
   assert_eq "alice,bob,ccIntegrationUser" "$(_retired src_db)"
 }
-test_lock_target_keeps_ccIntegrationUser() { _seed_users tgt_db; _lenv
-  out=$(printf 'y\n' | ./06-lock-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+# 06 also switches indexing off and restarts (tests in test_06_08.sh): answer y to all three parts.
+_l6up() { rm -f "$WORKDIR/openmrs-runtime.properties" "$WORKDIR/tgt.restart"; : > "$WORKDIR/up"; : > "$WORKDIR/openmrs-runtime.properties"; }
+test_lock_target_keeps_ccIntegrationUser() { _seed_users tgt_db; _lenv; _l6up
+  out=$(printf 'y\ny\ny\n' | ./06-lock-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_eq "alice,bob" "$(_retired tgt_db)"
   assert_eq "Temp - migrating data" "$(testdb.sh sql tgt_db "select retire_reason from users where username='alice'")"
   assert_contains "$out" "Next: 07-backup-target.sh"
 }
-test_lock_target_rerun_is_noop() { _seed_users tgt_db; _lenv
-  printf 'y\n' | ./06-lock-target.sh "$WORKDIR/l.env" >/dev/null 2>&1
-  out=$(./06-lock-target.sh "$WORKDIR/l.env" </dev/null 2>&1); assert_eq 0 $? "$out"; assert_contains "$out" "0 users to retire"
+test_lock_target_rerun_is_noop() { _seed_users tgt_db; _lenv; _l6up
+  printf 'y\ny\ny\n' | ./06-lock-target.sh "$WORKDIR/l.env" >/dev/null 2>&1
+  out=$(printf 'y\n' | ./06-lock-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"; assert_contains "$out" "0 users to retire"
 }
 test_backup_source_skipped_in_test_mode() { rm -f "$WORKDIR/src.backup"; _lenv
   out=$(printf 'y\ny\n' | ./05-backup-source.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
@@ -58,12 +60,19 @@ test_backup_source_runs_each_command_confirmed() { rm -f "$WORKDIR/src.backup"; 
   assert_eq "b1 b2" "$(tr '\n' ' ' < "$WORKDIR/src.backup" | sed 's/ $//')"
   assert_eq 2 "$(printf '%s' "$out" | grep -c 'Proceed?')"; assert_contains "$out" "Next: 06-lock-target.sh"
 }
-test_backup_target_runs_in_test_mode() { rm -f "$WORKDIR/tgt.backup"; _lenv
+test_backup_target_runs_in_test_mode() { rm -f "$WORKDIR/tgt.backup" "$WORKDIR/backup-target.done"; _lenv
   out=$(printf 'y\ny\n' | ./07-backup-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
-  assert_eq "t1 t2" "$(tr '\n' ' ' < "$WORKDIR/tgt.backup" | sed 's/ $//')"; assert_contains "$out" "Next: 08-prepare-target.sh"
+  assert_eq "t1 t2" "$(tr '\n' ' ' < "$WORKDIR/tgt.backup" | sed 's/ $//')"; assert_contains "$out" "Next: 08-save-counts.sh"
+  marker_done backup-target || { echo "no marker: $(cat "$WORKDIR/backup-target.done" 2>&1)"; exit 1; }
+  assert_contains "$(head -n 1 "$WORKDIR/backup-target.done")" "source=TestSource mode=test"
 }
-test_backup_declined_stops() { rm -f "$WORKDIR/tgt.backup"; _lenv
+test_backup_declined_stops() { rm -f "$WORKDIR/tgt.backup"; _lenv; echo old > "$WORKDIR/backup-target.done"
   out=$(printf 'n\n' | ./07-backup-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $?; [ ! -e "$WORKDIR/tgt.backup" ] || exit 1
+  [ ! -e "$WORKDIR/backup-target.done" ] || { echo "marker left from an earlier run"; exit 1; }
+}
+test_backup_second_command_declined_writes_no_marker() { rm -f "$WORKDIR/tgt.backup" "$WORKDIR/backup-target.done"; _lenv
+  out=$(printf 'y\nn\n' | ./07-backup-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
+  [ ! -e "$WORKDIR/backup-target.done" ] || exit 1
 }
 test_check_sessions_skipped_in_test_mode() { rm -f "$WORKDIR/restart.marker"; _lenv
   out=$(printf 'y\n' | ./04-check-no-sessions.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
