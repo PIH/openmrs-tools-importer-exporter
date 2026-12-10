@@ -6,7 +6,8 @@
 # mode), streams the zip through this machine to <TARGET_SERVER_DIR>, merges it into the same-named folder in
 # TARGET_DATA_DIR with tools/merge_extract.py (existing files are kept, conflicts go to
 # <TARGET_SERVER_DIR>/logs/conflicts-<folder>.csv) and sets the owner TARGET_FILE_OWNER. Prints the file counts
-# on both sides and the number of conflicts.
+# on both sides and the number of conflicts. When every folder is done, writes $WORKDIR/copy-files.done: 19 does not
+# start without it (verifyComplexObs needs the files).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
@@ -14,6 +15,7 @@ source "$here/lib.sh"
 load_settings "${1:-}"
 step_header 18 "copy data folders to the target server"
 require_settings SOURCE_SERVER_DIR TARGET_SERVER_DIR SOURCE_DATA_DIR TARGET_DATA_DIR COPY_DIRS TARGET_FILE_OWNER
+clear_marker copy-files
 
 # file_count side sudo-prefix dir: number of files below dir.
 file_count() { run_on "$1" "$2 find $(printf '%q' "$3") -type f | wc -l | tr -d ' '"; }
@@ -56,5 +58,8 @@ for d in $COPY_DIRS; do
     echo "$d: conflicts: 0"
   fi
 done
+write_marker copy-files
+echo
+echo "Wrote $WORKDIR/copy-files.done (19 waits for it)."
 
 next_step "19-verify.sh" "file counts per folder above (the target may hold more than the source: it keeps its own files) and the conflicts"

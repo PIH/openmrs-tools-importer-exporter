@@ -8,8 +8,7 @@
 # again while the session runs: it shows progress and waits on (it starts nothing then). Once the session has ended
 # (or when run after it ended) it says whether the export finished (logs/export.done) or stopped early, and offers to
 # retry the failures only (the exporter skips what is already exported) or to clear everything and start over.
-# Before the first start it saves object counts of the source and target databases (and per-table
-# counts of the target) in $WORKDIR/counts/ for the verification step; existing files are kept.
+# The counts for the verification step are saved by 08, and the dossier number sequence is copied by 20 (HAI-1327).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
@@ -17,7 +16,7 @@ source "$here/lib.sh"
 settings_arg=${1:-}
 load_settings "$settings_arg"
 step_header 13 "export from the source server"
-require_settings SOURCE_SERVER_DIR NODE_IMAGE SOURCE_DOCKER SOURCE_NAME DOSSIER_PREFIX
+require_settings SOURCE_SERVER_DIR NODE_IMAGE SOURCE_DOCKER SOURCE_NAME
 
 q_dir=$(printf '%q' "$SOURCE_SERVER_DIR")
 q_exports=$(printf '%q' "$SOURCE_SERVER_DIR/exports")
@@ -56,22 +55,6 @@ if tmux_running src export; then
   echo
   echo "Nothing started. Waiting for it to end, with progress every 60 s (Ctrl-C is safe: the export keeps running)."
   wait_for_export
-fi
-
-# The dossier number sequence 08 copied must still match: if the source moved on, someone could still register
-# patients there (04 not run, or run before 03), and the target would hand out those dossier numbers again.
-seq_sql="select next_sequence_value from idgen_seq_id_gen where prefix=$(sql_quote "$DOSSIER_PREFIX")"
-src_seq=$(src_sql "$seq_sql" | head -n 1)
-tgt_seq=$(tgt_sql "$seq_sql" | head -n 1)
-if [ "$src_seq" != "$tgt_seq" ]; then
-  echo "Dossier sequence (prefix $DOSSIER_PREFIX) differs: source next_sequence_value '$src_seq', target '$tgt_seq'."
-  if [ "$MIGRATION_MODE" = real ]; then
-    echo "The source handed out dossier numbers after 08 copied the sequence. Find out who can still use the source (run 03 and 04 again), then run 08 again before exporting. Nothing started." >&2
-    exit 2
-  fi
-  echo "WARNING (test mode, the source is not locked): continuing. In real mode this stops the export."
-else
-  echo "Dossier sequence (prefix $DOSSIER_PREFIX) matches on both sides: $src_seq."
 fi
 
 # Review warnings in the export log against the two report CSVs (every warning is in exactly one of them):
@@ -141,7 +124,6 @@ if remote_test src "[ -n \"\$(ls -A $q_exports $q_logs 2>/dev/null)\" ]"; then
   case "$answer" in
     r|R) ;;
     c|C)
-      # Counts below stay valid: they describe the databases, not the exports.
       src_work_write "rm -rf $q_exports $q_logs && mkdir -p $q_exports $q_logs" ;;
     *)
       if [ "$finished" = 1 ]; then
@@ -151,40 +133,6 @@ if remote_test src "[ -n \"\$(ls -A $q_exports $q_logs 2>/dev/null)\" ]"; then
       echo "Stopping, nothing changed."; exit 1 ;;
   esac
 fi
-
-# Object counts for the verification step: counts only, saved on this machine. Kept if they exist.
-counts="$WORKDIR/counts"
-mkdir -p "$counts"
-count_sql=$(cat "$here/../tools/omrs_object_count.sql")
-table_sql() { # prints a select with one row per table: name, exact row count
-  local db=$1 tables t sql=""
-  tables=$(tgt_sql "select table_name from information_schema.tables where table_schema = '$db' and table_type = 'BASE TABLE' order by table_name")
-  for t in $tables; do sql="${sql}select '$t', count(*) from \`$t\` union all "; done
-  printf '%s' "${sql% union all }"
-}
-if [ -f "$counts/source-before.txt" ]; then
-  echo "Keeping the existing $counts/source-before.txt (delete it to save new counts)"
-else
-  echo "Saving object counts of the source database (tools/omrs_object_count.sql)"
-  _dim "[source SQL] tools/omrs_object_count.sql (read-only)"
-  _mysql_run src "$count_sql" > "$counts/source-before.txt.part"; mv "$counts/source-before.txt.part" "$counts/source-before.txt"
-fi
-if [ -f "$counts/target-before.txt" ]; then
-  echo "Keeping the existing $counts/target-before.txt (delete it to save new counts)"
-else
-  echo "Saving object counts of the target database (tools/omrs_object_count.sql)"
-  _dim "[target SQL] tools/omrs_object_count.sql (read-only)"
-  _mysql_run tgt "$count_sql" > "$counts/target-before.txt.part"; mv "$counts/target-before.txt.part" "$counts/target-before.txt"
-fi
-if [ -f "$counts/target-tables-before.txt" ]; then
-  echo "Keeping the existing $counts/target-tables-before.txt (delete it to save new counts)"
-else
-  echo "Saving per-table row counts of the target database (same format as tools/table-counts.sh)"
-  tsql=$(table_sql "${TARGET_DB:?TARGET_DB not set}")
-  _dim "[target SQL] select '<table>', count(*) from <table> union all ... (one per table)"
-  _mysql_run tgt "$tsql" > "$counts/target-tables-before.txt.part"; mv "$counts/target-tables-before.txt.part" "$counts/target-tables-before.txt"
-fi
-echo "Counts in $counts: $(wc -l < "$counts/source-before.txt" | tr -d ' ') source, $(wc -l < "$counts/target-before.txt" | tr -d ' ') target, $(wc -l < "$counts/target-tables-before.txt" | tr -d ' ') target tables"
 
 # $(id -u) and $(id -g) expand on the server (tmux runs the command there). The server dir is mounted at the same path so the host paths in the importer .env (exports, logs, lists) exist in the container.
 node_cmd="$SOURCE_DOCKER run --rm --user \"\$(id -u):\$(id -g)\" -e HOME=/tmp --network host -v $q_dir:$q_dir -w $q_dir/repo/src $NODE_IMAGE sh -c 'node exportUsers.js && node exportProviders.js && node exportPatients.js && node exportRelationships.js'"

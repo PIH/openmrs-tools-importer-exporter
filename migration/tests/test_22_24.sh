@@ -2,6 +2,7 @@
 _l22env() { cp tests/fixtures/test.env "$WORKDIR/l.env"; local kv; for kv in "$@"; do echo "$kv" >> "$WORKDIR/l.env"; done; }
 # 22 reads TARGET_RUNTIME_PROPERTIES ($WORKDIR/openmrs-runtime.properties in test.env): without the indexing line by default.
 _seed22() { printf 'a=b\n' > "$WORKDIR/openmrs-runtime.properties"; testdb.sh sql tgt_db "delete from users; delete from person"
+  testdb.sh sql src_db "delete from idgen_seq_id_gen"; testdb.sh sql tgt_db "delete from idgen_auto_generation_option; delete from idgen_seq_id_gen"
   testdb.sh sql tgt_db "insert into person(person_id,date_created,uuid,creator) values(1,now(),'u1',1),(2,now(),'u2',1),(3,now(),'u3',1),(4,now(),'u4',1);
     insert into users(user_id,system_id,username,person_id,date_created,creator,uuid,retired,retire_reason,retired_by,date_retired) values
     (11,'a','alice',1,now(),1,'x1',1,'Temp - migrating data',11,now()),
@@ -149,7 +150,7 @@ test_open_target_lists_and_offers_to_unretire_mapped_users() {
   mkdir -p "$WORKDIR/mappings"
   printf 'source_uuid,source_username,target_uuid,target_username,source_retired_ignoring_migration_lock,target_retired_ignoring_temp_lock\ns1,erin,%s,erin,0,1\ns2,frank,%s,frank,0,1\ns3,x,%s,x,1,0\n' "$U1" "$U2" "$U3" > "$WORKDIR/mappings/fyi-retired-differs.csv"
   # declined: list written, accounts stay retired, the step still finishes
-  out=$(printf 'y\ny\ny\ny\ny\ny\ny\ny\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  out=$(printf 'y\ny\ny\ny\ny\ny\ny\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_contains "$out" "2 mapped user(s) are active on the source and still retired on the target"
   assert_not_contains "$out" "erin"; assert_contains "$out" "HAI-1321: these are un-retired"; assert_contains "$out" "Left retired"; assert_contains "$out" "Next: 23-shutdown-source.sh"
   list="$WORKDIR/logs/mapped-users-retired-on-target-TestSource.csv"
@@ -187,18 +188,38 @@ test_open_target_checks_dossier_generator() { _seed22; _l22env
   _dossier22 -1 0
   out=$(printf 'y\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
   assert_contains "$out" "is not seeded (next_sequence_value -1)"
-  _dossier22 100 1 TST000100 TST000250
+  # HAI-1333: only the prefix and 6 digits can clash; other lengths and numbers below the next value don't count
+  _dossier22 100 1 TST000100 TST000250 TST005000 TST0000150 TST00150 TST000099
   out=$(printf 'y\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
-  assert_contains "$out" "2 'TST' dossier number(s) on the target are at or above"
+  assert_contains "$out" "2 of the next 1,000, 3 of the next 10,000"
+  _dossier22 100 1 TST0000150 TST00150 TST020000
+  out=$(printf 'y\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
+  assert_contains "$out" "none of the next 10,000 numbers is in use (ok)"
   testdb.sh sql tgt_db "delete from idgen_auto_generation_option"
   out=$(printf 'y\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
   assert_contains "$out" "no dossier generator with prefix 'TST'"
   testdb.sh sql tgt_db "delete from idgen_seq_id_gen; delete from patient_identifier"
 }
+# HAI-1327: the sequence copied by 20 must still match the source; real mode stops, test mode warns.
+test_open_target_checks_dossier_sequence_matches_source() { _seed22; _l22env MIGRATION_MODE=real
+  _dossier22 100 1
+  testdb.sh sql src_db "insert into idgen_seq_id_gen(id,next_sequence_value,base_character_set,first_identifier_base,prefix) values(1,103,'0123456789','0','TST')"
+  out=$(printf 'y\ny\ny\ny\ny\ny\ny\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 2 $? "$out"
+  assert_contains "$out" "source next_sequence_value '103', target '100'"; assert_not_contains "$out" "Proceed?"
+  assert_eq "alice,bob,carol" "$(_retired22)"
+  _l22env
+  out=$(printf 'y\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
+  assert_contains "$out" "WARNING (test mode"
+  testdb.sh sql src_db "update idgen_seq_id_gen set next_sequence_value = 100"
+  out=$(printf 'y\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
+  assert_contains "$out" "Dossier sequence matches on both sides: 100."
+  testdb.sh sql src_db "delete from idgen_seq_id_gen"; testdb.sh sql tgt_db "delete from idgen_auto_generation_option; delete from idgen_seq_id_gen; delete from patient_identifier"
+}
 test_open_target_banner_and_items() { _seed22; _l22env
   out=$(printf 'y\ny\nn\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
   assert_contains "$out" "lets users log in to the TARGET (production in real mode)"
-  for w in "16 password hashes copied after the last 15 run" "17 import finished" "18 files copied" "19 verify output reviewed" "20 index rebuilt" "21 spot checks done"; do assert_contains "$out" "$w"; done
+  for w in "16 password hashes copied after the last 15 run" "17 import finished" "18 files copied" "19 verify output reviewed" "20 index rebuilt"; do assert_contains "$out" "$w"; done
+  assert_not_contains "$out" "spot checks"
   assert_eq "alice,bob,carol" "$(_retired22)"
 }
 test_open_target_flush_warning_before_confirm() { _seed22; _l22env
@@ -209,7 +230,7 @@ test_open_target_flush_warning_before_confirm() { _seed22; _l22env
   [ ${#w} -lt ${#c} ] || { echo "warning not before first confirm"; exit 1; }
   r=${out%%\[43\]*}; [ ${#r} -lt ${#c} ] || { echo "reminders not before confirm"; exit 1; }
 }
-# I4: the 16 question, and no opening while 08's indexing line is still in the runtime properties (20 not done).
+# I4: the 16 question, and no opening while 06's indexing line is still in the runtime properties (20 not done).
 test_open_target_asks_about_password_hashes() { _seed22; _l22env
   out=$(printf 'n\n' | ./22-open-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $? "$out"
   assert_contains "$out" "16: have the password hashes been copied after the last 15 run?"

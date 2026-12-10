@@ -130,6 +130,11 @@ test_import_patients_not_confirmed_starts_nothing() { _skip_no_tmux && return 0;
 }
 
 # ---- 18 ----
+test_copy_files_declined_leaves_no_marker() { _setup17; _mk18 complex_obs one a.txt
+  echo old > "$WORKDIR/copy-files.done"
+  _run18 $'n\n'; assert_eq 1 $rc "$out"
+  [ ! -e "$WORKDIR/copy-files.done" ] || { echo "marker left from an earlier run"; exit 1; }
+}
 _mk18() { mkdir -p "$WORKDIR/sdata/$1/2024"; echo "$2" > "$WORKDIR/sdata/$1/2024/$3"; }
 
 test_copy_files_merges_into_same_named_dir() { _setup17
@@ -142,6 +147,7 @@ test_copy_files_merges_into_same_named_dir() { _setup17
   assert_contains "$out" "complex_obs: source 2 files, target 3 files"
   assert_contains "$out" "storage: source 1 files, target 1 files"
   assert_contains "$out" "conflicts: 0"; assert_contains "$out" "Next: 19-verify.sh"
+  marker_done copy-files || { echo "no copy-files marker"; exit 1; }
   assert_contains "$out" "create_archive.py --source-dir $WORKDIR/sdata/complex_obs --output $WORKDIR/srv/files-complex_obs.zip"
   assert_contains "$out" "merge_extract.py --zip $WORKDIR/tsrv/files-complex_obs.zip --dest-dir $WORKDIR/tdata/complex_obs --conflict-log $WORKDIR/tsrv/logs/conflicts-complex_obs.csv"
   assert_contains "$out" "chown -R $(id -un):$(id -gn) $WORKDIR/tdata/complex_obs"

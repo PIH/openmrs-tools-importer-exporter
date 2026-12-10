@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Step 22: open the target again for its users (HAI-1309).
 #   22-open-target.sh [settings-file]
-# Refuses (nothing changed) while step 08's hibernate.search.indexing.listeners.enabled=false line is still in
+# Refuses (nothing changed) while step 06's hibernate.search.indexing.listeners.enabled=false line is still in
 # TARGET_RUNTIME_PROPERTIES (step 20 not done). Then asks one question per earlier step (anything but yes stops with
-# nothing changed). Then un-retires only the users retired by
+# nothing changed). Checks the dossier number sequence copied by 20 still matches the source (real mode: refuses
+# otherwise) and the generator (HAI-1333). Then un-retires only the users retired by
 # this migration: reason 'Temp - migrating data' (step 06) and 'Migrating from <SOURCE_NAME>' (copied from the source
 # by step 15). Users retired for any other reason stay retired. Checks innodb_flush_log_at_trx_commit.
 set -euo pipefail
@@ -12,7 +13,8 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/lib.sh"
 load_settings "${1:-}"
 step_header 22 "open the target"
-require_settings TARGET_MYSQL_CONTAINER TARGET_DB SOURCE_NAME TARGET_RUNTIME_PROPERTIES DOSSIER_PREFIX SOURCE_FACILITY_UUID
+require_settings SOURCE_MYSQL_CONTAINER SOURCE_DB TARGET_MYSQL_CONTAINER TARGET_DB SOURCE_NAME TARGET_RUNTIME_PROPERTIES DOSSIER_PREFIX \
+  SOURCE_FACILITY_UUID
 
 is_yes() { case "$1" in y|Y|yes|YES|Yes) return 0 ;; esac; return 1; }
 
@@ -34,36 +36,65 @@ else
   echo "innodb_flush_log_at_trx_commit = 1 (ok)"
 fi
 
-# Dossier numbers for new patients at the source facility: the target's generator with DOSSIER_PREFIX must be seeded
-# (08), have automatic generation on for the facility, and not hand out a number already in use. pihcore turns the
-# option on at startup once the generator is seeded (HAI-1248), except where allowUnseededIdentifierGenerators is set
-# (e.g. a local test server). Read-only: only warns.
+# The dossier number sequence copied by 20 must still match the source (read-only): if the source moved on, someone
+# could still register patients there, and the target would hand out those numbers again.
+echo "--- Dossier number sequence (prefix $DOSSIER_PREFIX)"
 qp=$(sql_quote "$DOSSIER_PREFIX")
-dossier=$(tgt_sql "select o.id, o.automatic_generation_enabled, s.next_sequence_value, (select count(*) from patient_identifier i where i.identifier_type = o.identifier_type and i.voided = 0 and i.identifier like concat(s.prefix, '%') and i.identifier regexp concat('^', s.prefix, '[0-9]+\$') and cast(substring(i.identifier, char_length(s.prefix) + 1) as unsigned) >= s.next_sequence_value) from idgen_auto_generation_option o join location l on l.location_id = o.location join idgen_seq_id_gen s on s.id = o.source where l.uuid = $(sql_quote "$SOURCE_FACILITY_UUID") and s.prefix = $qp")
-read -r opt_id auto_on next_seq in_use <<<"$dossier" || true
+seq_sql="select next_sequence_value from idgen_seq_id_gen where prefix=$qp"
+src_seq=$(src_sql "$seq_sql" | head -n 1)
+tgt_seq=$(tgt_sql "$seq_sql" | head -n 1)
+if [ -z "$tgt_seq" ]; then
+  echo "No idgen_seq_id_gen row with prefix '$DOSSIER_PREFIX' on the target (see the generator check below)."
+elif [ "$src_seq" != "$tgt_seq" ]; then
+  echo "Dossier sequence differs: source next_sequence_value '$src_seq', target '$tgt_seq' (20 copies it)."
+  if [ "$MIGRATION_MODE" = real ]; then
+    echo "The source handed out dossier numbers after 20 copied the sequence, or 20 did not copy it. Find out who can still use the source (03, 04), then run 20 again. Nothing changed." >&2
+    exit 2
+  fi
+  echo "WARNING (test mode, the source is not locked): continuing. In real mode this stops here."
+else
+  echo "Dossier sequence matches on both sides: $src_seq."
+fi
+
+# Dossier numbers for new patients at the source facility: the target's generator with DOSSIER_PREFIX must be seeded (20),
+# have automatic generation on for the facility, and not hand out a number already in use. pihcore turns the
+# option on at startup once the generator is seeded (HAI-1248), except where allowUnseededIdentifierGenerators is set
+# (e.g. a local test server). The generator hands out the prefix and 6 digits, so only those numbers can clash
+# (HAI-1333: hand-typed numbers of other lengths, e.g. HSN0058976, are different numbers). Read-only: only warns.
+in_next() { # N: identifiers in use among the next N numbers the generator hands out
+  printf '(select count(*) from patient_identifier i where i.identifier_type = o.identifier_type and i.voided = 0 and i.identifier regexp concat(%s, %s) and cast(substring(i.identifier, char_length(s.prefix) + 1) as unsigned) between s.next_sequence_value and s.next_sequence_value + %s)' \
+    "'^'" "concat(s.prefix, '[0-9]{6}\$')" "$(( $1 - 1 ))"
+}
+echo "--- Dossier generator for the source facility"
+dossier=$(tgt_sql "select o.id, o.automatic_generation_enabled, s.next_sequence_value, $(in_next 1000), $(in_next 10000) from idgen_auto_generation_option o join location l on l.location_id = o.location join idgen_seq_id_gen s on s.id = o.source where l.uuid = $(sql_quote "$SOURCE_FACILITY_UUID") and s.prefix = $qp")
+read -r opt_id auto_on next_seq in_1000 in_10000 <<<"$dossier" || true
 if [ -z "$opt_id" ]; then
   echo "!!! WARNING: no dossier generator with prefix '$DOSSIER_PREFIX' is set up for the source facility ($SOURCE_FACILITY_UUID) on the target." >&2
   echo "!!! New patients registered there get no dossier number. Not changed by this script." >&2
 elif [ "$next_seq" -lt 0 ] 2>/dev/null; then
-  echo "!!! WARNING: the '$DOSSIER_PREFIX' dossier generator on the target is not seeded (next_sequence_value $next_seq): run 08 part 1. Not changed by this script." >&2
+  echo "!!! WARNING: the '$DOSSIER_PREFIX' dossier generator on the target is not seeded (next_sequence_value $next_seq): run 20 again. Not changed by this script." >&2
 elif [ "$auto_on" != 1 ]; then
   echo "!!! WARNING: automatic dossier generation is OFF for the source facility on the target (idgen_auto_generation_option id $opt_id):" >&2
   echo "!!! registering a patient there fails with 'Unable to generate dossier number'. pihcore turns it on at startup once the" >&2
   echo "!!! generator is seeded, unless the server allows unseeded generators (allowUnseededIdentifierGenerators, e.g. a local" >&2
   echo "!!! config). Turn it on: update idgen_auto_generation_option set automatic_generation_enabled = 1 where id = $opt_id;" >&2
   echo "!!! then restart the target. Not changed by this script." >&2
-elif [ "${in_use:-0}" -gt 0 ]; then
-  echo "!!! WARNING: $in_use '$DOSSIER_PREFIX' dossier number(s) on the target are at or above the generator's next value ($next_seq):" >&2
-  echo "!!! the generator would hand out numbers already in use. Not changed by this script." >&2
 else
-  echo "dossier numbers: '$DOSSIER_PREFIX' generator seeded (next $next_seq), automatic generation on for the source facility, no number in use at or above it (ok)"
+  echo "dossier numbers: '$DOSSIER_PREFIX' generator seeded (next $next_seq), automatic generation on for the source facility"
+  if [ "${in_1000:-0}" -gt 0 ] || [ "${in_10000:-0}" -gt 0 ]; then
+    echo "!!! WARNING: some of the next numbers the '$DOSSIER_PREFIX' generator hands out are already in use on the target" >&2
+    echo "!!! (prefix and 6 digits): $in_1000 of the next 1,000, $in_10000 of the next 10,000. A new patient could get one of" >&2
+    echo "!!! them (see HAI-1333). Not changed by this script." >&2
+  else
+    echo "dossier numbers: none of the next 10,000 numbers is in use (ok)"
+  fi
 fi
 
 echo
 echo "This step lets users log in to the TARGET (production in real mode). Everything else must be finished first:"
-for q in "16 password hashes copied after the last 15 run" "17 import finished" "18 files copied" "19 verify output reviewed" "20 index rebuilt" "21 spot checks done"; do echo "  - $q"; done
+for q in "16 password hashes copied after the last 15 run" "17 import finished" "18 files copied" "19 verify output reviewed" "20 index rebuilt"; do echo "  - $q"; done
 for q in "16: have the password hashes been copied after the last 15 run?" "17: has the patient import finished?" "18: have the files been copied?" "19: has the verify output been reviewed and accepted?" \
-         "20: has the search index rebuild finished?" "21: are the spot checks done?"; do
+         "20: has the search index rebuild finished?"; do
   a=$(ask "$q [y/N]")
   is_yes "$a" || { echo "Not confirmed, stopping. Nothing was changed." >&2; exit 1; }
 done

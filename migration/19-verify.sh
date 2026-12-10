@@ -8,8 +8,11 @@
 # It waits for the session to end, with a progress line every 60 s (the verifier running; for verifyPatients, the
 # patient files verified, with differences and left, from the exports directories); Ctrl-C and a lost connection leave
 # the verification running. Run it again while it runs: it shows the progress and waits on. Once it has ended, it prints
-# the per-table count differences against the counts saved by step 13, the object counts before and after, and the row
-# counts of the report CSVs in the target logs. It prints, it does not judge: you read the numbers.
+# the per-table count differences against the counts saved by step 08, the object counts before and after, and the row
+# counts of the report CSVs in the target logs, and the patients per Health Center value on the target. It prints, it
+# does not judge: you read the numbers. It refuses to start the verifiers until 18 has finished
+# ($WORKDIR/copy-files.done): verifyComplexObs needs the files. Step 20 can start as soon as the verifiers have
+# ended (logs/verify.done), while this script is still printing the summary (HAI-1327).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
@@ -17,7 +20,8 @@ source "$here/lib.sh"
 settings_arg=${1:-}
 load_settings "$settings_arg"
 step_header 19 "verify the import"
-require_settings TARGET_SERVER_DIR NODE_IMAGE TARGET_DOCKER TARGET_DB TARGET_MYSQL_CONTAINER SOURCE_NAME
+require_settings TARGET_SERVER_DIR NODE_IMAGE TARGET_DOCKER TARGET_DB TARGET_MYSQL_CONTAINER SOURCE_NAME \
+  HEALTH_CENTER_ATTRIBUTE_TYPE_UUID SOURCE_FACILITY_UUID
 
 # EARLIER_IMPORTS paths must be under TARGET_SERVER_DIR: only that directory is mounted in the node container. Checked before anything starts.
 IFS=';' read -r -a entries <<<"${EARLIER_IMPORTS:-}"
@@ -73,6 +77,23 @@ suffix_csvs() {
   tgt_work_write "$(csv_suffix_cmd "$TARGET_SERVER_DIR/logs")"
 }
 
+# Non-voided patients on the target per Health Center value (the value is a location id), the source facility marked.
+health_center_counts() {
+  local hc rows fac_id value count mark
+  echo "--- Patients per Health Center value on the target (value is the location id) ---"
+  hc=$(sql_quote "$HEALTH_CENTER_ATTRIBUTE_TYPE_UUID")
+  rows=$(tgt_sql "select pa.value, count(*) from patient p join person_attribute pa on pa.person_id = p.patient_id and pa.voided = 0 join person_attribute_type t on t.person_attribute_type_id = pa.person_attribute_type_id and t.uuid = $hc where p.voided = 0 group by pa.value order by count(*) desc, pa.value")
+  fac_id=$(tgt_sql "select location_id from location where uuid = $(sql_quote "$SOURCE_FACILITY_UUID")" | head -n 1)
+  [ -n "$fac_id" ] || echo "(the source facility $SOURCE_FACILITY_UUID is not a location on the target, so no row can be marked)"
+  if [ -z "$rows" ]; then echo "(no patient has a Health Center value)"; fi
+  printf 'value\tpatients\n'
+  while IFS=$'\t' read -r value count; do
+    [ -n "$value" ] || continue
+    mark=""; [ "$value" != "$fac_id" ] || mark="   <-- source facility"
+    printf '%s\t%s%s\n' "$value" "$count" "$mark"
+  done <<<"$rows"
+}
+
 report() {
   echo "--- Verifier results in the console log ---"
   run_on tgt "echo \"patients verified OK: \$(grep -c 'verified successfully' $q_console 2>/dev/null)\"; echo \"patients with differences: \$(grep -c 'Verification failed for patient' $q_console 2>/dev/null)\"; grep -h -e 'Complex obs check:' -e 'Complex obs check failed' $q_console 2>/dev/null; true"
@@ -80,7 +101,7 @@ report() {
   mkdir -p "$counts"
   local f
   for f in target-before.txt source-before.txt target-tables-before.txt; do
-    [ -f "$counts/$f" ] || { echo "$counts/$f not found: step 13 saves it before the export." >&2; exit 1; }
+    [ -f "$counts/$f" ] || { echo "$counts/$f not found: step 08 saves it before the import." >&2; exit 1; }
   done
   echo "--- Per-table row counts of the target now compared with before the import (tools/table-counts.sh diff: table, before, after, change) ---"
   local tables t sql=""
@@ -103,6 +124,7 @@ report() {
   echo "--- Report files in $TARGET_SERVER_DIR/logs (data rows, header excluded) ---"
   suffix_csvs
   csv_row_counts
+  health_center_counts
 }
 
 # Patient files by state: verifyPatients moves each file from exports/successful to exports/verified (no differences)
@@ -165,6 +187,8 @@ refuse_while_running tgt "the verification needs the import to have ended (15-im
 restart_needed=0
 if remote_test tgt "[ -f $q_done ]"; then
   echo "The verification has finished. Summary:"
+  echo "(The verifiers have ended: you can start 20-rebuild-index.sh in another terminal now. This summary counts every"
+  echo "table and object on the target, which takes a while.)"
   report
   echo
   echo "The verification is done: answer N to finish (next: step 20)."
@@ -182,6 +206,12 @@ elif remote_test tgt "[ -s $q_console ]"; then
   echo "Read the console log ($TARGET_SERVER_DIR/logs/verify-console.log) for the cause."
   confirm "start the verification again (the console log is moved aside)"
   restart_needed=1
+fi
+# verifyComplexObs reads the files 18 copies: no verification before 18 has finished (HAI-1327).
+if ! marker_done copy-files; then
+  echo "The data folders have not been copied yet: $WORKDIR/copy-files.done is missing (or was written for another target, site or mode)." >&2
+  echo "Run 18-copy-files.sh to the end first (verifyComplexObs needs the files). Nothing started." >&2
+  exit 1
 fi
 if [ "$restart_needed" = 1 ]; then
   tgt_work_write "rm -f $q_done && { [ ! -f $q_console ] || mv $q_console $q_logs/verify-console.\$(date +%Y%m%d-%H%M%S).log; }"

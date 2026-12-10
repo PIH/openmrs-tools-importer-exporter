@@ -25,6 +25,7 @@ FAKE
   { echo "TARGET_SERVER_DIR=$WORKDIR/tsrv"; echo "TARGET_DOCKER=$WORKDIR/bin/docker"; } >> "$WORKDIR/l.env"
   export TMUX_TMPDIR="$WORKDIR" MIGRATION_PROGRESS_SECONDS=1   # the wait checks every second
   trap '_cleanup19' EXIT
+  write_marker copy-files   # 18 finished for this target, site and mode
 }
 _run19() { out=$(printf '%s' "$1" | ./19-verify.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 _wait19() { local i; for i in $(seq 1 100); do tmux_running tgt verify || return 0; sleep 0.2; done; echo "session did not end"; exit 1; }
@@ -109,7 +110,39 @@ test_verify_prints_csv_row_counts() { _skip_no_tmux && return 0; _setup19
   assert_contains "$out" "$(printf '%-26s %12s %12s %12s %12s %12s' PATIENTS 5 1 7 6 1)"   # added 7-1=6; 6-5=1 more than the source
   [ -s "$WORKDIR/counts/target-tables-after.txt" ] || { echo "no after snapshot"; exit 1; }
   assert_contains "$out" "users"          # the table-count diff shows users changed from 99
+  assert_contains "$out" "you can start 20-rebuild-index.sh in another terminal now"
   assert_contains "$out" "Next: 20-rebuild-index.sh"
+}
+# HAI-1327: verifyComplexObs needs the files 18 copies; the summary of a finished run is still shown without them.
+test_verify_refuses_to_start_before_files_copied() { _skip_no_tmux && return 0; _setup19; _counts19
+  rm -f "$WORKDIR/copy-files.done"
+  _run19 $'y\n'; assert_eq 1 $rc "$out"; assert_contains "$out" "Run 18-copy-files.sh to the end first"
+  assert_not_contains "$out" "Proceed?"
+  assert_not_contains "$(tmux ls 2>&1 || true)" "verify:"; [ ! -e "$WORKDIR/docker.calls" ] || exit 1
+  _finished19
+  _run19 $'n\n'; assert_eq 0 $rc "$out"; assert_contains "$out" "The verification has finished. Summary:"
+  assert_contains "$out" "Next: 20-rebuild-index.sh"
+}
+# Health Center counts (were step 21): non-voided patients per value, the source facility marked.
+_seedhc() {
+  local t
+  for t in person_attribute person_attribute_type patient person location; do testdb.sh sql tgt_db "delete from $t"; done
+  testdb.sh sql tgt_db "insert into location(name,date_created,uuid,creator) values('Other',now(),'33333333-3333-3333-3333-333333333333',1),('Test Clinic',now(),'11111111-1111-1111-1111-111111111111',1);
+    insert into person_attribute_type(name,date_created,uuid,creator) values('Health Center',now(),'22222222-2222-2222-2222-222222222222',1);
+    insert into person(date_created,uuid,creator) values(now(),'a',1),(now(),'b',1),(now(),'c',1),(now(),'d',1);
+    insert into patient(patient_id,date_created,creator,voided) select person_id,now(),1,0 from person;
+    update patient set voided=1 where patient_id=(select min(person_id) from person);"
+  testdb.sh sql tgt_db "insert into person_attribute(person_id,value,person_attribute_type_id,creator,date_created,voided,uuid)
+    select p.person_id,
+      case p.uuid when 'a' then (select location_id from location where name='Test Clinic') when 'b' then (select location_id from location where name='Test Clinic') else (select location_id from location where name='Other') end,
+      (select person_attribute_type_id from person_attribute_type where uuid='22222222-2222-2222-2222-222222222222'),1,now(),0,uuid() from person p"
+}
+test_verify_summary_counts_patients_per_health_center() { _skip_no_tmux && return 0; _setup19; _finished19; _seedhc
+  _run19 $'n\n'; assert_eq 0 $rc "$out"
+  local clinic other; clinic=$(testdb.sh sql tgt_db "select location_id from location where name='Test Clinic'"); other=$(testdb.sh sql tgt_db "select location_id from location where name='Other'")
+  assert_contains "$out" "Patients per Health Center value on the target"
+  assert_contains "$out" "$(printf '%s\t2' "$other")"; assert_contains "$out" "$(printf '%s\t1   <-- source facility' "$clinic")"
+  for t in person_attribute person_attribute_type patient person location; do testdb.sh sql tgt_db "delete from $t"; done
 }
 
 # The counts step 13 saves before the export (the summary needs them).
