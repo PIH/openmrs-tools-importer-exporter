@@ -85,7 +85,7 @@ test_health_center_missing_count() { _seed12; _env12
 }
 test_providers_without_user_and_reminders() { _seed12; _env12
   testdb.sh sql src_db "insert into person(date_created,uuid,creator) values(now(),'q1',1),(now(),'q2',1); insert into users(system_id,person_id,date_created,creator,uuid) select 'u',min(person_id),now(),1,uuid() from person; insert into provider(person_id,creator,date_created,retired,uuid) select person_id,1,now(),0,uuid() from person"
-  # The Unknown Provider has no user either, but 09 maps it, so 02 does not count it.
+  # The Unknown Provider has no user either, but 08 maps it, so 02 does not count it.
   testdb.sh sql src_db "insert into person(date_created,uuid,creator) values(now(),'q3',1); insert into provider(person_id,creator,date_created,retired,uuid) select person_id,1,now(),0,'f9badd80-ab76-11e2-9e96-0800200c9a66' from person where uuid='q3'"
   out=$(_chk); assert_eq 0 $? "$out"
   assert_contains "$out" "providers whose person has no user: 1"

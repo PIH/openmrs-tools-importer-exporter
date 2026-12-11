@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Step 11: build the uuid lists the exporter works through (wiki step 20).
-#   11-build-lists.sh [settings-file]
+# Step 10: build the uuid lists the exporter works through (wiki step 20).
+#   10-build-lists.sh [settings-file]
 # Read-only queries on the source database. Writes $WORKDIR/lists/{users,providers,patients,relationships}.csv
 # (one uuid per line, nothing else; overwritten on every run) and prints the counts.
 set -euo pipefail
@@ -8,7 +8,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 load_settings "${1:-}"
-step_header 11 "uuid lists"
+step_header 10 "uuid lists"
 require_settings SOURCE_MYSQL_CONTAINER SOURCE_DB
 
 list_dir="$WORKDIR/lists"
@@ -28,4 +28,4 @@ _build_list patients "select p.uuid from patient pt join person p on p.person_id
 _build_list relationships "select uuid from relationship where voided = 0"
 echo "Files in $list_dir (uuids only)"
 
-next_step "12-setup-servers.sh" "the counts look plausible for this site (voided patients and relationships are left out)"
+next_step "11-setup-servers.sh" "the counts look plausible for this site (voided patients and relationships are left out)"

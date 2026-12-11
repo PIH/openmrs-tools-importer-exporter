@@ -1,4 +1,4 @@
-# Tests for 09-build-user-mappings (HAI-1304).
+# Tests for 08-build-user-mappings (HAI-1304).
 
 # Uuids: users U<n>, persons P<n>, providers R<n>, padded to 36 chars.
 # _uid KIND N: a valid 36-char uuid, e.g. _uid 1 7 -> 10000007-0000-0000-0000-000000000001
@@ -17,14 +17,14 @@ _add9() {
 # _prov9 db N personN: provider N for person
 _prov9() { testdb.sh sql "$1" "insert into provider(provider_id,person_id,creator,date_created,uuid) values($2,$3,1,now(),'$(_uid 3 "$2")')"; }
 _env9() { cp tests/fixtures/test.env "$WORKDIR/l.env"; }
-_run9() { _env9; out=$(./09-build-user-mappings.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
+_run9() { _env9; out=$(./08-build-user-mappings.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 _map() { cat "$WORKDIR/mappings/$1"; }
 
 test_username_match() { _clear9
   _add9 src_db 1 alice a@x.org 0; _add9 tgt_db 5 alice zz@x.org 0
   _run9; assert_eq 0 $rc "$out"
   assert_contains "$(_map user_mappings.csv)" "$(_uid 1 1) alice,$(_uid 1 5)"
-  assert_contains "$out" "Next: 10-build-concept-name-mappings.sh"
+  assert_contains "$out" "Next: 09-build-concept-name-mappings.sh"
 }
 test_email_match_when_username_differs() { _clear9
   _add9 src_db 1 alice a@x.org 0; _add9 tgt_db 5 alicia a@x.org 0
@@ -122,7 +122,7 @@ test_counts_and_footer() { _clear9
   assert_contains "$out" "users matched by username: 1"; assert_contains "$out" "users matched by email: 1"
   assert_contains "$out" "user conflicts: 0"; assert_contains "$out" "unmatched users: 1"
   assert_contains "$out" "retired differs (FYI): 0"; assert_contains "$out" "providers matched: 0"
-  assert_contains "$out" "day after steps 03 and 06"
+  assert_contains "$out" "day after steps 03 and 05"
 }
 test_no_hash_columns_cross() { _clear9
   _add9 src_db 1 alice a@x.org 0; testdb.sh sql src_db "update users set password='PWHASH-1',salt='SALT-1'"
@@ -136,7 +136,7 @@ test_prompt_auth_both_sides() { _clear9
   _add9 src_db 1 alice a@x.org 0; _add9 tgt_db 5 alice a@x.org 0
   printf 'pw-9f3k\n' > "$WORKDIR/pw"
   _env9; printf 'SOURCE_MYSQL_AUTH=prompt\nTARGET_MYSQL_AUTH=prompt\n' >> "$WORKDIR/l.env"
-  out=$(MIGRATION_PROMPT_PW_FILE="$WORKDIR/pw" ./09-build-user-mappings.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  out=$(MIGRATION_PROMPT_PW_FILE="$WORKDIR/pw" ./08-build-user-mappings.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_contains "$(_map user_mappings.csv)" "$(_uid 1 1) alice,$(_uid 1 5)"
   assert_not_contains "$out" "pw-9f3k"
 }
@@ -169,7 +169,7 @@ test_two_source_users_same_target_username_conflict() { _clear9
   assert_contains "$c" "$(_uid 1 1),alice,user"; assert_contains "$c" "$(_uid 1 2),Alice,user"
   assert_not_contains "$(_map unmatched-users.csv)" "$(_uid 1 2)"
 }
-# I2: in real mode 09 runs after 03, which retired every source user with 'Migrating from <SOURCE_NAME>'.
+# I2: in real mode 08 runs after 03, which retired every source user with 'Migrating from <SOURCE_NAME>'.
 test_source_lock_retired_counts_as_not_retired() { _clear9
   _add9 src_db 1 alice a@x.org 1 'Migrating from TestSource'; _add9 tgt_db 5 alice a@x.org 0
   _add9 src_db 2 bob b@x.org 1 'Migrating from TestSource'; _add9 tgt_db 6 bob b@x.org 1 'Temp - migrating data'
@@ -182,7 +182,7 @@ test_source_lock_retired_counts_as_not_retired() { _clear9
   assert_contains "$(_map unmatched-users.csv)" "$(_uid 1 4),dee,d@x.org,0"
   assert_contains "$out" "retired differs (FYI): 1"
 }
-# I6: manual decisions live in *.manual.csv; 09 merges them in (manual wins by source uuid) and never writes them.
+# I6: manual decisions live in *.manual.csv; 08 merges them in (manual wins by source uuid) and never writes them.
 _manual9() { mkdir -p "$WORKDIR/mappings"; printf '%s\n' "${@:2}" > "$WORKDIR/mappings/$1"; }
 test_manual_user_mappings_win_and_survive_rerun() { _clear9
   _add9 src_db 1 alice a@x.org 0; _add9 tgt_db 5 alice a@x.org 0
@@ -218,7 +218,7 @@ test_manual_mappings_bad_line_refused() { _clear9
 }
 test_no_manual_files_prints_zero() { _clear9
   _run9; assert_eq 0 $rc "$out"; assert_contains "$out" "manual lines applied from user_mappings.manual.csv: 0"
-  [ ! -e "$WORKDIR/mappings/user_mappings.manual.csv" ] || { echo "09 created the manual file"; exit 1; }
+  [ ! -e "$WORKDIR/mappings/user_mappings.manual.csv" ] || { echo "08 created the manual file"; exit 1; }
 }
 test_manual_file_empty_or_comments_only_applies_zero() { _clear9
   _add9 src_db 1 alice a@x.org 0; _add9 tgt_db 5 alice a@x.org 0

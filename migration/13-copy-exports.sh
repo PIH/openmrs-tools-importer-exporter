@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Step 14: copy the exported files from the source server to the target server.
-#   14-copy-exports.sh [settings-file]
+# Step 13: copy the exported files from the source server to the target server.
+#   13-copy-exports.sh [settings-file]
 # tar of <SOURCE_SERVER_DIR>/exports streamed through this machine (nothing stored here; a progress line about every 5%) into
 # <TARGET_SERVER_DIR>, then the number of export files per type (the exporters write <uuid>_user.json,
 # _provider.json, _patient.json and _relationship.json flat in exports/) and per sub-folder, if any, is compared
@@ -12,11 +12,11 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 load_settings "${1:-}"
-step_header 14 "copy exports to the target server"
+step_header 13 "copy exports to the target server"
 require_settings SOURCE_SERVER_DIR TARGET_SERVER_DIR
 
 if tmux_running src export; then
-  echo "The export is still running (tmux session 'export' on the source server). Wait for it to end (13-export.sh shows progress)." >&2
+  echo "The export is still running (tmux session 'export' on the source server). Wait for it to end (12-export.sh shows progress)." >&2
   exit 1
 fi
 
@@ -28,7 +28,7 @@ started=$(run_on tgt "for d in $export_processed_dirs; do [ -d $q_tgt_exports/\$
 if [ -n "$started" ]; then
   echo "An import has already started on the target: $TARGET_SERVER_DIR/exports holds the folder(s) ${started% }." >&2
   echo "Copying again would put the processed files back and the importers would read them again. Nothing copied." >&2
-  echo "Go on with the import steps instead, or see README (14) to start the import over." >&2
+  echo "Go on with the import steps instead, or see README (13) to start the import over." >&2
   exit 1
 fi
 
@@ -37,7 +37,7 @@ counts() { run_on "$1" "$(export_counts_cmd "$2/exports")"; }
 
 src_counts=$(counts src "$SOURCE_SERVER_DIR")
 if [ -z "$src_counts" ] || [ "$(printf '%s\n' "$src_counts" | awk '{ n += $(NF) } END { print n + 0 }')" -eq 0 ]; then
-  echo "No exported files found in $SOURCE_SERVER_DIR/exports on the source server; run 13-export.sh first." >&2
+  echo "No exported files found in $SOURCE_SERVER_DIR/exports on the source server; run 12-export.sh first." >&2
   exit 1
 fi
 echo "Files per type (and sub-folder) on the source:"; printf '%s\n' "$src_counts" | sed 's/^/    /'
@@ -69,4 +69,4 @@ if [ -n "$bad" ]; then
 fi
 echo "File counts match for every type and folder."
 
-next_step "15-import-users-and-providers.sh" "the counts above match"
+next_step "14-import-users-and-providers.sh" "the counts above match"

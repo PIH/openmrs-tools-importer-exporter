@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Step 22: shut down the source OpenMRS (docker compose down). Skipped in test mode.
+# Step 22: shut down the source OpenMRS (docker compose down). Refuses until 21 has backed up the source
+# ($WORKDIR/backup-source.done). Skipped in test mode.
 #   22-shutdown-source.sh [settings-file]
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -9,6 +10,11 @@ load_settings "${1:-}"
 step_header 22 "shut down the source"
 skip_in_test_mode "the source is never shut down in a test migration"
 require_settings SOURCE_COMPOSE_DIR SOURCE_DOCKER SOURCE_NAME
+
+if ! marker_done backup-source; then
+  echo "Run 21-backup-source.sh to the end first (it writes the marker when every backup command has run). Nothing changed." >&2
+  exit 1
+fi
 
 src_cmd_write "cd $(printf '%q' "$SOURCE_COMPOSE_DIR") && $SOURCE_DOCKER compose down"
 

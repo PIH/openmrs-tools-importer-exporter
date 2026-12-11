@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Step 19: verify the import (HAI-1309).
-#   19-verify.sh [settings-file]
+# Step 18: verify the import (HAI-1309).
+#   18-verify.sh [settings-file]
 # Starts verifyPatients.js, verifyRelationships.js, verifyUsers.js and verifyComplexObs.js one after the other
 # (a failing verifier does not stop the next ones), then verifyUsers.js again for each entry of EARLIER_IMPORTS
 # (exportsdir|usermappings|facilityuuid, separated by ;; both paths must be under TARGET_SERVER_DIR, the only directory the node container mounts), in tmux session "verify" on the target, with the console
@@ -8,10 +8,10 @@
 # It waits for the session to end, with a progress line every 60 s (the verifier running; for verifyPatients, the
 # patient files verified, with differences and left, from the exports directories); Ctrl-C and a lost connection leave
 # the verification running. Run it again while it runs: it shows the progress and waits on. Once it has ended, it prints
-# the per-table count differences against the counts saved by step 08, the object counts before and after, and the row
+# the per-table count differences against the counts saved by step 07, the object counts before and after, and the row
 # counts of the report CSVs in the target logs, and the patients per Health Center value on the target. It prints, it
-# does not judge: you read the numbers. It refuses to start the verifiers until 18 has finished
-# ($WORKDIR/copy-files.done): verifyComplexObs needs the files. Step 20 can start as soon as the verifiers have
+# does not judge: you read the numbers. It refuses to start the verifiers until 17 has finished
+# ($WORKDIR/copy-files.done): verifyComplexObs needs the files. Step 19 can start as soon as the verifiers have
 # ended (logs/verify.done), while this script is still printing the summary (HAI-1327).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -19,7 +19,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/lib.sh"
 settings_arg=${1:-}
 load_settings "$settings_arg"
-step_header 19 "verify the import"
+step_header 18 "verify the import"
 require_settings TARGET_SERVER_DIR NODE_IMAGE TARGET_DOCKER TARGET_DB TARGET_MYSQL_CONTAINER SOURCE_NAME \
   HEALTH_CENTER_ATTRIBUTE_TYPE_UUID SOURCE_FACILITY_UUID
 
@@ -101,7 +101,7 @@ report() {
   mkdir -p "$counts"
   local f
   for f in target-before.txt source-before.txt target-tables-before.txt; do
-    [ -f "$counts/$f" ] || { echo "$counts/$f not found: step 08 saves it before the import." >&2; exit 1; }
+    [ -f "$counts/$f" ] || { echo "$counts/$f not found: step 07 saves it before the import." >&2; exit 1; }
   done
   echo "--- Per-table row counts of the target now compared with before the import (tools/table-counts.sh diff: table, before, after, change) ---"
   local tables t sql=""
@@ -171,7 +171,7 @@ wait_for_verify() {
   wait_for_session tgt verify 60 progress19 || exit $?
   echo
   echo "The verification has ended. Running this script again for the summary:"
-  exec "$here/19-verify.sh" "$settings_arg"
+  exec "$here/18-verify.sh" "$settings_arg"
 }
 
 if tmux_running tgt verify; then
@@ -179,26 +179,26 @@ if tmux_running tgt verify; then
   show_progress
   echo
   echo "Nothing started. Waiting for it to end, with progress every 60 s (Ctrl-C is safe: the verification keeps running)."
-  while_this_runs "nothing yet: 20-rebuild-index.sh can start as soon as the verifiers have ended (this script says when)"
+  while_this_runs "nothing yet: 19-rebuild-index.sh can start as soon as the verifiers have ended (this script says when)"
   wait_for_verify
 fi
 
-refuse_while_running tgt "the verification needs the import to have ended (15-import-users-and-providers.sh / 17-import-patients-and-relationships.sh show progress)" import-users import-patients
+refuse_while_running tgt "the verification needs the import to have ended (14-import-users-and-providers.sh / 16-import-patients-and-relationships.sh show progress)" import-users import-patients
 
 restart_needed=0
 if remote_test tgt "[ -f $q_done ]"; then
   echo "The verification has finished. Summary:"
-  echo "(The verifiers have ended: you can start 20-rebuild-index.sh in another terminal now. This summary counts every"
+  echo "(The verifiers have ended: you can start 19-rebuild-index.sh in another terminal now. This summary counts every"
   echo "table and object on the target, which takes a while.)"
   report
   echo
-  echo "The verification is done: answer N to finish (next: step 20)."
+  echo "The verification is done: answer N to finish (next: step 19)."
   echo "Run it again only after changing something, e.g. patient files moved back to exports/successful or patients"
   echo "imported again. A new run checks only the patient files in exports/successful (\"not verified\" above): files"
   echo "already verified or with differences are not checked again. The relationship, user and complex obs verifiers"
   echo "run again in full."
   if ! ( confirm "start the verification again (the console log is moved aside)" ); then
-    next_step "20-rebuild-index.sh" "the numbers above are what you expect: failed patients, table count changes, missing complex obs, report file rows"
+    next_step "19-rebuild-index.sh" "the numbers above are what you expect: failed patients, table count changes, missing complex obs, report file rows"
     exit 0
   fi
   restart_needed=1
@@ -208,10 +208,10 @@ elif remote_test tgt "[ -s $q_console ]"; then
   confirm "start the verification again (the console log is moved aside)"
   restart_needed=1
 fi
-# verifyComplexObs reads the files 18 copies: no verification before 18 has finished (HAI-1327).
+# verifyComplexObs reads the files 17 copies: no verification before 17 has finished (HAI-1327).
 if ! marker_done copy-files; then
   echo "The data folders have not been copied yet: $WORKDIR/copy-files.done is missing (or was written for another target, site or mode)." >&2
-  echo "Run 18-copy-files.sh to the end first (verifyComplexObs needs the files). Nothing started." >&2
+  echo "Run 17-copy-files.sh to the end first (verifyComplexObs needs the files). Nothing started." >&2
   exit 1
 fi
 if [ "$restart_needed" = 1 ]; then
@@ -238,7 +238,7 @@ done
 echo "Verifiers: verifyPatients, verifyRelationships, verifyUsers, verifyComplexObs; verifyUsers again for $earlier earlier import(s)."
 start_in_tmux tgt verify work "mkdir -p $q_logs && rm -f $q_done && { $chain; touch $q_done; } 2>&1 | tee -a $q_console"
 
-while_this_runs "nothing yet: 20-rebuild-index.sh can start as soon as the verifiers have ended (this script says when)"
+while_this_runs "nothing yet: 19-rebuild-index.sh can start as soon as the verifiers have ended (this script says when)"
 echo "Started. It takes a long time; this script waits, with progress every 60 s. Ctrl-C is safe, and so is a lost connection"
 echo "or the laptop sleeping: the verification keeps running in tmux on the target. Run this script again to see progress."
 wait_for_verify

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# Step 08: save the "before" counts for the verification (19): object counts of the source and target databases
+# Step 07: save the "before" counts for the verification (18): object counts of the source and target databases
 # (tools/omrs_object_count.sql) and per-table row counts of the target, in $WORKDIR/counts/. Read-only; counts only.
-#   08-save-counts.sh [settings-file]
-# Run it once both servers are locked (after 04 and 06), so the counts hold until the import: it can run while 07
+#   07-save-counts.sh [settings-file]
+# Run it once both servers are locked (after 04 and 05), so the counts hold until the import: it can run while 06
 # backs up the target (HAI-1327; it took about 20 minutes on ZL Central). Existing files are kept: delete them to save
-# new counts. 15 does not start the import without them.
+# new counts. 14 does not start the import without them.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 load_settings "${1:-}"
-step_header 08 "save the counts before the import"
+step_header 07 "save the counts before the import"
 require_settings SOURCE_MYSQL_CONTAINER SOURCE_DB TARGET_MYSQL_CONTAINER TARGET_DB
 
 refuse_while_running tgt "the counts must be taken before the import" import-users import-patients
@@ -51,4 +51,4 @@ else
 fi
 echo "Counts in $counts: $(wc -l < "$counts/source-before.txt" | tr -d ' ') source, $(wc -l < "$counts/target-before.txt" | tr -d ' ') target, $(wc -l < "$counts/target-tables-before.txt" | tr -d ' ') target tables"
 
-next_step "09-build-user-mappings.sh" "the three counts files are there"
+next_step "08-build-user-mappings.sh" "the three counts files are there"

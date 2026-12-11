@@ -57,7 +57,7 @@ for side in src tgt; do
     if [ "$n" = 1 ]; then ok "SOURCE_FACILITY_UUID on $name" "$SOURCE_FACILITY_UUID"; else problem "SOURCE_FACILITY_UUID on $name" "$SOURCE_FACILITY_UUID is not a location on the $name database"; fi
   fi
 
-  # The importer and steps 20-21 log in to REST as the migrating user with username and password only: with two-factor
+  # The importer and steps 19-20 log in to REST as the migrating user with username and password only: with two-factor
   # authentication on, every call fails with 401 (the export or import "runs" but writes nothing).
   if [ -z "${MIGRATING_USERNAME:-}" ]; then
     problem MIGRATING_USERNAME "not set"
@@ -71,13 +71,13 @@ for side in src tgt; do
       case "$tfa" in
         '') ok "2FA off for $MIGRATING_USERNAME on $name" "no second authentication method" ;;
         '?') problem "2FA for $MIGRATING_USERNAME on $name" "could not read user_property" ;;
-        *) problem "2FA for $MIGRATING_USERNAME on $name" "two-factor authentication is on ($tfa): the importer logs in with username and password only, so every REST call fails with 401. Turn it off before 13 (export) and 15 (import); 21 reminds you to turn it back on" ;;
+        *) problem "2FA for $MIGRATING_USERNAME on $name" "two-factor authentication is on ($tfa): the importer logs in with username and password only, so every REST call fails with 401. Turn it off before 12 (export) and 14 (import); 20 reminds you to turn it back on" ;;
       esac
     fi
   fi
 
   check "tmux $name" "installed" run_on "$side" "command -v tmux"
-  # python3: report CSV checks (13) and the file copy tools (18); git: the importer checkout (12).
+  # python3: report CSV checks (12) and the file copy tools (17); git: the importer checkout (11).
   check "python3 $name" "installed" run_on "$side" "command -v python3"
   check "git $name" "installed" run_on "$side" "command -v git"
   if [ "$side" = tgt ]; then check "7z target" "installed (23 makes the encrypted archive with it)" run_on tgt "command -v 7z"; fi

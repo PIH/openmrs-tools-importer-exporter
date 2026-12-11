@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Step 13: export users, providers, patients and relationships on the source server.
-#   13-export.sh [settings-file]
+# Step 12: export users, providers, patients and relationships on the source server.
+#   12-export.sh [settings-file]
 # Runs the importer's export scripts in a docker container inside tmux session "export" on the source
 # (it only reads the source through REST and writes JSON under <SOURCE_SERVER_DIR>/exports), with the
 # console output copied to <SOURCE_SERVER_DIR>/logs/export-console.log. It waits for the session to end, with a
@@ -8,21 +8,21 @@
 # again while the session runs: it shows progress and waits on (it starts nothing then). Once the session has ended
 # (or when run after it ended) it says whether the export finished (logs/export.done) or stopped early, and offers to
 # retry the failures only (the exporter skips what is already exported) or to clear everything and start over.
-# The counts for the verification step are saved by 08, and the dossier number sequence is copied by 20 (HAI-1327).
+# The counts for the verification step are saved by 07, and the dossier number sequence is copied by 19 (HAI-1327).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 settings_arg=${1:-}
 load_settings "$settings_arg"
-step_header 13 "export from the source server"
+step_header 12 "export from the source server"
 require_settings SOURCE_SERVER_DIR NODE_IMAGE SOURCE_DOCKER SOURCE_NAME
 
 q_dir=$(printf '%q' "$SOURCE_SERVER_DIR")
 q_exports=$(printf '%q' "$SOURCE_SERVER_DIR/exports")
 q_logs=$(printf '%q' "$SOURCE_SERVER_DIR/logs")
 q_console=$(printf '%q' "$SOURCE_SERVER_DIR/logs/export-console.log")
-# Written when all four exporters ran to the end (like 17's and 19's markers); a run that stops early leaves none.
+# Written when all four exporters ran to the end (like 16's and 18's markers); a run that stops early leaves none.
 q_done=$(printf '%q' "$SOURCE_SERVER_DIR/logs/export.done")
 
 # Last "Export summary" lines (the console log, else any log file) and the number of exported json files per type
@@ -46,7 +46,7 @@ wait_for_export() {
   wait_for_session src export 60 progress13 || exit $?
   echo
   echo "The export session has ended. Running this script again for the summary:"
-  exec "$here/13-export.sh" "$settings_arg"
+  exec "$here/12-export.sh" "$settings_arg"
 }
 
 if tmux_running src export; then
@@ -54,7 +54,7 @@ if tmux_running src export; then
   show_progress
   echo
   echo "Nothing started. Waiting for it to end, with progress every 60 s (Ctrl-C is safe: the export keeps running)."
-  while_this_runs "07-backup-target.sh and 08-save-counts.sh, if not done yet (14 copies the exports once this has finished; 15 also waits for 07)"
+  while_this_runs "06-backup-target.sh and 07-save-counts.sh, if not done yet (13 copies the exports once this has finished; 14 also waits for 06)"
   wait_for_export
 fi
 
@@ -102,7 +102,7 @@ suffix_csvs() {
   src_work_write "$(csv_suffix_cmd "$SOURCE_SERVER_DIR/logs")"
 }
 
-# Per type, the uuids in the list (12 copied it to <SOURCE_SERVER_DIR>/lists) against the exported files: what is
+# Per type, the uuids in the list (11 copied it to <SOURCE_SERVER_DIR>/lists) against the exported files: what is
 # listed but has no file failed (all four exporters skip what is already exported, so r retries exactly those).
 # Sets not_exported to the total, or to "unknown" when a list is missing.
 q_lists=$(printf '%q' "$SOURCE_SERVER_DIR/lists")
@@ -141,15 +141,15 @@ if remote_test src "[ -n \"\$(ls -A $q_exports $q_logs 2>/dev/null)\" ]"; then
   # The default (Enter) is what most likely comes next: go on when the export finished with nothing missing, else retry.
   if [ "$finished" = 1 ] && [ "$not_exported" = 0 ]; then
     echo "The export finished with no failures: everything in the lists is exported."
-    answer=$(ask "Press Enter to go on to 14 (r = re-run anyway, c = clear exports and logs and start fresh):")
+    answer=$(ask "Press Enter to go on to 13 (r = re-run anyway, c = clear exports and logs and start fresh):")
     [ -n "$answer" ] || answer=next
   elif [ "$finished" = 1 ] && [ "$not_exported" = unknown ]; then
     echo "The export finished. A list is missing, so this script can't tell whether anything failed: read the Export summary lines above."
-    answer=$(ask "Press Enter to go on to 14 (r = re-run, retries only what is not exported yet; c = clear exports and logs and start fresh):")
+    answer=$(ask "Press Enter to go on to 13 (r = re-run, retries only what is not exported yet; c = clear exports and logs and start fresh):")
     [ -n "$answer" ] || answer=next
   elif [ "$finished" = 1 ]; then
     echo "The export finished, but $not_exported listed item(s) were not exported (failed): see the console log for the errors."
-    answer=$(ask "Press Enter to retry them (n = go on to 14 without them, c = clear exports and logs and start fresh):")
+    answer=$(ask "Press Enter to retry them (n = go on to 13 without them, c = clear exports and logs and start fresh):")
     [ -n "$answer" ] || answer=r
   else
     answer=$(ask "Press Enter or r to re-run (retries only what is not exported yet), c = clear exports and logs and start fresh, anything else = stop:")
@@ -162,9 +162,9 @@ if remote_test src "[ -n \"\$(ls -A $q_exports $q_logs 2>/dev/null)\" ]"; then
     *)
       if [ "$finished" = 1 ]; then
         if [ "$not_exported" = 0 ]; then
-          next_step "14-copy-exports.sh" "nothing: every listed item is exported"
+          next_step "13-copy-exports.sh" "nothing: every listed item is exported"
         else
-          next_step "14-copy-exports.sh" "the items that were not exported (above): they will be missing on the target"
+          next_step "13-copy-exports.sh" "the items that were not exported (above): they will be missing on the target"
         fi
         exit 0
       fi
@@ -176,7 +176,7 @@ fi
 node_cmd="$SOURCE_DOCKER run --rm --user \"\$(id -u):\$(id -g)\" -e HOME=/tmp --network host -v $q_dir:$q_dir -w $q_dir/repo/src $NODE_IMAGE sh -c 'node exportUsers.js && node exportProviders.js && node exportPatients.js && node exportRelationships.js'"
 start_in_tmux src export work "mkdir -p $q_logs && rm -f $q_done && { $node_cmd && touch $q_done; } 2>&1 | tee -a $q_console"
 
-while_this_runs "07-backup-target.sh and 08-save-counts.sh, if not done yet (14 copies the exports once this has finished; 15 also waits for 07)"
+while_this_runs "06-backup-target.sh and 07-save-counts.sh, if not done yet (13 copies the exports once this has finished; 14 also waits for 06)"
 echo "Started. Waiting for it to finish, with progress every 60 s. Ctrl-C is safe, and so is a lost connection: it keeps"
 echo "running in tmux on the source server; run this script again to see progress and wait on."
 echo "To watch it live: tmux attach -t export on the source server (Ctrl-b d leaves it running)."

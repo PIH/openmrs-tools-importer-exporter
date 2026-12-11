@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Step 12: set up the importer on the source and the target server.
-#   12-setup-servers.sh [settings-file]
+# Step 11: set up the importer on the source and the target server.
+#   11-setup-servers.sh [settings-file]
 # Per server (source first): git clone or fetch+checkout of the importer into <SERVER_DIR>/repo,
 # npm ci in a docker container, the importer's src/.env (mode 600), and the uuid lists (source) and
 # mapping files (target) copied up from this machine. The OpenMRS passwords are typed here (read -s),
@@ -18,7 +18,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 load_settings "${1:-}"
-step_header 12 "set up the importer on both servers"
+step_header 11 "set up the importer on both servers"
 require_settings SOURCE_SERVER_DIR TARGET_SERVER_DIR REPO_URL REPO_REF NODE_IMAGE SOURCE_OPENMRS_URL TARGET_OPENMRS_URL \
   MIGRATING_USERNAME SOURCE_FACILITY_UUID ORDER_NUMBER_PREFIX IMPORT_PATIENTS_BATCH_SIZE HEALTH_CENTER_ATTRIBUTE_TYPE_UUID
 
@@ -26,10 +26,10 @@ list_dir="$WORKDIR/lists"
 map_dir="$WORKDIR/mappings"
 list_names="users providers patients relationships"
 optional_map_settings="EXPORT_USER_ROLE_MAPPINGS_FILE EXPORT_PATIENT_IDENTIFIERS_MAPPINGS_FILE EXPORT_PROGRAM_WORKFLOW_STATE_MAPPINGS_FILE"
-# Written by 09 and 10 in $WORKDIR/mappings, always copied up (not settings).
+# Written by 08 and 09 in $WORKDIR/mappings, always copied up (not settings).
 generated_maps="user_mappings.csv provider_mappings.csv concept_name_mappings.csv"
 if [ -n "${EXPORT_CONCEPT_NAME_MAPPINGS_FILE+x}" ]; then
-  echo "EXPORT_CONCEPT_NAME_MAPPINGS_FILE is no longer a setting: 12 always uses $map_dir/concept_name_mappings.csv (written by 10). Remove it from the settings file. Nothing changed." >&2
+  echo "EXPORT_CONCEPT_NAME_MAPPINGS_FILE is no longer a setting: 11 always uses $map_dir/concept_name_mappings.csv (written by 09). Remove it from the settings file. Nothing changed." >&2
   exit 2
 fi
 
@@ -41,7 +41,7 @@ for s in $optional_map_settings; do
   if [ -n "${!s:-}" ] && [ ! -f "${!s}" ]; then missing="$missing ${!s} ($s)"; fi
 done
 if [ -n "$missing" ]; then
-  echo "Missing files (run steps 09-11 first, or fix the settings):$missing" >&2
+  echo "Missing files (run steps 08-10 first, or fix the settings):$missing" >&2
   exit 2
 fi
 # All mapping files land in <TARGET_SERVER_DIR>/mappings under their own file name: two with the same name would
@@ -50,7 +50,7 @@ names="$generated_maps"
 for s in $optional_map_settings; do [ -z "${!s:-}" ] || names="$names $(basename "${!s}")"; done
 dups=$(printf '%s\n' $names | sort | uniq -d | tr '\n' ' ')
 if [ -n "$dups" ]; then
-  echo "Mapping files with the same file name ($dups) would overwrite each other in $TARGET_SERVER_DIR/mappings; rename one (settings: $generated_maps are written by 09 and 10, plus $optional_map_settings). Nothing changed." >&2
+  echo "Mapping files with the same file name ($dups) would overwrite each other in $TARGET_SERVER_DIR/mappings; rename one (settings: $generated_maps are written by 08 and 09, plus $optional_map_settings). Nothing changed." >&2
   exit 2
 fi
 
@@ -180,4 +180,4 @@ tgt_env_masked=$(_env_text tgt 0) || exit 2
 _setup src
 _setup tgt
 
-next_step "13-export.sh" "the two .env files above look right (the passwords are in them, not shown here)"
+next_step "12-export.sh" "the two .env files above look right (the passwords are in them, not shown here)"
