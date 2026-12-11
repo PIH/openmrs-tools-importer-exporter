@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Throwaway MySQL 5.6 container for the migration script tests.
+# Throwaway MySQL container for the migration script tests.
 #   testdb.sh up | seed FILE DB | sql DB SQL | down
 set -euo pipefail
 CONTAINER=hai1309-test-mysql

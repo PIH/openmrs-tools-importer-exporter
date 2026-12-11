@@ -27,7 +27,7 @@ cs='character set utf8 collate utf8_general_ci'
 head_sql="create temporary table src_names(uuid char(38) $cs, concept_uuid char(38) $cs, name varchar(255) $cs, locale varchar(50) $cs, ntype varchar(50) $cs, voided tinyint);"
 
 # Target side, after the source rows. A temporary table can be used only once per statement in
-# MySQL 5.6, hence the many small steps.
+# MySQL, hence the many small steps.
 tail_sql="create temporary table tgt_n as select n.uuid, n.name, n.locale, n.concept_name_type ntype, n.voided, c.uuid concept_uuid from concept_name n join concept c on c.concept_id = n.concept_id;
 create temporary table tgt_ok as select * from tgt_n where voided = 0;
 create temporary table missing_n as select * from src_names where uuid not in (select uuid from tgt_n);

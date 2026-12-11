@@ -305,7 +305,7 @@ What happened to each open item on the old wiki page.
 
 ## Tests
 
-The scripts have tests in `migration/tests/`. They need docker: the tests use their own throwaway MySQL 5.6 container `hai1309-test-mysql` and never touch any other container or server. `tmux` is used by some tests if installed.
+The scripts have tests in `migration/tests/`. They need docker: the tests use their own throwaway MySQL container `hai1309-test-mysql` and never touch any other container or server. `tmux` is used by some tests if installed.
 
     migration/tests/testdb.sh up        # start the throwaway MySQL container
     migration/tests/run.sh              # run all tests

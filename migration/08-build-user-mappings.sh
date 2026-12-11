@@ -35,7 +35,7 @@ head_sql="create temporary table src_users(uuid char(38) character set utf8 coll
 create temporary table src_providers(uuid char(38) character set utf8 collate utf8_general_ci, person_uuid char(38) character set utf8 collate utf8_general_ci);"
 
 # Target side, after the source rows: the matching. A temporary table can be used only once per
-# statement in MySQL 5.6, hence the many small steps.
+# statement in MySQL, hence the many small steps.
 tail_sql="update src_users set retired = 0 where retired = 1 and binary ifnull(retire_reason, '') = binary $(sql_quote "$source_reason");
 create temporary table tgt_u as select t.uuid, t.username, lower(trim(t.email)) em, t.retired, t.retire_reason, p.uuid person_uuid from users t join person p on p.person_id = t.person_id;
 create temporary table tgt_prov as select pr.uuid, p.uuid person_uuid from provider pr join person p on p.person_id = pr.person_id;

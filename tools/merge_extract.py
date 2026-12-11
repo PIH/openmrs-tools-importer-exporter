@@ -37,8 +37,21 @@ before merging.
 import argparse
 import csv
 import os
+import sys
 import zipfile
 from datetime import datetime
+
+
+def unsafe_members(zf, dest_dir):
+    """Names of entries that would be written outside dest_dir: absolute paths, "..", or through a symlink."""
+    real_dest = os.path.realpath(dest_dir)
+    unsafe = []
+    for member in zf.infolist():
+        name = member.filename
+        target = os.path.realpath(os.path.join(real_dest, name))
+        if os.path.isabs(name) or os.path.commonpath([real_dest, target]) != real_dest or target == real_dest:
+            unsafe.append(name)
+    return unsafe
 
 
 def merge_extract(zip_path, dest_dir, conflict_log_path):
@@ -47,6 +60,13 @@ def merge_extract(zip_path, dest_dir, conflict_log_path):
     conflicts = []
 
     with zipfile.ZipFile(zip_path, "r") as zf:
+        # Check every entry first: nothing is written if any of them would land outside dest_dir.
+        unsafe = unsafe_members(zf, dest_dir)
+        if unsafe:
+            print(f"Refusing {zip_path}: {len(unsafe)} entr{'y' if len(unsafe) == 1 else 'ies'} would be written outside "
+                  f"{dest_dir} (absolute path, '..' or a symlink), for example {unsafe[0]!r}. Nothing extracted.",
+                  file=sys.stderr)
+            sys.exit(2)
         for member in zf.infolist():
             if member.is_dir():
                 continue
