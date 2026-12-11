@@ -8,7 +8,7 @@ _skip_no_tmux() { _have_tmux || { echo "SKIP (tmux not installed)"; return 0; };
 # Uuids: _h KIND N -> 38-char-compatible uuid-like string (36 chars).
 _h() { printf '%08d-1616-0000-0000-%012d' "$2" "$1"; }
 
-_clear16() { local db; for db in src_db tgt_db; do testdb.sh sql "$db" "delete from users; delete from person"; done; }
+_clear16() { local db; for db in src_db tgt_db; do testdb.sh sql "$db" "delete from user_property; delete from users; delete from person"; done; }
 # _user16 db N username password(or NULL) uuid
 _user16() {
   local pw=$4; [ "$pw" = NULL ] || pw="'$4'"
@@ -289,6 +289,35 @@ test_hash_copy_mapped_users_retired_on_target_only() { _seed16_mapped
   assert_contains "$out" "Password hashes updated for 0 mapped users"
   assert_eq "HASHSEED-6/SALT-6" "$(_pwof "$(_h 1 26)")"
   assert_not_contains "$out" "HASHSEED"
+  rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
+}
+# HAI-1334: secret question and answer go with the hash and salt; second factor 'secret' only where the source uses it
+# and the target account has none.
+_secret16() { testdb.sh sql "$1" "update users set secret_question = '$3', secret_answer = '$4' where uuid = '$2'"; }
+_tfa16() { testdb.sh sql "$1" "insert into user_property (user_id, property, property_value) select user_id, 'authentication.secondaryType', '$3' from users where uuid = '$2'"; }
+_sqof() { testdb.sh sql tgt_db "select concat(ifnull(secret_question,'NULL'),'/',ifnull(secret_answer,'NULL')) from users where uuid='$1'"; }
+_tfaof() { testdb.sh sql tgt_db "select ifnull(max(property_value),'NONE') from user_property p join users u on u.user_id = p.user_id where u.uuid='$1' and p.property = 'authentication.secondaryType'"; }
+test_hash_copy_copies_secret_question_and_second_factor() { _seed16_mapped
+  _secret16 src_db "$(_h 1 11)" "Q-ANN" "ANSWERHASH-1"; _tfa16 src_db "$(_h 1 11)" "secret"        # imported, uses it
+  _secret16 src_db "$(_h 1 12)" "Q-DAN" "ANSWERHASH-2"; _tfa16 src_db "$(_h 1 12)" "totp"          # imported, uses TOTP
+  _secret16 src_db "$(_h 1 14)" "Q-DAEMON" "ANSWERHASH-4"; _tfa16 src_db "$(_h 1 14)" "secret"     # existed on the target
+  _secret16 src_db "$(_h 1 16)" "Q-EVE" "ANSWERHASH-6"; _tfa16 src_db "$(_h 1 16)" "totp, secret"  # mapped, retired on target
+  _secret16 src_db "$(_h 1 17)" "Q-FAY" "ANSWERHASH-7"; _tfa16 src_db "$(_h 1 17)" "secret"        # mapped, target has its own
+  _tfa16 tgt_db "$(_h 1 27)" "totp"
+  _secret16 src_db "$(_h 1 18)" "Q-GUS" "ANSWERHASH-8"; _tfa16 src_db "$(_h 1 18)" "secret"        # mapped, active on both
+  _run16 $'y\n'; assert_eq 0 $rc "$out"
+  assert_eq "Q-ANN/ANSWERHASH-1" "$(_sqof "$(_h 1 11)")"; assert_eq "secret" "$(_tfaof "$(_h 1 11)")"
+  assert_eq "Q-DAN/ANSWERHASH-2" "$(_sqof "$(_h 1 12)")"; assert_eq "NONE" "$(_tfaof "$(_h 1 12)")"
+  assert_eq "NULL/NULL" "$(_sqof "$(_h 1 14)")"; assert_eq "NONE" "$(_tfaof "$(_h 1 14)")"
+  assert_eq "Q-EVE/ANSWERHASH-6" "$(_sqof "$(_h 1 26)")"; assert_eq "secret" "$(_tfaof "$(_h 1 26)")"
+  assert_eq "Q-FAY/ANSWERHASH-7" "$(_sqof "$(_h 1 27)")"; assert_eq "totp" "$(_tfaof "$(_h 1 27)")"
+  assert_eq "NULL/NULL" "$(_sqof "$(_h 1 28)")"; assert_eq "NONE" "$(_tfaof "$(_h 1 28)")"
+  assert_contains "$out" "Secret questions (HAI-1334): 2 imported and 2 mapped accounts"
+  assert_contains "$out" "second factor 'secret' added for 1 imported and 1 mapped accounts"
+  assert_not_contains "$out" "Q-"; assert_not_contains "$out" "ANSWERHASH"
+  assert_eq 0 "$(grep -rl "Q-ANN\|ANSWERHASH" "$WORKDIR" 2>/dev/null | wc -l | tr -d ' ')"
+  _run16 $'y\n'; assert_eq 0 $rc "$out"   # re-run: the property is not added twice
+  assert_contains "$out" "second factor 'secret' added for 0 imported and 0 mapped accounts"
   rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
 }
 test_hash_copy_without_fyi_file_copies_imported_only() { _seed16; rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
