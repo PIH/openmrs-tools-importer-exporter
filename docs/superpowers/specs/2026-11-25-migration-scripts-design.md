@@ -65,7 +65,7 @@ double as reminders.
   goes through the laptop: `ssh source '…' | ssh target '…'`. **This may change in the future**: to be
   researched with IT. The shared helper and the README say so, and that the cross-server steps can be
   simplified if server-to-server SSH becomes possible.
-- MySQL on the servers runs in docker (`mysql56` container on prod per the wiki; a setting).
+- MySQL on the servers runs in docker (the container name is a setting).
   All SQL goes through `ssh <host> sudo docker exec -i -e MYSQL_PWD=… <container> mysql …`.
 - Passwords never on a command line visible in `ps` on the servers where avoidable, never in the repo.
 - **Export runs on the source server, import and verify on the target server** (chosen for reliability:

@@ -171,6 +171,38 @@ test_copy_files_not_confirmed_changes_nothing() { _setup17
   [ ! -e "$WORKDIR/tdata/storage" ] || { echo "target written"; exit 1; }
 }
 
+# The merge refuses an archive with an entry outside --dest-dir ("..", absolute, or through a symlink) and writes nothing.
+_zip17() { python3 -I -c 'import sys, zipfile
+z = zipfile.ZipFile(sys.argv[1], "w")
+for n in sys.argv[2:]: z.writestr(n, "x")
+z.close()' "$@"; }
+test_merge_extract_refuses_paths_outside_dest() {
+  local d="$WORKDIR/mx" out rc
+  for bad in "../escaped.txt" "/tmp/abs-$$.txt" "a/../../escaped.txt"; do
+    rm -rf "$d"; mkdir -p "$d/dest"
+    _zip17 "$d/a.zip" ok.txt "$bad"
+    out=$(python3 -I ../tools/merge_extract.py --zip "$d/a.zip" --dest-dir "$d/dest" --conflict-log "$d/c.csv" 2>&1); rc=$?
+    assert_eq 2 "$rc" "($bad)"; assert_contains "$out" "Nothing extracted"
+    assert_eq "" "$(ls -A "$d/dest")" "(nothing written for $bad)"
+    [ ! -e "$d/escaped.txt" ] && [ ! -e "/tmp/abs-$$.txt" ] || { echo "  file written outside dest for $bad"; exit 1; }
+  done
+}
+test_merge_extract_refuses_symlinked_dir_in_dest() {
+  local d="$WORKDIR/mx" out rc
+  rm -rf "$d"; mkdir -p "$d/dest" "$d/elsewhere"; ln -s "$d/elsewhere" "$d/dest/link"
+  _zip17 "$d/a.zip" link/x.txt
+  out=$(python3 -I ../tools/merge_extract.py --zip "$d/a.zip" --dest-dir "$d/dest" --conflict-log "$d/c.csv" 2>&1); rc=$?
+  assert_eq 2 "$rc"; assert_eq "" "$(ls -A "$d/elsewhere")"
+}
+test_create_archive_skips_symlinks() {
+  local d="$WORKDIR/ca" out
+  rm -rf "$d"; mkdir -p "$d/src/sub" "$d/outside"; echo secret > "$d/outside/s.txt"; echo data > "$d/src/sub/f.txt"
+  ln -s "$d/outside/s.txt" "$d/src/linked.txt"; ln -s "$d/outside" "$d/src/linkdir"
+  out=$(python3 -I ../tools/create_archive.py --source-dir "$d/src" --output "$d/a.zip")
+  assert_contains "$out" "Archived 1 file(s)"; assert_contains "$out" "Skipped 1 symlink(s)"
+  assert_eq "sub/f.txt" "$(python3 -I -c 'import sys, zipfile; print(" ".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$d/a.zip")"
+}
+
 test_import_patients_restart_after_completed_run() { _skip_no_tmux && return 0; _setup17
   echo old-console > "$WORKDIR/tsrv/logs/import-patients-console.log"; touch "$WORKDIR/tsrv/logs/import-patients.done"; touch "$WORKDIR/release"
   mkdir -p "$WORKDIR/tsrv/exports/failed"; echo {} > "$WORKDIR/tsrv/exports/failed/x_patient.json"   # a run is offered only when files are left

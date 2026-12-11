@@ -194,10 +194,9 @@ The server-side results above came from three changes on the target server. They
 importer. Here is what applies to the production Haiti servers and how to do each one. Puppet: the Haiti EMR
 servers run Tomcat and MySQL in Docker under `openmrs::pihemr_docker`.
 
-**1. OpenMRS connects to MySQL directly, not through a published Docker port: not needed on production.** The
-production containers use `network_mode: host`, so OpenMRS already reaches MySQL on `localhost:3306` with no Docker
-proxy in between. This gain (72 → 56 s on the sample) only applied to the local test setup. It does mean the local
-timings are closer to what production can do than the "default settings" estimate.
+**1. OpenMRS connects to MySQL directly, not through a published Docker port: not needed on production.** This
+gain (72 → 56 s on the sample) only applied to the local test setup, where OpenMRS went through Docker's port proxy.
+It does mean the local timings are closer to what production can do than the "default settings" estimate.
 
 **2. `innodb_flush_log_at_trx_commit=2` (about 13% faster on the sample).**
 - Before the import, as MySQL root in the MySQL container: `SET GLOBAL innodb_flush_log_at_trx_commit = 2;`. Check

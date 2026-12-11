@@ -33,17 +33,24 @@ def create_archive(source_dir, output_path):
     source_dir = os.path.abspath(source_dir)
     file_count = 0
     total_size = 0
+    skipped_links = 0
 
     with zipfile.ZipFile(output_path, "w", zipfile.ZIP_DEFLATED) as zf:
         for root, _dirs, files in os.walk(source_dir):
             for filename in files:
                 full_path = os.path.join(root, filename)
+                if os.path.islink(full_path):
+                    # A symlink could point anywhere on the server; its target is not archived.
+                    skipped_links += 1
+                    continue
                 rel_path = os.path.relpath(full_path, source_dir)
                 zf.write(full_path, rel_path)
                 file_count += 1
                 total_size += os.path.getsize(full_path)
 
     print(f"Archived {file_count} file(s), {total_size} byte(s) total, into {output_path}")
+    if skipped_links:
+        print(f"Skipped {skipped_links} symlink(s): their targets are not archived.")
 
 
 def main():
