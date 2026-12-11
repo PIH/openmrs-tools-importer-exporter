@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Step 15: import the users, then the providers, on the target server (HAI-1314).
-#   15-import-users-and-providers.sh [settings-file]
-# Refuses to start until the target backup (07) has finished and the counts (08) are saved. Saves the uuids of the
-# users that exist on the target before the import (needed by step 16), sets innodb_flush_log_at_trx_commit = 2 for the
-# import, and runs importUsers.js, then importProviders.js (providers point at users; patients, in 17, at providers),
+# Step 14: import the users, then the providers, on the target server (HAI-1314).
+#   14-import-users-and-providers.sh [settings-file]
+# Refuses to start until the target backup (06) has finished and the counts (07) are saved. Saves the uuids of the
+# users that exist on the target before the import (needed by step 15), sets innodb_flush_log_at_trx_commit = 2 for the
+# import, and runs importUsers.js, then importProviders.js (providers point at users; patients, in 16, at providers),
 # (importUsers again for the users that failed, as long as each pass imports some: a user fails while the user who
 # created it is not imported yet) in docker containers in tmux session "import-users" on the target, with the console output copied to
 # <TARGET_SERVER_DIR>/logs/import-users-console.log. It waits for the session to end, with progress every 15 s, and
@@ -18,7 +18,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 load_settings "${1:-}"
-step_header 15 "import users and providers on the target server"
+step_header 14 "import users and providers on the target server"
 require_settings TARGET_SERVER_DIR NODE_IMAGE TARGET_DOCKER TARGET_DB TARGET_MYSQL_CONTAINER SOURCE_NAME
 
 q_dir=$(printf '%q' "$TARGET_SERVER_DIR")
@@ -47,7 +47,7 @@ show_progress() {
   echo "--- Last lines of the console log ---"
   run_on tgt "tail -n 5 $q_console 2>/dev/null; true"
 }
-# The verdict: exit 0 and point to 16 when nothing failed or is waiting, else say what to do and exit 1.
+# The verdict: exit 0 and point to 15 when nothing failed or is waiting, else say what to do and exit 1.
 finish() {
   local total
   # Set before a start; read here when the script only waited for a run started earlier.
@@ -59,7 +59,7 @@ finish() {
   if [ $((u_failed + u_waiting + p_failed + p_waiting)) -eq 0 ]; then
     echo "All $((u_ok + u_mapped)) exported users are imported: $u_ok created, $u_mapped mapped to existing target users, none failed."
     echo "All $((p_ok + p_mapped)) exported providers are imported: $p_ok created, $p_mapped mapped to existing target providers, none failed."
-    next_step "16-copy-password-hashes.sh" "nothing failed or is waiting (above)"
+    next_step "15-copy-password-hashes.sh" "nothing failed or is waiting (above)"
     exit 0
   fi
   [ $((u_failed + u_waiting)) -eq 0 ] || echo "NOT ALL USERS ARE IMPORTED: $u_failed failed, $u_waiting still waiting."
@@ -72,7 +72,7 @@ finish() {
   if [ $((u_waiting + p_waiting)) -gt 0 ]; then
     echo "  Waiting: the run stopped before it got to them. Run this script again."
   fi
-  echo "If you accept the failures, go on with 16-copy-password-hashes.sh (before anyone can log in)."
+  echo "If you accept the failures, go on with 15-copy-password-hashes.sh (before anyone can log in)."
   exit 1
 }
 
@@ -83,7 +83,7 @@ progress15() {
 }
 # Waits for the session to end (progress every 15 s; a lost connection is retried), then the summary and the verdict.
 wait_and_report() {
-  wait_for_session tgt import-users 15 progress15 || exit $?
+  wait_for_session tgt import-users 14 progress15 || exit $?
   echo
   echo "The user and provider import run has ended. Summary:"
   show_progress
@@ -100,25 +100,25 @@ if tmux_running tgt import-users; then
   wait_and_report
 fi
 
-# The import must not start before the target backup (07) has finished: it may run alongside the export (HAI-1327).
+# The import must not start before the target backup (06) has finished: it may run alongside the export (HAI-1327).
 if ! marker_done backup-target; then
   echo "The target backup has not finished: $WORKDIR/backup-target.done is missing (or was written for another target, site or mode)." >&2
-  echo "Run 07-backup-target.sh to the end first (it writes the marker when every backup command has run). Nothing started." >&2
+  echo "Run 06-backup-target.sh to the end first (it writes the marker when every backup command has run). Nothing started." >&2
   exit 2
 fi
 echo "The target backup has finished ($(sed -n 2p "$WORKDIR/backup-target.done"))."
 
-# Per-table and object counts of both databases: step 08 saves them before the import.
+# Per-table and object counts of both databases: step 07 saves them before the import.
 counts="$WORKDIR/counts"
 for f in source-before.txt target-before.txt target-tables-before.txt; do
   if [ ! -f "$counts/$f" ]; then
-    echo "$counts/$f not found: run 08-save-counts.sh first (it saves the counts before the import)." >&2
+    echo "$counts/$f not found: run 07-save-counts.sh first (it saves the counts before the import)." >&2
     exit 2
   fi
 done
-echo "Counts were already saved by step 08 in $counts (source-before.txt, target-before.txt, target-tables-before.txt)"
+echo "Counts were already saved by step 07 in $counts (source-before.txt, target-before.txt, target-tables-before.txt)"
 
-# Users on the target before the first import: step 16 must not touch their passwords.
+# Users on the target before the first import: step 15 must not touch their passwords.
 # First line "# target=<host> db=<db> source=<SOURCE_NAME>" says which target and which site's import the list belongs to.
 before="$WORKDIR/target-users-before-import.txt"
 header="# target=$TARGET_HOST db=$TARGET_DB source=$SOURCE_NAME"
@@ -136,11 +136,11 @@ else
 fi
 n_before=$(grep -c -v '^\(#\|$\)' "$before" || true)
 
-# Nothing waiting: an earlier run processed every file (or 14 copied none). Start nothing; say where things stand.
+# Nothing waiting: an earlier run processed every file (or 13 copied none). Start nothing; say where things stand.
 read_counts
 if [ $((u_waiting + p_waiting)) -eq 0 ]; then
   if [ $((u_ok + u_failed + u_mapped + p_ok + p_failed + p_mapped)) -eq 0 ]; then
-    echo "No user or provider files in $TARGET_SERVER_DIR/exports: run 14-copy-exports.sh first." >&2
+    echo "No user or provider files in $TARGET_SERVER_DIR/exports: run 13-copy-exports.sh first." >&2
     exit 1
   fi
   echo "No user or provider file is waiting in $TARGET_SERVER_DIR/exports: nothing to import, nothing started."
@@ -148,7 +148,7 @@ if [ $((u_waiting + p_waiting)) -eq 0 ]; then
   finish
 fi
 
-# Faster import: do not flush the InnoDB log at every commit. Reset it to 1 after step 17.
+# Faster import: do not flush the InnoDB log at every commit. Reset it to 1 after step 16.
 flush=$(tgt_sql "SELECT @@innodb_flush_log_at_trx_commit")
 if [ "$flush" = 2 ]; then
   echo "innodb_flush_log_at_trx_commit is already 2"

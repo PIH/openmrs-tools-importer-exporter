@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Step 10: build the concept name mappings (HAI-1307) for the importer.
-#   10-build-concept-name-mappings.sh [settings-file]
-# Same mechanics as step 09: one target mysql session receives, through the laptop, a temporary table
+# Step 09: build the concept name mappings (HAI-1307) for the importer.
+#   09-build-concept-name-mappings.sh [settings-file]
+# Same mechanics as step 08: one target mysql session receives, through the laptop, a temporary table
 # with the concept names the source's non-voided obs use as coded values, and runs the matching
 # queries; the laptop only splits what the target prints into the files in $WORKDIR/mappings/.
-# Writes the importer's mappings file $WORKDIR/mappings/concept_name_mappings.csv (step 12 copies it up, like 09's
+# Writes the importer's mappings file $WORKDIR/mappings/concept_name_mappings.csv (step 11 copies it up, like 08's
 # user and provider mappings) and rewrites it on every run, so edit it by hand only after the last run.
 # Only temporary tables are created on the servers, so nothing is confirmed or changed there.
 set -euo pipefail
@@ -12,7 +12,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 load_settings "${1:-}"
-step_header 10 "concept name mappings"
+step_header 09 "concept name mappings"
 require_settings SOURCE_MYSQL_CONTAINER SOURCE_DB TARGET_MYSQL_CONTAINER TARGET_DB
 
 map_dir="$WORKDIR/mappings"
@@ -62,5 +62,5 @@ counts=$(pipe_src_to_tgt "$(mysql_cmd src "$flags")" "$(mysql_cmd tgt "$flags")"
 printf '%s\n' "$counts"
 echo "Files in $map_dir: concept_name_mappings.csv (importer format, rewritten on every run), concept-names-no-candidate.csv"
 echo "Read concept-names-no-candidate.csv: each name there needs a decision. A mapping line you add by hand to"
-echo "concept_name_mappings.csv is lost when 10 runs again, so add it only after the last run."
-next_step "11-build-lists.sh" "review concept-names-no-candidate.csv and concept_name_mappings.csv"
+echo "concept_name_mappings.csv is lost when 09 runs again, so add it only after the last run."
+next_step "10-build-lists.sh" "review concept-names-no-candidate.csv and concept_name_mappings.csv"

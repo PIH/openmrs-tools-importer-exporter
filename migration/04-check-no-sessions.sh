@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Step 04: make sure nobody is still logged in to the source. OpenMRS keeps sessions in memory, so
-# there is nothing to query; restarting it drops them. It runs right after 03 (lock source), before the source
-# backup (05), the export (13) and before 20 copies the dossier number sequence, so nobody can still add patients or use up dossier
+# there is nothing to query; restarting it drops them. It runs right after 03 (lock source), before the export (12)
+# and before 19 copies the dossier number sequence, so nobody can still add patients or use up dossier
 # numbers after those.
 #   04-check-no-sessions.sh [settings-file]
 set -euo pipefail
@@ -20,4 +20,4 @@ echo "Restart command: $SOURCE_RESTART_CMD"
 echo "Restarting drops every open session (and takes the source offline for a few minutes)."
 src_cmd_write "$SOURCE_RESTART_CMD"
 
-next_step "05-backup-source.sh" "that the source OpenMRS is back up and nobody is logged in"
+next_step "05-lock-target.sh" "that the source OpenMRS is back up and nobody is logged in"

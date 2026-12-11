@@ -1,4 +1,4 @@
-# Tests for 10-build-concept-name-mappings (HAI-1307).
+# Tests for 09-build-concept-name-mappings (HAI-1307).
 # Uuids: concept C<n>, names N<n>; _cu/_nu N -> 36-char uuids.
 _cu() { printf '%08d-c000-0000-0000-000000000000' "$1"; }
 _nu() { printf '%08d-d000-0000-0000-000000000000' "$1"; }
@@ -13,7 +13,7 @@ _name10() {
 # _obs10 db NAMEID [voided]: obs with that coded name
 _obs10() { testdb.sh sql "$1" "insert into obs(person_id,concept_id,obs_datetime,creator,date_created,uuid,value_coded_name_id,voided) values(1,1,now(),1,now(),uuid(),$2,${3:-0})"; }
 _env10() { cp tests/fixtures/test.env "$WORKDIR/l.env"; }
-_run10() { _env10; out=$(./10-build-concept-name-mappings.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
+_run10() { _env10; out=$(./09-build-concept-name-mappings.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 _m10() { cat "$WORKDIR/mappings/$1"; }
 _pair10() { # one concept on both sides
   _concept10 src_db 1; _concept10 tgt_db 1
@@ -24,7 +24,7 @@ test_missing_name_with_same_text_gets_mapping() { _clear10; _pair10
   _name10 tgt_db 21 1 Trichomonas en FULLY_SPECIFIED
   _run10; assert_eq 0 $rc "$out"
   assert_eq "$(_nu 11) Trichomonas,$(_nu 21)" "$(_m10 concept_name_mappings.csv)"
-  assert_contains "$out" "Next: 11-build-lists.sh"
+  assert_contains "$out" "Next: 10-build-lists.sh"
 }
 test_null_type_matches_null_type() { _clear10; _pair10
   _name10 src_db 11 1 Foo en NULL; _obs10 src_db 11; _name10 tgt_db 21 1 Foo en NULL
@@ -84,7 +84,7 @@ test_prompt_auth_both_sides() { _clear10; _pair10
   _name10 src_db 11 1 Tri en FULLY_SPECIFIED; _obs10 src_db 11; _name10 tgt_db 21 1 Tri en FULLY_SPECIFIED
   printf 'pw-9f3k\n' > "$WORKDIR/pw"
   _env10; printf 'SOURCE_MYSQL_AUTH=prompt\nTARGET_MYSQL_AUTH=prompt\n' >> "$WORKDIR/l.env"
-  out=$(MIGRATION_PROMPT_PW_FILE="$WORKDIR/pw" ./10-build-concept-name-mappings.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  out=$(MIGRATION_PROMPT_PW_FILE="$WORKDIR/pw" ./09-build-concept-name-mappings.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_contains "$(_m10 concept_name_mappings.csv)" "$(_nu 11) Tri,$(_nu 21)"
   assert_not_contains "$out" "pw-9f3k"
 }
@@ -93,5 +93,5 @@ test_rerun_rewrites_mappings_file() { _clear10; _pair10
   mkdir -p "$WORKDIR/mappings"; printf '%s\n' "$(_nu 50) Hand,$(_nu 51)" > "$WORKDIR/mappings/concept_name_mappings.csv"
   _run10; assert_eq 0 $rc "$out"
   assert_eq "$(_nu 11) Tri,$(_nu 21)" "$(_m10 concept_name_mappings.csv)"
-  assert_contains "$out" "lost when 10 runs again"
+  assert_contains "$out" "lost when 09 runs again"
 }

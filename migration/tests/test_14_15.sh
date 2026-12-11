@@ -1,4 +1,4 @@
-# Tests for 15-import-users-and-providers and 16-copy-password-hashes (HAI-1314). Fake docker for the node run
+# Tests for 14-import-users-and-providers and 15-copy-password-hashes (HAI-1314). Fake docker for the node run
 # (private tmux server); the real test DB for everything else. Seeded fake hashes must never show up
 # in output, logs or files.
 
@@ -23,7 +23,7 @@ _setup15() {
   mkdir -p "$WORKDIR/bin" "$WORKDIR/tsrv/exports" "$WORKDIR/counts"
   echo '{}' > "$WORKDIR/tsrv/exports/a_user.json"; echo '{}' > "$WORKDIR/tsrv/exports/v1_provider.json"
   echo x > "$WORKDIR/counts/source-before.txt"; echo x > "$WORKDIR/counts/target-before.txt"; echo x > "$WORKDIR/counts/target-tables-before.txt"
-  write_marker backup-target   # 07 finished for this target, site and mode
+  write_marker backup-target   # 06 finished for this target, site and mode
   cat > "$WORKDIR/bin/docker" <<FAKE
 #!/bin/bash
 if [ "\$1" = run ]; then
@@ -52,7 +52,7 @@ FAKE
   _clear16; _user16 tgt_db 1 daemon NULL "$(_h 1 1)"; _user16 tgt_db 2 alice NULL "$(_h 1 2)"
 }
 _cleanup15() { tmux -S "$WORKDIR/tmux-$(id -u)/default" kill-server >/dev/null 2>&1 || true; testdb.sh sql tgt_db "set global innodb_flush_log_at_trx_commit = 1" >/dev/null 2>&1 || true; _clear16; }
-_run15() { out=$(printf '%s' "$1" | ./15-import-users-and-providers.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
+_run15() { out=$(printf '%s' "$1" | ./14-import-users-and-providers.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 
 test_import_users_saves_uuid_list_and_runs_node() { _skip_no_tmux && return 0; _setup15
   touch "$WORKDIR/release"
@@ -70,7 +70,7 @@ test_import_users_saves_uuid_list_and_runs_node() { _skip_no_tmux && return 0; _
   assert_contains "$out" "All 1 exported providers are imported: 1 created, 0 mapped to existing target providers, none failed."
   assert_eq "importUsers.js importProviders.js" "$(sed 's/.* node //' "$WORKDIR/docker.calls" | tr '\n' ' ' | sed 's/ $//')"
   assert_contains "$out" "node importUsers.js && "
-  assert_contains "$out" "Next: 16-copy-password-hashes.sh"; assert_not_contains "$out" "Run 16 right away"
+  assert_contains "$out" "Next: 15-copy-password-hashes.sh"; assert_not_contains "$out" "Run 15 right away"
   assert_not_contains "$out" "NOT ALL USERS"
 }
 test_import_users_retries_users_whose_creator_was_not_imported_yet() { _skip_no_tmux && return 0; _setup15
@@ -89,7 +89,7 @@ test_import_users_retries_users_whose_creator_was_not_imported_yet() { _skip_no_
 test_import_users_shows_progress_while_waiting() { _skip_no_tmux && return 0; _setup15
   echo '{}' > "$WORKDIR/tsrv/exports/c_user.json"; echo '{}' > "$WORKDIR/tsrv/exports/d_user.json"
   ( sleep 3; touch "$WORKDIR/release" ) &
-  out=$(printf 'y\ny\n' | MIGRATION_PROGRESS_SECONDS=1 ./15-import-users-and-providers.sh "$WORKDIR/l.env" 2>&1); rc=$?
+  out=$(printf 'y\ny\n' | MIGRATION_PROGRESS_SECONDS=1 ./14-import-users-and-providers.sh "$WORKDIR/l.env" 2>&1); rc=$?
   wait
   assert_contains "$out" "3 of 3 users processed (3 created, 0 mapped to existing, 0 failed); 0 of 1 providers processed (0 created, 0 mapped to existing, 0 failed) after"
 }
@@ -119,7 +119,7 @@ test_import_users_failed_providers_say_what_to_do() { _skip_no_tmux && return 0;
   assert_not_contains "$out" "Next:"
 }
 test_import_users_rerun_imports_only_the_waiting_providers() { _skip_no_tmux && return 0; _setup15
-  # Users imported by an earlier run (as with the 15 that did not import providers); the providers still wait.
+  # Users imported by an earlier run (as with the 14 that did not import providers); the providers still wait.
   mkdir -p "$WORKDIR/tsrv/exports/successful"; mv "$WORKDIR/tsrv/exports/a_user.json" "$WORKDIR/tsrv/exports/successful/"
   touch "$WORKDIR/release"
   _run15 $'y\ny\n'; assert_eq 0 $rc "$out"
@@ -131,12 +131,12 @@ test_import_users_nothing_waiting_starts_nothing() { _skip_no_tmux && return 0; 
   _run15 $'y\ny\n'; assert_eq 0 $rc "$out"
   _run15 ""; assert_eq 0 $rc "$out"
   assert_contains "$out" "nothing to import, nothing started"; assert_not_contains "$out" "Proceed?"
-  assert_contains "$out" "All 1 exported providers are imported"; assert_contains "$out" "Next: 16-copy-password-hashes.sh"
+  assert_contains "$out" "All 1 exported providers are imported"; assert_contains "$out" "Next: 15-copy-password-hashes.sh"
   assert_eq 2 "$(wc -l < "$WORKDIR/docker.calls" | tr -d ' ')"
 }
 test_import_users_without_exports_says_run_14() { _skip_no_tmux && return 0; _setup15
   rm -f "$WORKDIR/tsrv/exports/"*.json
-  _run15 ""; assert_eq 1 $rc "$out"; assert_contains "$out" "run 14-copy-exports.sh first"
+  _run15 ""; assert_eq 1 $rc "$out"; assert_contains "$out" "run 13-copy-exports.sh first"
   [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
 }
 test_import_users_keeps_existing_uuid_list() { _skip_no_tmux && return 0; _setup15
@@ -147,16 +147,16 @@ test_import_users_keeps_existing_uuid_list() { _skip_no_tmux && return 0; _setup
 }
 test_import_users_needs_counts_from_08() { _skip_no_tmux && return 0; _setup15
   rm -f "$WORKDIR/counts/target-tables-before.txt"
-  _run15 $'y\ny\n'; assert_eq 2 $rc "$out"; assert_contains "$out" "run 08-save-counts.sh first"
+  _run15 $'y\ny\n'; assert_eq 2 $rc "$out"; assert_contains "$out" "run 07-save-counts.sh first"
   [ ! -e "$WORKDIR/target-users-before-import.txt" ] || { echo "list written before the check"; exit 1; }
   _setup15; touch "$WORKDIR/release"
   _run15 $'y\ny\n'; assert_eq 0 $rc "$out"
-  assert_contains "$out" "already saved by step 08 in $WORKDIR/counts"; assert_contains "$out" "The target backup has finished (finished "
+  assert_contains "$out" "already saved by step 07 in $WORKDIR/counts"; assert_contains "$out" "The target backup has finished (finished "
 }
-# HAI-1327: the import waits for the target backup (07), which may run alongside the export.
+# HAI-1327: the import waits for the target backup (06), which may run alongside the export.
 test_import_users_needs_finished_target_backup() { _skip_no_tmux && return 0; _setup15
   rm -f "$WORKDIR/backup-target.done"
-  _run15 $'y\ny\n'; assert_eq 2 $rc "$out"; assert_contains "$out" "Run 07-backup-target.sh to the end first"
+  _run15 $'y\ny\n'; assert_eq 2 $rc "$out"; assert_contains "$out" "Run 06-backup-target.sh to the end first"
   [ ! -e "$WORKDIR/target-users-before-import.txt" ] && [ ! -e "$WORKDIR/docker.calls" ] || { echo "started without the backup"; exit 1; }
   # a marker from another site (or mode) does not count
   printf '# target=local db=tgt_db source=OtherSite mode=test\nfinished\n' > "$WORKDIR/backup-target.done"
@@ -203,7 +203,7 @@ test_import_users_running_waits_with_progress_then_verdict() { _skip_no_tmux && 
   assert_contains "$out" "Nothing started. Waiting for it to end"
   assert_contains "$out" "... 1 of 1 users processed (1 created, 0 mapped to existing, 0 failed); 1 of 1 providers processed"
   assert_contains "$out" "(before the first import run: 1, so 1 added)"
-  assert_contains "$out" "All 1 exported providers are imported"; assert_contains "$out" "Next: 16-copy-password-hashes.sh"
+  assert_contains "$out" "All 1 exported providers are imported"; assert_contains "$out" "Next: 15-copy-password-hashes.sh"
   assert_not_contains "$out" "Proceed?"; [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
 }
 test_import_users_works_in_test_mode() { _skip_no_tmux && return 0; _setup15
@@ -224,7 +224,7 @@ _seed16() { _clear16
   cp tests/fixtures/test.env "$WORKDIR/l.env"
   trap '_clear16' EXIT
 }
-_run16() { out=$(printf '%s' "$1" | ./16-copy-password-hashes.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
+_run16() { out=$(printf '%s' "$1" | ./15-copy-password-hashes.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 
 test_hash_copy_updates_imported_users_only() { _seed16
   _run16 $'y\n'; assert_eq 0 $rc "$out"
@@ -255,14 +255,14 @@ test_hash_copy_nothing_written_to_workdir() { _seed16
   assert_eq "$(grep -v '\.before$' "$WORKDIR/.before")" "$(cat "$WORKDIR/.after")"
   assert_eq 0 "$(grep -rl "HASHSEED\|SALT-" "$WORKDIR" 2>/dev/null | grep -v '/\.\(before\|after\)$' | wc -l | tr -d ' ')"
 }
-# HAI-1321: mapped pairs (source uuid -> target uuid) from 09's fyi file; a target retired for its own reason gets the
+# HAI-1321: mapped pairs (source uuid -> target uuid) from 08's fyi file; a target retired for its own reason gets the
 # source hash if the source user is active or retired only by 03's lock.
 _retire16() { testdb.sh sql "$1" "update users set retired = 1, retire_reason = '$3' where uuid = '$2'"; }
 _seed16_mapped() { _seed16
   _user16 src_db 6 eve HASHSEED-6 "$(_h 1 16)"; _user16 tgt_db 6 evet TARGETHASH-6 "$(_h 1 26)"   # copy: active / retired
   _user16 src_db 7 fay HASHSEED-7 "$(_h 1 17)"; _user16 tgt_db 7 fayt TARGETHASH-7 "$(_h 1 27)"   # copy: 03's lock / retired
   _user16 src_db 8 gus HASHSEED-8 "$(_h 1 18)"; _user16 tgt_db 8 gust TARGETHASH-8 "$(_h 1 28)"   # no: active / active
-  _user16 src_db 9 hal HASHSEED-9 "$(_h 1 19)"; _user16 tgt_db 9 halt TARGETHASH-9 "$(_h 1 29)"   # no: active / only 06's lock
+  _user16 src_db 9 hal HASHSEED-9 "$(_h 1 19)"; _user16 tgt_db 9 halt TARGETHASH-9 "$(_h 1 29)"   # no: active / only 05's lock
   _user16 src_db 10 ida HASHSEED-10 "$(_h 1 20)"; _user16 tgt_db 10 idat TARGETHASH-10 "$(_h 1 30)" # no: retired for real / retired
   _retire16 tgt_db "$(_h 1 26)" "bulk retired after system migration"
   _retire16 src_db "$(_h 1 17)" "Migrating from TestSource"; _retire16 tgt_db "$(_h 1 27)" "retired during account management"
@@ -280,7 +280,7 @@ test_hash_copy_mapped_users_retired_on_target_only() { _seed16_mapped
   assert_eq "HASHSEED-6/SALT-6" "$(_pwof "$(_h 1 26)")"
   assert_eq "HASHSEED-7/SALT-7" "$(_pwof "$(_h 1 27)")"
   assert_eq "TARGETHASH-8/SALT-8" "$(_pwof "$(_h 1 28)")"     # active on both: target password kept
-  assert_eq "TARGETHASH-9/SALT-9" "$(_pwof "$(_h 1 29)")"     # retired only by 06's lock
+  assert_eq "TARGETHASH-9/SALT-9" "$(_pwof "$(_h 1 29)")"     # retired only by 05's lock
   assert_eq "TARGETHASH-10/SALT-10" "$(_pwof "$(_h 1 30)")"   # retired on the source for its own reason
   assert_contains "$out" "Password hashes updated for 2 imported users"
   assert_contains "$out" "Password hashes updated for 2 mapped users retired on the target"
@@ -298,7 +298,7 @@ test_hash_copy_without_fyi_file_copies_imported_only() { _seed16; rm -f "$WORKDI
 }
 test_hash_copy_refuses_without_before_list() { _seed16
   rm -f "$WORKDIR/target-users-before-import.txt"
-  _run16 $'y\n'; assert_eq 1 $rc "$out"; assert_contains "$out" "run 15-import-users-and-providers.sh first"
+  _run16 $'y\n'; assert_eq 1 $rc "$out"; assert_contains "$out" "run 14-import-users-and-providers.sh first"
   assert_eq "RANDOM-1/SALT-1" "$(_pwof "$(_h 1 11)")"
 }
 test_hash_copy_refuses_list_without_or_with_wrong_header() { _seed16
@@ -322,14 +322,14 @@ test_hash_copy_runs_in_real_mode_even_with_skip_setting() { _seed16
   _run16 $'y\n'; assert_eq 0 $rc "$out"
   assert_eq "HASHSEED-1/SALT-1" "$(_pwof "$(_h 1 11)")"
 }
-# m6: the before-import list belongs to one target AND one source: a list from another site is refused by 15 and 16.
+# m6: the before-import list belongs to one target AND one source: a list from another site is refused by 14 and 15.
 test_before_list_from_other_source_refused() { _seed16
   printf '# target=local db=tgt_db source=OtherSite\n%s\n' "$(_h 1 23)" > "$WORKDIR/target-users-before-import.txt"
-  out=$(printf 'y\n' | ./16-copy-password-hashes.sh "$WORKDIR/l.env" 2>&1); assert_eq 2 $? "$out"; assert_contains "$out" "source=TestSource"
+  out=$(printf 'y\n' | ./15-copy-password-hashes.sh "$WORKDIR/l.env" 2>&1); assert_eq 2 $? "$out"; assert_contains "$out" "source=TestSource"
   _skip_no_tmux && return 0; _setup15
   printf '# target=local db=tgt_db source=OtherSite\nxx\n' > "$WORKDIR/target-users-before-import.txt"
   _run15 $'y\ny\n'; assert_eq 2 $rc "$out"; assert_contains "$out" "source=OtherSite"; assert_not_contains "$out" "Proceed?"
 }
 # m5: importUsers writes the target database: started as kind "cmd".
-test_import_users_started_as_cmd_kind() { grep -q 'start_in_tmux tgt import-users cmd ' 15-import-users-and-providers.sh || { echo "15 does not start importUsers as kind cmd"; exit 1; }
-  grep -q 'start_in_tmux tgt import-patients cmd ' 17-import-patients-and-relationships.sh || { echo "17 does not start the imports as kind cmd"; exit 1; }; }
+test_import_users_started_as_cmd_kind() { grep -q 'start_in_tmux tgt import-users cmd ' 14-import-users-and-providers.sh || { echo "14 does not start importUsers as kind cmd"; exit 1; }
+  grep -q 'start_in_tmux tgt import-patients cmd ' 16-import-patients-and-relationships.sh || { echo "16 does not start the imports as kind cmd"; exit 1; }; }

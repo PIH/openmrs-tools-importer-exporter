@@ -22,8 +22,8 @@ What to tell me, each time something changes:
 
 Rules:
 
-1. **Patient and employee data.** Some steps print patient identifiers or usernames: 02, 09, 11, 13, 14, 15, 16, 17, 18, 19, 21 and 23. Never read their logs. For those steps, only report that a log appeared (started), and the result of `grep -E '^(Step [0-9]+ finished|Next: |FAILED in )'` on it (finished or failed). If I need more about one of those steps, I will tell you which lines you may read. Processing patient or employee data in a cloud AI service is against PIH policy.
-2. For the other steps (00, 01, 03 to 08, 10, 12, 20, 22), read the whole log, but report counts and statuses, never identifiers or usernames.
+1. **Patient and employee data.** Some steps print patient identifiers or usernames: 02, 08, 10, 12, 13, 14, 15, 16, 17, 18, 20 and 23. Never read their logs. For those steps, only report that a log appeared (started), and the result of `grep -E '^(Step [0-9]+ finished|Next: |FAILED in )'` on it (finished or failed). If I need more about one of those steps, I will tell you which lines you may read. Processing patient or employee data in a cloud AI service is against PIH policy.
+2. For the other steps (00, 01, 03 to 07, 09, 11, 19, 21, 22), read the whole log, but report counts and statuses, never identifiers or usernames.
 3. Never connect to a server (ssh, scp, rsync, or a script that does) and never run a migration script or a command that changes anything, unless I ask, and then only after I have said yes to the exact command.
 4. Don't start, stop or answer anything in my terminals. You only watch and report.
 5. Check every few minutes. Stay quiet while nothing changes, except for a short "still running" line about every 15 minutes during a long step.

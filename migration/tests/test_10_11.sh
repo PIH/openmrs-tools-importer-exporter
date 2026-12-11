@@ -1,4 +1,4 @@
-# Tests for 11-build-lists and 12-setup-servers.
+# Tests for 10-build-lists and 11-setup-servers.
 
 _u11() { printf '%08d-1111-0000-0000-%012d' "$2" "$1"; }
 _clear11() { testdb.sh sql src_db "delete from relationship; delete from patient; delete from provider; delete from users; delete from person"; }
@@ -12,7 +12,7 @@ _seed11() { _clear11; trap _clear11 EXIT   # leave the shared test DB clean for 
   testdb.sh sql src_db "insert into relationship(person_a,relationship,person_b,creator,date_created,uuid,voided) values(1,1,2,1,now(),'$(_u11 4 1)',0),(2,1,1,1,now(),'$(_u11 4 2)',1)"
 }
 _env11() { cp tests/fixtures/test.env "$WORKDIR/l.env"; }
-_run11() { _env11; rm -rf "$WORKDIR/lists"; out=$(./11-build-lists.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
+_run11() { _env11; rm -rf "$WORKDIR/lists"; out=$(./10-build-lists.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 _lines() { wc -l < "$1" | tr -d ' '; }
 
 test_lists_counts_match_db() { _seed11
@@ -23,7 +23,7 @@ test_lists_counts_match_db() { _seed11
   assert_eq 1 "$(_lines "$WORKDIR/lists/relationships.csv")"
   assert_contains "$out" "users: 3"; assert_contains "$out" "providers: 2"
   assert_contains "$out" "patients: 2"; assert_contains "$out" "relationships: 1"
-  assert_contains "$out" "Next: 12-setup-servers.sh"
+  assert_contains "$out" "Next: 11-setup-servers.sh"
   assert_eq "$(_u11 1 1)" "$(head -n 1 "$WORKDIR/lists/users.csv")"
 }
 test_patient_list_excludes_voided() { _seed11
@@ -59,7 +59,7 @@ _setup12() {
     echo "IMPORT_PATIENTS_BATCH_SIZE=7"; } >> "$WORKDIR/l.env"
   printf 'y\n' > "$WORKDIR/yes"; printf 'srcSECRET-1\ntgtSECRET-2\n' > "$WORKDIR/pw"
 }
-_run12() { out=$(MIGRATION_CONFIRM_INPUT="$WORKDIR/yes" MIGRATION_PROMPT_PW_FILE="$WORKDIR/pw" SKIP_NPM_CI=true ./12-setup-servers.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
+_run12() { out=$(MIGRATION_CONFIRM_INPUT="$WORKDIR/yes" MIGRATION_PROMPT_PW_FILE="$WORKDIR/pw" SKIP_NPM_CI=true ./11-setup-servers.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 _mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
 
 test_env_written_mode_600_without_password_in_log() { _setup12
@@ -69,9 +69,9 @@ test_env_written_mode_600_without_password_in_log() { _setup12
   assert_contains "$(cat "$WORKDIR/tsrv/repo/src/.env")" "tgtSECRET-2"
   assert_not_contains "$(cat "$WORKDIR/srv/repo/src/.env")" "tgtSECRET-2"
   assert_not_contains "$out" "SECRET"
-  assert_not_contains "$(cat "$WORKDIR"/logs/12-setup-servers.sh.*.log)" "SECRET"
+  assert_not_contains "$(cat "$WORKDIR"/logs/11-setup-servers.sh.*.log)" "SECRET"
   assert_contains "$out" "OPENMRS_SOURCE_PASSWORD=***"; assert_contains "$out" "OPENMRS_TARGET_PASSWORD=***"
-  assert_contains "$out" "Next: 13-export.sh"
+  assert_contains "$out" "Next: 12-export.sh"
 }
 test_env_contains_order_number_prefix_and_facility() { _setup12
   _run12; assert_eq 0 $rc "$out"
@@ -121,13 +121,13 @@ test_ref_can_be_a_tag() { _setup12
 test_npm_ci_runs_docker_with_node_image() { _setup12
   mkdir -p "$WORKDIR/bin"; printf '#!/bin/sh\necho "$@" >> %s/docker.calls\n' "$WORKDIR" > "$WORKDIR/bin/docker"; chmod +x "$WORKDIR/bin/docker"
   rm -f "$WORKDIR/docker.calls"
-  out=$(PATH="$WORKDIR/bin:$PATH" MIGRATION_CONFIRM_INPUT="$WORKDIR/yes" MIGRATION_PROMPT_PW_FILE="$WORKDIR/pw" ./12-setup-servers.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  out=$(PATH="$WORKDIR/bin:$PATH" MIGRATION_CONFIRM_INPUT="$WORKDIR/yes" MIGRATION_PROMPT_PW_FILE="$WORKDIR/pw" ./11-setup-servers.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_eq 2 "$(grep -c "run --rm --user $(id -u):$(id -g) -e HOME=/tmp -v $WORKDIR/.*repo:/app -w /app mysql:5.6 npm ci" "$WORKDIR/docker.calls")"
   assert_contains "$out" 'run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v '   # printed command; ids expand on the server
 }
 test_skip_npm_ci_refused_in_settings() { _setup12
   echo "SKIP_NPM_CI=true" >> "$WORKDIR/l.env"
-  out=$(MIGRATION_CONFIRM_INPUT="$WORKDIR/yes" MIGRATION_PROMPT_PW_FILE="$WORKDIR/pw" ./12-setup-servers.sh "$WORKDIR/l.env" 2>&1); assert_eq 2 $? "$out"
+  out=$(MIGRATION_CONFIRM_INPUT="$WORKDIR/yes" MIGRATION_PROMPT_PW_FILE="$WORKDIR/pw" ./11-setup-servers.sh "$WORKDIR/l.env" 2>&1); assert_eq 2 $? "$out"
 }
 test_password_with_special_characters() { _setup12
   printf "a'b\"c #d \$e\ntgt\n" > "$WORKDIR/pw"

@@ -1,4 +1,4 @@
-# Tests for 17-import-patients-and-relationships and 18-copy-files (HAI-1309). Fake docker for the node runs (private
+# Tests for 16-import-patients-and-relationships and 17-copy-files (HAI-1309). Fake docker for the node runs (private
 # tmux server); real python3 with the real tools/*.py for the file copy.
 
 _have_tmux() { command -v tmux >/dev/null 2>&1; }
@@ -39,8 +39,8 @@ FAKE
   export TMUX_TMPDIR="$WORKDIR" MIGRATION_PROGRESS_SECONDS=1   # the wait checks every second
   trap '_cleanup17' EXIT
 }
-_run17() { out=$(printf '%s' "$1" | ./17-import-patients-and-relationships.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
-_run18() { out=$(printf '%s' "$1" | ./18-copy-files.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
+_run17() { out=$(printf '%s' "$1" | ./16-import-patients-and-relationships.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
+_run18() { out=$(printf '%s' "$1" | ./17-copy-files.sh "$WORKDIR/l.env" 2>&1); rc=$?; }
 _wait17() { local i; for i in $(seq 1 100); do tmux_running tgt import-patients || return 0; sleep 0.2; done; echo "session did not end"; exit 1; }
 
 test_failure_classes_extracted() { _skip_no_tmux && return 0; _setup17
@@ -62,7 +62,7 @@ test_import_patients_running_waits_with_progress_then_summary() { _skip_no_tmux 
   assert_contains "$out" "successful: 2"; assert_contains "$out" "failed: 1"; assert_contains "$out" "left: 7"
   assert_contains "$out" "Nothing started. Waiting for it to end"
   assert_contains "$out" "... patient pass 1: 3 of 10 processed (2 successful, 1 failed), 3.00 patients/s after"
-  assert_contains "$out" "The patient import has finished"; assert_contains "$out" "Next: 18-copy-files.sh"
+  assert_contains "$out" "The patient import has finished"; assert_contains "$out" "Next: 17-copy-files.sh"
   [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
 }
 test_import_patients_refuses_while_import_users_runs() { _skip_no_tmux && return 0; _setup17
@@ -73,7 +73,7 @@ test_import_patients_refuses_while_import_users_runs() { _skip_no_tmux && return
 test_import_patients_refuses_while_providers_wait() { _skip_no_tmux && return 0; _setup17
   mkdir -p "$WORKDIR/tsrv/exports"; echo {} > "$WORKDIR/tsrv/exports/v1_provider.json"
   _run17 $'y\n'; assert_eq 1 $rc "$out"
-  assert_contains "$out" "1 provider file(s) are still waiting"; assert_contains "$out" "Run 15-import-users-and-providers.sh"
+  assert_contains "$out" "1 provider file(s) are still waiting"; assert_contains "$out" "Run 14-import-users-and-providers.sh"
   assert_not_contains "$out" "Proceed?"; [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
 }
 test_import_patients_asks_when_providers_failed() { _skip_no_tmux && return 0; _setup17
@@ -102,13 +102,13 @@ test_import_patients_runs_chain_then_finishes() { _skip_no_tmux && return 0; _se
   assert_eq 1 "$(testdb.sh sql tgt_db 'select @@global.innodb_flush_log_at_trx_commit')"
   assert_contains "$out" "innodb_flush_log_at_trx_commit is now: 1"
   assert_contains "$out" "1 DrugOrder.quantity"
-  assert_contains "$out" "Next: 18-copy-files.sh"
+  assert_contains "$out" "Next: 17-copy-files.sh"
 }
-# Finished with nothing left in exports/failed: says it is done and names step 18, without asking.
+# Finished with nothing left in exports/failed: says it is done and names step 17, without asking.
 test_import_patients_finished_without_failures_is_done() { _skip_no_tmux && return 0; _setup17
   touch "$WORKDIR/tsrv/logs/import-patients.done"; echo "[t] INFO: Starting import of 3 patient files" > "$WORKDIR/tsrv/logs/import-patients-console.log"
   _run17 ""; assert_eq 0 $rc "$out"
-  assert_contains "$out" "All patient files are imported"; assert_contains "$out" "Next: 18-copy-files.sh"
+  assert_contains "$out" "All patient files are imported"; assert_contains "$out" "Next: 17-copy-files.sh"
   assert_not_contains "$out" "Proceed?"
   [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
 }
@@ -120,7 +120,7 @@ test_import_patients_finished_with_failures_asks() { _skip_no_tmux && return 0; 
   _run17 $'n\n'; assert_eq 0 $rc "$out"
   assert_contains "$out" "2 patient file(s) still failed after both patient passes"
   assert_contains "$out" "retries the 2 failed patient file(s)"
-  assert_contains "$out" "Next: 18-copy-files.sh"
+  assert_contains "$out" "Next: 17-copy-files.sh"
   [ -e "$WORKDIR/tsrv/logs/import-patients.done" ] || { echo "marker removed"; exit 1; }
   [ ! -e "$WORKDIR/docker.calls" ] || { echo "started"; exit 1; }
 }
@@ -146,7 +146,7 @@ test_copy_files_merges_into_same_named_dir() { _setup17
   [ ! -e "$WORKDIR/tdata/2024" ] || { echo "extracted into the parent"; exit 1; }
   assert_contains "$out" "complex_obs: source 2 files, target 3 files"
   assert_contains "$out" "storage: source 1 files, target 1 files"
-  assert_contains "$out" "conflicts: 0"; assert_contains "$out" "Next: 19-verify.sh"
+  assert_contains "$out" "conflicts: 0"; assert_contains "$out" "Next: 18-verify.sh"
   marker_done copy-files || { echo "no copy-files marker"; exit 1; }
   assert_contains "$out" "create_archive.py --source-dir $WORKDIR/sdata/complex_obs --output $WORKDIR/srv/files-complex_obs.zip"
   assert_contains "$out" "merge_extract.py --zip $WORKDIR/tsrv/files-complex_obs.zip --dest-dir $WORKDIR/tdata/complex_obs --conflict-log $WORKDIR/tsrv/logs/conflicts-complex_obs.csv"
@@ -188,7 +188,7 @@ test_import_patients_decline_restart_changes_nothing() { _skip_no_tmux && return
   [ -z "$(ls "$WORKDIR"/tsrv/logs/import-patients-console.2*.log 2>/dev/null)" ] || { echo "rotated"; exit 1; }
   assert_not_contains "$(tmux ls 2>&1 || true)" "import-patients:"
   touch "$WORKDIR/tsrv/logs/import-patients.done"
-  _run17 $'n\n'; assert_eq 0 $rc "$out"; assert_contains "$out" "Next: 18-copy-files.sh"
+  _run17 $'n\n'; assert_eq 0 $rc "$out"; assert_contains "$out" "Next: 17-copy-files.sh"
   [ -e "$WORKDIR/tsrv/logs/import-patients.done" ] || { echo "marker removed"; exit 1; }
 }
 test_import_patients_ended_early_offers_restart() { _skip_no_tmux && return 0; _setup17
@@ -198,7 +198,7 @@ test_import_patients_ended_early_offers_restart() { _skip_no_tmux && return 0; _
   assert_eq "docker: failed to start" "$(cat "$WORKDIR"/tsrv/logs/import-patients-console.2*.log)"
   assert_contains "$out" "tmux session 'import-patients'"
 }
-# I3: 17 does not start while the verification runs.
+# I3: 16 does not start while the verification runs.
 test_import_patients_refuses_while_verify_runs() { _skip_no_tmux && return 0; _setup17
   tmux new-session -d -s verify "sleep 30"
   _run17 $'y\n'; assert_eq 1 $rc "$out"; assert_contains "$out" "'verify'"; assert_not_contains "$out" "Proceed?"

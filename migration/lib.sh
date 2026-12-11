@@ -65,7 +65,7 @@ load_settings() {
   exec > >(tee -a "$WORKDIR/logs/${_SCRIPT_NAME}.$(date +%Y%m%d-%H%M%S).log") 2>&1
 }
 
-# PIH's Unknown Provider: the same uuid on every server. 09 always maps it to itself, so 02 does not count it.
+# PIH's Unknown Provider: the same uuid on every server. 08 always maps it to itself, so 02 does not count it.
 UNKNOWN_PROVIDER_UUID='f9badd80-ab76-11e2-9e96-0800200c9a66'
 
 # ssh options for every connection: a keepalive every 30 s keeps long silent commands (index rebuild, big streams)
@@ -423,8 +423,8 @@ run_with_progress() {
   return "$rc"
 }
 
-# Markers on the laptop for steps that run alongside others and that a later step must wait for (07 target backup
-# before 15, 18 file copy before 19): $WORKDIR/<name>.done. The first line names the target, site and mode, so a
+# Markers on the laptop for steps that run alongside others and that a later step must wait for (06 target backup
+# before 14, 17 file copy before 18, 21 source backup before 22): $WORKDIR/<name>.done. The first line names the target, site and mode, so a
 # marker left by another migration or a test run in the same WORKDIR does not count.
 _marker_header() { printf '# target=%s db=%s source=%s mode=%s' "${TARGET_HOST:-}" "${TARGET_DB:-}" "${SOURCE_NAME:-}" "${MIGRATION_MODE:-}"; }
 clear_marker() { rm -f "$WORKDIR/$1.done"; }

@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Step 09: build the user and provider mappings (HAI-1304) for the importer.
-#   09-build-user-mappings.sh [settings-file]
+# Step 08: build the user and provider mappings (HAI-1304) for the importer.
+#   08-build-user-mappings.sh [settings-file]
 # One target mysql session receives, through the laptop, temporary tables with the source users and
 # providers (uuid, username, email, retired and retire reason only: no password hashes cross) and runs the
 # matching queries; the laptop only splits what the target prints into the files in $WORKDIR/mappings/.
 # Only temporary tables are created (they vanish with the session), so nothing is confirmed or changed.
-# Retired state: a source user retired by 03 ('Migrating from <SOURCE_NAME>') and a target user retired by 06
+# Retired state: a source user retired by 03 ('Migrating from <SOURCE_NAME>') and a target user retired by 05
 # ('Temp - migrating data') count as not retired.
 # Manual decisions (conflicts, unmatched users) go in user_mappings.manual.csv / provider_mappings.manual.csv in
-# $WORKDIR/mappings/ (same line format as the importer files). 09 never writes them; it merges them into the generated
+# $WORKDIR/mappings/ (same line format as the importer files). 08 never writes them; it merges them into the generated
 # files on every run, a manual line replacing any generated line for the same source uuid.
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 load_settings "${1:-}"
-step_header 09 "user and provider mappings"
+step_header 08 "user and provider mappings"
 require_settings SOURCE_MYSQL_CONTAINER SOURCE_DB TARGET_MYSQL_CONTAINER TARGET_DB SOURCE_NAME
 
 map_dir="$WORKDIR/mappings"
@@ -128,7 +128,7 @@ for kind in user provider; do
 done
 echo "Files in $map_dir: user_mappings.csv provider_mappings.csv (+ UnknownProvider line), review-email-conflicts.csv, fyi-retired-differs.csv, unmatched-users.csv"
 echo "Read review-email-conflicts.csv (nothing is mapped for those) and fyi-retired-differs.csv; unmatched users are created by the import."
-echo "fyi-retired-differs.csv rows active on the source and retired on the target: 16 gives those target accounts the source password and 21 un-retires them (HAI-1321)."
-echo "Put your own decisions in user_mappings.manual.csv / provider_mappings.manual.csv (never edit the generated files: every run of 09 rewrites them)."
+echo "fyi-retired-differs.csv rows active on the source and retired on the target: 15 gives those target accounts the source password and 20 un-retires them (HAI-1321)."
+echo "Put your own decisions in user_mappings.manual.csv / provider_mappings.manual.csv (never edit the generated files: every run of 08 rewrites them)."
 
-next_step "10-build-concept-name-mappings.sh" "run this on the day after steps 03 and 06 (so the lists are current); for a 2nd or later site the earlier import is already in, so its users match too; read the review lists"
+next_step "09-build-concept-name-mappings.sh" "run this on the day after steps 03 and 05 (so the lists are current); for a 2nd or later site the earlier import is already in, so its users match too; read the review lists"

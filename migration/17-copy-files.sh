@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Step 18: copy the data folders (COPY_DIRS) from the source to the target server (HAI-1309).
-#   18-copy-files.sh [settings-file]
+# Step 17: copy the data folders (COPY_DIRS) from the source to the target server (HAI-1309).
+#   17-copy-files.sh [settings-file]
 # Per folder that exists in SOURCE_DATA_DIR: zips it on the source (tools/create_archive.py, into
 # <SOURCE_SERVER_DIR>; this only writes a zip, it does not touch the database or services, so it is allowed in test
 # mode), streams the zip through this machine to <TARGET_SERVER_DIR>, merges it into the same-named folder in
 # TARGET_DATA_DIR with tools/merge_extract.py (existing files are kept, conflicts go to
 # <TARGET_SERVER_DIR>/logs/conflicts-<folder>.csv) and sets the owner TARGET_FILE_OWNER. Prints the file counts
-# on both sides and the number of conflicts. When every folder is done, writes $WORKDIR/copy-files.done: 19 does not
+# on both sides and the number of conflicts. When every folder is done, writes $WORKDIR/copy-files.done: 18 does not
 # start without it (verifyComplexObs needs the files).
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck disable=SC1091
 source "$here/lib.sh"
 load_settings "${1:-}"
-step_header 18 "copy data folders to the target server"
+step_header 17 "copy data folders to the target server"
 require_settings SOURCE_SERVER_DIR TARGET_SERVER_DIR SOURCE_DATA_DIR TARGET_DATA_DIR COPY_DIRS TARGET_FILE_OWNER
 clear_marker copy-files
 
@@ -60,6 +60,7 @@ for d in $COPY_DIRS; do
 done
 write_marker copy-files
 echo
-echo "Wrote $WORKDIR/copy-files.done (19 waits for it)."
+echo "Wrote $WORKDIR/copy-files.done (18 waits for it)."
+echo "The source is no longer read: 21-backup-source.sh can run now in another terminal, alongside 18 to 20."
 
-next_step "19-verify.sh" "file counts per folder above (the target may hold more than the source: it keeps its own files) and the conflicts"
+next_step "18-verify.sh" "file counts per folder above (the target may hold more than the source: it keeps its own files) and the conflicts"
