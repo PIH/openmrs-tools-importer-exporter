@@ -15,14 +15,14 @@ It writes the result to `<uuid>_patient.json` with 4-space indentation and skips
 
 ## What the logs showed
 
-| Run | Patients | Throughput |
-|---|---|---|
-| 2026-08-28 (latest) | 14,521 in 5.4 min | **45 patients/s** |
-| CANGE runs, 2026-04 to 2026-05 | 13,112 each | 22–27 patients/s |
-| Earlier, smaller datasets | 750–1,700 | 12–38 patients/s |
+| Run | Throughput |
+|---|---|
+| 2026-08-28 (latest) | **45 patients/s** |
+| CANGE runs, 2026-04 to 2026-05 | 22–27 patients/s |
+| Earlier, smaller datasets | 12–38 patients/s |
 
 - **Batches are very even.** In the latest run a batch of 20 took 0.42 s at the median, 0.55 s at p90 and 1.25 s at
-  most. The 10 slowest batches add up to only 8 s of 323 s, so waiting on the slowest patient isn't a real cost
+  most. The 10 slowest batches add up to under 3% of the run, so waiting on the slowest patient isn't a real cost
   here (unlike the import).
 - **There are no retries or partial failures.** Errors show up only as whole failed runs (60, 417 or 1,498 errors in
   a row), which look like connectivity or authentication problems.
@@ -102,15 +102,15 @@ Sample of 3,000 patients (fixed random sample), `tools/export-bench.sh`:
 
 Concurrency 10, 20, 40 and 80 all ran at ~70 patients/s: the source server is now the bottleneck.
 
-Full SSPE export (54,268 patients):
+Full SSPE export:
 
 | | Before | After |
 |---|---|---|
-| Time | 18 min 2 s (50.2 patients/s) | 12 min 11 s (74.2 patients/s) |
-| Patients exported | 54,266 (2 failed: drug order recursion) | 54,268 |
+| Throughput | 50.2 patients/s | 74.2 patients/s (a third less time) |
+| Patients exported | all but 2 (drug order recursion) | all |
 | Size | 8.4 GB | 4.1 GB |
 
-All 54,266 patients exported by both runs were identical after parsing.
+All patients exported by both runs were identical after parsing.
 
 The drug order recursion fix, which let the last 2 patients export, was measured as part of this work but is in a
 separate PR with the other order fixes (HAI-1284), so the performance changes stay separate from data fixes.

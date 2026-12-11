@@ -17,16 +17,15 @@ For each `*_patient.json` file, `importPatients.js` / `services/importerService.
 
 ## What the logs showed
 
-Latest full run (2026-08-28, 14,521 patients, batch size 30):
+Latest full run (2026-08-28, batch size 30):
 
 | Metric | Value |
 |---|---|
-| Wall time / throughput | 6,841 s → **2.12 patients/s** (485 batches, ~14 s each) |
-| Patient import attempts | **24,154** for 14,521 patients (9,633 retries, ~66%) |
-| Patients needing 1 / 2 / 3 / 4 attempts | 5,296 / 8,819 / 404 / 2 |
-| Visit POST failures | 8,896 × `TransientPropertyValueException … org.openmrs.Visit.patient -> org.openmrs.Patient` |
-| Encounter POST failures | 737 × `ConstraintViolationException: could not execute statement` |
-| Objects created | ~91k encounters, 43k visits, 9.7k enrollments, 6.5k orders, 1.6k states |
+| Throughput | **2.12 patients/s** (~14 s per batch) |
+| Patient import attempts | **~1.66 per patient** (~66% retries) |
+| Patients needing 1 / 2 / 3 / 4 attempts | 36% / 61% / 3% / under 0.1% |
+| Visit POST failures | one per retry: `TransientPropertyValueException … org.openmrs.Visit.patient -> org.openmrs.Patient` |
+| Encounter POST failures | occasional: `ConstraintViolationException: could not execute statement` |
 | Files moved to `failed/` | 20 (15 duplicate identifiers) |
 | Batch time trend | Flat at 11–13 s/batch across the run (first decile ~33 s warmup), so no degradation as the DB grows |
 
@@ -34,7 +33,7 @@ Key observations:
 
 - **Every** retry failed on the patient's **first** visit, before any visit was saved.
 - On retry, the existence GET **never** found the patient ("Resource already exists" for a patient: 0 times), and
-  the patient POST ran and succeeded again (24,138 patient creations for 14,521 patients). So the first patient POST
+  the patient POST ran and succeeded again (about 1.66 patient creations per patient). So the first patient POST
   returns 201, but the patient is not in the DB when the visit is posted, and is still missing 2+ seconds later on
   retry. This is not a commit-visibility lag: the patient save appears to be rolled back or otherwise lost.
   This is a data-integrity concern as well as a performance one.
@@ -167,21 +166,21 @@ Resumed runs work: importing the sample twice took 3.4 s the second time, with n
 
 ### Full SSPE import (2026-11-17)
 
-All 54,268 SSPE patients into `zl-central-import-test`, with every change above (test-only mappings,
-concurrency 30): **2 h 9 min (7.0 patients/s, steady throughout)**, 8.58 million rows created. 54,134 imported
-and 134 failed (0.25%); there were no retries at all, so no disappearing patients.
+All SSPE patients into `zl-central-import-test`, with every change above (test-only mappings,
+concurrency 30): **7.0 patients/s, steady throughout**. 0.25% of patients
+failed; there were no retries at all, so no disappearing patients.
 
-| Failures | Step | Cause (from exception classes and messages, no data) |
+| Share of failures | Step | Cause (from exception classes and messages, no data) |
 |---|---|---|
-| 56 | medication dispense | `TransientObjectException`: refers to a `DrugOrder` that isn't on the target |
-| 29 | encounter | `TransientObjectException`: an obs refers to a `ConceptName` that isn't on the target (more concept name mappings needed) |
-| 31 | drug order, test order, visit | HTTP 400 validation errors; no reason logged by the importer or the server |
-| 16 | drug order, test order | `AmbiguousOrderException` |
-| 2 | drug order | `MissingRequiredPropertyException: Previous Order is required for a revised order` (REVISE orders whose previous order wasn't in the export, so the exporter dropped the reference) |
+| 42% | medication dispense | `TransientObjectException`: refers to a `DrugOrder` that isn't on the target |
+| 22% | encounter | `TransientObjectException`: an obs refers to a `ConceptName` that isn't on the target (more concept name mappings needed) |
+| 23% | drug order, test order, visit | HTTP 400 validation errors; no reason logged by the importer or the server |
+| 12% | drug order, test order | `AmbiguousOrderException` |
+| 1% | drug order | `MissingRequiredPropertyException: Previous Order is required for a revised order` (REVISE orders whose previous order wasn't in the export, so the exporter dropped the reference) |
 
-Verification (`verifyPatients.js`, 15 min): 51,320 verified, 2,814 failed. The differing key paths (no
-values): `testOrders[].accessionNumber` missing on the target (2,678 patients), `testOrders[].dateStopped` set on
-the target but not in the file (141) or different (9), and about 10 others (`patient.dateCreated`, address
+Verification (`verifyPatients.js`, 15 min): about 5% failed. The differing key paths (no
+values): `testOrders[].accessionNumber` missing on the target (95% of the failures), `testOrders[].dateStopped` set on
+the target but not in the file (5%) or different (under 1%), and about 10 others (`patient.dateCreated`, address
 `preferred`, an obs location, one encounter's visit). So test orders lose their accession number on import,
 and the target stops some test orders itself.
 
@@ -224,7 +223,7 @@ timings are closer to what production can do than the "default settings" estimat
   - delete the `search.indexVersion` global property and restart. Core rebuilds the index at startup when that
     property doesn't match its version. This is the method used when restoring production databases locally.
 - Rebuild time: **about 12 minutes** (727 s for the synchronous REST call) on the local copy of ZL Central after
-  the full SSPE test import: 654,974 patients and a 592 MB index. Measured on a developer machine, so production
+  the full SSPE test import (a 592 MB index). Measured on a developer machine, so production
   may differ. Patient search is incomplete until the rebuild finishes.
 
 **Also:**
