@@ -60,7 +60,7 @@ fi
 # have automatic generation on for the facility, and not hand out a number already in use. pihcore turns the
 # option on at startup once the generator is seeded (HAI-1248), except where allowUnseededIdentifierGenerators is set
 # (e.g. a local test server). The generator hands out the prefix and 6 digits, so only those numbers can clash
-# (HAI-1333: hand-typed numbers of other lengths, e.g. HSN0058976, are different numbers). Read-only: only warns.
+# (HAI-1333: hand-typed numbers of other lengths, e.g. ABC0012345, are different numbers). Read-only: only warns.
 in_next() { # N: identifiers in use among the next N numbers the generator hands out
   printf '(select count(*) from patient_identifier i where i.identifier_type = o.identifier_type and i.voided = 0 and i.identifier regexp concat(%s, %s) and cast(substring(i.identifier, char_length(s.prefix) + 1) as unsigned) between s.next_sequence_value and s.next_sequence_value + %s)' \
     "'^'" "concat(s.prefix, '[0-9]{6}\$')" "$(( $1 - 1 ))"
