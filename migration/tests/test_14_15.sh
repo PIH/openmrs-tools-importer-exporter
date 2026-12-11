@@ -231,7 +231,7 @@ test_hash_copy_updates_imported_users_only() { _seed16
   assert_eq "HASHSEED-1/SALT-1" "$(_pwof "$(_h 1 11)")"
   assert_eq "HASHSEED-2/SALT-2" "$(_pwof "$(_h 1 12)")"
   assert_eq "RANDOM-5/SALT-5" "$(_pwof "$(_h 1 15)")"   # no hash on source: unchanged
-  assert_contains "$out" "<hashes streamed from source>"
+  assert_contains "$out" "<hashes, secret questions and authenticator-app secrets streamed from source>"
   assert_contains "$out" "Next:"
 }
 test_hash_copy_skips_mapped_users() { _seed16
@@ -313,12 +313,65 @@ test_hash_copy_copies_secret_question_and_second_factor() { _seed16_mapped
   assert_eq "Q-FAY/ANSWERHASH-7" "$(_sqof "$(_h 1 27)")"; assert_eq "totp" "$(_tfaof "$(_h 1 27)")"
   assert_eq "NULL/NULL" "$(_sqof "$(_h 1 28)")"; assert_eq "NONE" "$(_tfaof "$(_h 1 28)")"
   assert_contains "$out" "Secret questions (HAI-1334): 2 imported and 2 mapped accounts"
-  assert_contains "$out" "second factor 'secret' added for 1 imported and 1 mapped accounts"
+  assert_contains "$out" "Second factor added for 1 imported and 1 mapped accounts"
   assert_not_contains "$out" "Q-"; assert_not_contains "$out" "ANSWERHASH"
   assert_eq 0 "$(grep -rl "Q-ANN\|ANSWERHASH" "$WORKDIR" 2>/dev/null | wc -l | tr -d ' ')"
   _run16 $'y\n'; assert_eq 0 $rc "$out"   # re-run: the property is not added twice
-  assert_contains "$out" "second factor 'secret' added for 0 imported and 0 mapped accounts"
+  assert_contains "$out" "Second factor added for 0 imported and 0 mapped accounts"
   rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
+}
+# HAI-1335: authenticator-app secrets, copied only when the encryption lines match on both servers.
+_keys16() { # same|differ|none
+  local t="$WORKDIR/openmrs-runtime.properties" sp="$WORKDIR/src-runtime.properties"
+  case "$1" in
+    same) printf 'a=b\nencryption.vector=VVV\nencryption.key=KKK\n' > "$sp"; printf 'encryption.key=KKK\nx=y\nencryption.vector=VVV\n' > "$t" ;;
+    differ) printf 'encryption.key=KKK\n' > "$sp"; printf 'encryption.key=OTHER\n' > "$t" ;;
+    none) printf 'a=b\n' > "$sp"; printf 'x=y\n' > "$t" ;;
+  esac
+  echo "SOURCE_RUNTIME_PROPERTIES=$sp" >> "$WORKDIR/l.env"
+}
+_totp16() { testdb.sh sql "$1" "replace into user_property (user_id, property, property_value) select user_id, 'authentication.totp.secret', '$3' from users where uuid = '$2'"; }
+_totpof() { testdb.sh sql tgt_db "select ifnull(max(property_value),'NONE') from user_property p join users u on u.user_id = p.user_id where u.uuid='$1' and p.property = 'authentication.totp.secret'"; }
+test_hash_copy_copies_totp_when_keys_match() { _seed16_mapped; _keys16 same
+  _tfa16 src_db "$(_h 1 11)" "totp"; _totp16 src_db "$(_h 1 11)" "ENC-ANN"                                   # imported, app
+  _secret16 src_db "$(_h 1 12)" "Q-DAN" "ANSWERHASH-2"; _tfa16 src_db "$(_h 1 12)" "totp, secret"; _totp16 src_db "$(_h 1 12)" "ENC-DAN"
+  _tfa16 src_db "$(_h 1 15)" "secret"; _totp16 src_db "$(_h 1 15)" "ENC-STALE"                                # nopw: no hash, skipped
+  _tfa16 src_db "$(_h 1 16)" "totp"; _totp16 src_db "$(_h 1 16)" "ENC-EVE"                                   # mapped, retired on target
+  _tfa16 src_db "$(_h 1 17)" "totp"; _totp16 src_db "$(_h 1 17)" "ENC-FAY"; _tfa16 tgt_db "$(_h 1 27)" "secret"  # target has its own
+  _tfa16 src_db "$(_h 1 18)" "totp"; _totp16 src_db "$(_h 1 18)" "ENC-GUS"                                   # active on both: untouched
+  _run16 $'y\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "Authenticator-app secrets: copied, encryption.key/encryption.vector are the same on both servers"
+  assert_eq "ENC-ANN" "$(_totpof "$(_h 1 11)")"; assert_eq "totp" "$(_tfaof "$(_h 1 11)")"
+  assert_eq "ENC-DAN" "$(_totpof "$(_h 1 12)")"; assert_eq "totp,secret" "$(_tfaof "$(_h 1 12)")"
+  assert_eq "NONE" "$(_totpof "$(_h 1 15)")"; assert_eq "NONE" "$(_tfaof "$(_h 1 15)")"
+  assert_eq "ENC-EVE" "$(_totpof "$(_h 1 26)")"; assert_eq "totp" "$(_tfaof "$(_h 1 26)")"
+  assert_eq "NONE" "$(_totpof "$(_h 1 27)")"; assert_eq "secret" "$(_tfaof "$(_h 1 27)")"
+  assert_eq "NONE" "$(_totpof "$(_h 1 28)")"; assert_eq "NONE" "$(_tfaof "$(_h 1 28)")"
+  assert_contains "$out" "Authenticator-app secrets (HAI-1335): 2 imported and 1 mapped accounts"
+  assert_contains "$out" "Second factor added for 2 imported and 1 mapped accounts"
+  assert_not_contains "$out" "ENC-"; assert_not_contains "$out" "KKK"; assert_not_contains "$out" "VVV"
+  assert_eq 0 "$(grep -rl "ENC-" "$WORKDIR" 2>/dev/null | wc -l | tr -d ' ')"
+  _run16 $'y\n'; assert_eq 0 $rc "$out"   # re-run: same values, nothing added
+  assert_contains "$out" "Second factor added for 0 imported and 0 mapped accounts"; assert_eq "ENC-ANN" "$(_totpof "$(_h 1 11)")"
+  rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
+}
+test_hash_copy_secret_only_when_source_uses_totp() { _seed16; _keys16 same
+  _secret16 src_db "$(_h 1 11)" "Q-ANN" "ANSWERHASH-1"; _tfa16 src_db "$(_h 1 11)" "secret"; _totp16 src_db "$(_h 1 11)" "ENC-OLD"
+  _run16 $'y\n'; assert_eq 0 $rc "$out"
+  assert_eq "NONE" "$(_totpof "$(_h 1 11)")"; assert_eq "secret" "$(_tfaof "$(_h 1 11)")"
+}
+test_hash_copy_skips_totp_when_keys_differ() { _seed16; _keys16 differ
+  _secret16 src_db "$(_h 1 12)" "Q-DAN" "ANSWERHASH-2"; _tfa16 src_db "$(_h 1 12)" "totp,secret"; _totp16 src_db "$(_h 1 12)" "ENC-DAN"
+  _tfa16 src_db "$(_h 1 11)" "totp"; _totp16 src_db "$(_h 1 11)" "ENC-ANN"
+  _run16 $'y\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "NOT copied, encryption.key/encryption.vector differ"; assert_not_contains "$out" "KKK"; assert_not_contains "$out" "OTHER"
+  assert_eq "NONE" "$(_totpof "$(_h 1 11)")"; assert_eq "NONE" "$(_tfaof "$(_h 1 11)")"
+  assert_eq "NONE" "$(_totpof "$(_h 1 12)")"; assert_eq "secret" "$(_tfaof "$(_h 1 12)")"   # the secret question still counts
+}
+test_hash_copy_copies_totp_when_neither_sets_a_key() { _seed16; _keys16 none   # both use OpenMRS's default key (TASKS-680)
+  _tfa16 src_db "$(_h 1 11)" "totp"; _totp16 src_db "$(_h 1 11)" "ENC-ANN"
+  _run16 $'y\n'; assert_eq 0 $rc "$out"
+  assert_contains "$out" "Authenticator-app secrets: copied"; assert_eq "ENC-ANN" "$(_totpof "$(_h 1 11)")"
 }
 test_hash_copy_without_fyi_file_copies_imported_only() { _seed16; rm -f "$WORKDIR/mappings/fyi-retired-differs.csv"
   _run16 $'y\n'; assert_eq 0 $rc "$out"
