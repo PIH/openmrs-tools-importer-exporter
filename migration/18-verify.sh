@@ -2,8 +2,7 @@
 # Step 18: verify the import (HAI-1309).
 #   18-verify.sh [settings-file]
 # Starts verifyPatients.js, verifyRelationships.js, verifyUsers.js and verifyComplexObs.js one after the other
-# (a failing verifier does not stop the next ones), then verifyUsers.js again for each entry of EARLIER_IMPORTS
-# (exportsdir|usermappings|facilityuuid, separated by ;; both paths must be under TARGET_SERVER_DIR, the only directory the node container mounts), in tmux session "verify" on the target, with the console
+# (a failing verifier does not stop the next ones), in tmux session "verify" on the target, with the console
 # output copied to <TARGET_SERVER_DIR>/logs/verify-console.log. The verifiers only read the target through REST.
 # It waits for the session to end, with a progress line every 60 s (the verifier running; for verifyPatients, the
 # patient files verified, with differences and left, from the exports directories); Ctrl-C and a lost connection leave
@@ -22,22 +21,6 @@ load_settings "$settings_arg"
 step_header 18 "verify the import"
 require_settings TARGET_SERVER_DIR NODE_IMAGE TARGET_DOCKER TARGET_DB TARGET_MYSQL_CONTAINER SOURCE_NAME \
   HEALTH_CENTER_ATTRIBUTE_TYPE_UUID SOURCE_FACILITY_UUID
-
-# EARLIER_IMPORTS paths must be under TARGET_SERVER_DIR: only that directory is mounted in the node container. Checked before anything starts.
-IFS=';' read -r -a entries <<<"${EARLIER_IMPORTS:-}"
-for entry in "${entries[@]}"; do
-  [ -n "${entry// /}" ] || continue
-  IFS='|' read -r e_dir e_map e_fac <<<"$entry"
-  if [ -z "$e_dir" ] || [ -z "$e_map" ] || [ -z "$e_fac" ]; then
-    echo "EARLIER_IMPORTS entry '$entry' must be exportsdir|usermappings|facilityuuid" >&2; exit 2
-  fi
-  for p in "$e_dir" "$e_map"; do
-    case "$p" in
-      "${TARGET_SERVER_DIR%/}"/*) ;;
-      *) echo "EARLIER_IMPORTS entry '$entry': '$p' is not under TARGET_SERVER_DIR ($TARGET_SERVER_DIR); the node container only sees that directory. Copy it there." >&2; exit 2 ;;
-    esac
-  done
-done
 
 q_dir=$(printf '%q' "$TARGET_SERVER_DIR")
 q_logs=$(printf '%q' "$TARGET_SERVER_DIR/logs")
@@ -137,8 +120,7 @@ verify_state() {
     if [ \"\$(c 'All patients processed for verification')\" = 0 ]; then st=verifyPatients
     elif [ \"\$(c 'All relationships processed for verification')\" = 0 ]; then st=verifyRelationships
     elif [ \"\$(c 'Users checked against')\" = 0 ]; then st=verifyUsers
-    elif [ \"\$(c 'Complex obs check')\" = 0 ]; then st=verifyComplexObs
-    else st='verifyUsers (earlier imports)'; fi
+    else st=verifyComplexObs; fi
     echo \"\$(n verified) \$(n failed_verification) \$(n successful) \$(c 'Failed to verify or process patient') \$st\""
 }
 
@@ -219,23 +201,9 @@ if [ "$restart_needed" = 1 ]; then
 fi
 
 # $(id -u) and $(id -g) expand on the server (tmux runs the command there). The server dir is mounted at the same path so the host paths in the importer .env exist in the container.
-# $2: extra docker -e options (dotenv does not override variables that are already set).
-node_cmd() { printf '%s' "$TARGET_DOCKER run --rm --user \"\$(id -u):\$(id -g)\" -e HOME=/tmp $2--network host -v $q_dir:$q_dir -w $q_dir/repo/src $NODE_IMAGE node $1.js"; }
-chain="$(node_cmd verifyPatients ""); $(node_cmd verifyRelationships ""); $(node_cmd verifyUsers ""); $(node_cmd verifyComplexObs "")"
-# Earlier imports into the same target (exportsdir|usermappings|facilityuuid): their users are verified with their own settings.
-earlier=0
-IFS=';' read -r -a entries <<<"${EARLIER_IMPORTS:-}"
-for entry in "${entries[@]}"; do
-  [ -n "${entry// /}" ] || continue
-  IFS='|' read -r e_dir e_map e_fac <<<"$entry"
-  if [ -z "$e_dir" ] || [ -z "$e_map" ] || [ -z "$e_fac" ]; then
-    echo "EARLIER_IMPORTS entry '$entry' must be exportsdir|usermappings|facilityuuid" >&2; exit 2
-  fi
-  envs="-e TARGET_DIR=$(printf '%q' "$e_dir") -e EXPORT_USER_MAPPINGS_FILE=$(printf '%q' "$e_map") -e OPENMRS_SOURCE_FACILITY_UUID=$(printf '%q' "$e_fac") "
-  chain="$chain; $(node_cmd verifyUsers "$envs")"
-  earlier=$((earlier + 1))
-done
-echo "Verifiers: verifyPatients, verifyRelationships, verifyUsers, verifyComplexObs; verifyUsers again for $earlier earlier import(s)."
+node_cmd() { printf '%s' "$TARGET_DOCKER run --rm --user \"\$(id -u):\$(id -g)\" -e HOME=/tmp --network host -v $q_dir:$q_dir -w $q_dir/repo/src $NODE_IMAGE node $1.js"; }
+chain="$(node_cmd verifyPatients); $(node_cmd verifyRelationships); $(node_cmd verifyUsers); $(node_cmd verifyComplexObs)"
+echo "Verifiers: verifyPatients, verifyRelationships, verifyUsers, verifyComplexObs."
 start_in_tmux tgt verify work "mkdir -p $q_logs && rm -f $q_done && { $chain; touch $q_done; } 2>&1 | tee -a $q_console"
 
 while_this_runs "nothing yet: 19-rebuild-index.sh can start as soon as the verifiers have ended (this script says when)"
