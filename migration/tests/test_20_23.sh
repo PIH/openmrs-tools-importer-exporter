@@ -84,7 +84,10 @@ test_shutdown_runs_compose_down_with_setting() { mkdir -p "$WORKDIR/stub" "$WORK
   _l22env MIGRATION_MODE=real SOURCE_COMPOSE_DIR="$WORKDIR/compose" "SOURCE_DOCKER=$WORKDIR/stub/mydocker"
   out=$(printf 'y\n' | ./22-shutdown-source.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
   assert_eq "compose down" "$(cat "$WORKDIR/dk.argv")"; assert_contains "$out" "[41]"; assert_contains "$out" "backup-az"; assert_contains "$out" "Next: 23-archive-and-clean.sh"
-  assert_contains "$out" "remove TestSource from PETL and do a zl-etl release"; assert_contains "$out" "HAI-1332"
+  assert_contains "$out" "remove TestSource from PETL and do a zl-etl release"; assert_contains "$out" "HAI-1337"
+  assert_contains "$out" "remove TestSource's datasource"; assert_contains "$out" "remove_old_server_data.sql"
+  assert_contains "$out" "only after the target's backup from 20"; assert_contains "$out" "no TestSource server"
+  assert_contains "$out" "Percona restore directory"
 }
 
 # 23 with separate server dirs: S = source ($WORKDIR/srv24), T = target ($WORKDIR/tsrv24); the laptop keeps $WORKDIR.
