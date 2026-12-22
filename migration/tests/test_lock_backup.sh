@@ -57,11 +57,11 @@ test_backup_target_runs_in_test_mode() { rm -f "$WORKDIR/tgt.backup" "$WORKDIR/b
   marker_done backup-target || { echo "no marker: $(cat "$WORKDIR/backup-target.done" 2>&1)"; exit 1; }
   assert_contains "$(head -n 1 "$WORKDIR/backup-target.done")" "source=TestSource mode=test"
 }
-test_backup_target_notes_full_mysqlbackup() { rm -f "$WORKDIR/tgt.backup" "$WORKDIR/backup-target.done"
+# The target gets a full backup: 06 does not suggest --percona-only.
+test_backup_target_full_mysqlbackup_without_note() { rm -f "$WORKDIR/tgt.backup" "$WORKDIR/backup-target.done"
   _lenv "TARGET_BACKUP_CMDS='echo mysqlbackup.sh >> \$WORKDIR/tgt.backup'"
-  out=$(printf 'y\n' | ./06-backup-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"; assert_contains "$out" "without --percona-only"
-  _lenv "TARGET_BACKUP_CMDS='echo mysqlbackup.sh --percona-only >> \$WORKDIR/tgt.backup'"
-  out=$(printf 'y\n' | ./06-backup-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"; assert_not_contains "$out" "without --percona-only"
+  out=$(printf 'y\n' | ./06-backup-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 0 $? "$out"
+  assert_not_contains "$out" "percona-only"; assert_contains "$out" "full backup"
 }
 test_backup_declined_stops() { rm -f "$WORKDIR/tgt.backup"; _lenv; echo old > "$WORKDIR/backup-target.done"
   out=$(printf 'n\n' | ./06-backup-target.sh "$WORKDIR/l.env" 2>&1); assert_eq 1 $?; [ ! -e "$WORKDIR/tgt.backup" ] || exit 1

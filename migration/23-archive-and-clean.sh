@@ -52,7 +52,8 @@ mkdir -p "$reports_dir"
 while read -r f n; do
   [ -n "$f" ] || continue
   if [ "$n" = - ]; then echo "  $tdir/$f: none"; continue; fi
-  run_on tgt "cat $q_tdir/$(printf '%q' "$f")" > "$reports_dir/$(basename "$f")"
+  # </dev/null: ssh reads stdin, which here is the rest of report_rows; without it only the first report is copied.
+  run_on tgt "cat $q_tdir/$(printf '%q' "$f")" </dev/null > "$reports_dir/$(basename "$f")"
   echo "  $reports_dir/$(basename "$f"): $n rows (from $tdir/$f)"
 done <<<"$report_rows"
 echo "The reports above are copied to $reports_dir on this machine (they hold patient identifiers)."
