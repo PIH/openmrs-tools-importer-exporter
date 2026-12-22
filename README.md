@@ -62,7 +62,8 @@ usual channels (not Jira).
   don't show in the visit views. One row per encounter: `patient`, `encounter`, `encounterType`, `encounterDatetime`,
   `reason` (`before start` or `after stop`), `visit`, `visitType`, `visitLocation`, `visitStart`, `visitStop`,
   `visitDateChanged` and `visitHasAdmission` (`yes` when the visit has an admission encounter: a hospital stay). The
-  input for putting them back in a visit on the target after the migration.
+  input for putting them back in a visit on the target after the migration, with
+  [`tools/fix-encounters-outside-visit`](tools/fix-encounters-outside-visit/README.md).
 - `visits-before-birthdate.csv` (import): the HAI-1311 patients, see below.
 - `verify-users.csv` (`verifyUsers.js`): the imported users that are missing on the target or whose
   `allowedVisitLocations` don't give them the source facility (or list a location twice, or one that isn't a visit
