@@ -91,7 +91,7 @@ Most steps run one after the other, but the long waits can overlap (HAI-1327). U
 | Phase | Lane 1: source and laptop | Lane 2: target |
 |---|---|---|
 | Lock | 03 lock source, 04 restart source | 05 lock target, switch indexing off, restart (after 04) |
-| Main wait | 08 to 11, 12 export (~30 min), 13 copy (~20 min) | 06 backup target (Percona only, about 60 minutes on ZL Central), 07 counts (~20 min) alongside it |
+| Main wait | 08 to 11, 12 export (~30 min), 13 copy (~20 min) | 06 backup target (full backup, about 45 minutes on ZL Central), 07 counts (~20 min) alongside it |
 | Join | 14 starts only when 13 is done and 06 has written `backup-target.done` | |
 | Import | 16 import patients (hours); 17 copy files alongside it | |
 | Check | 18 verify; 19 can start in another terminal as soon as 18 says the verifiers have ended | 21 backup source (runs on the source) as soon as 17 has finished |
@@ -132,7 +132,7 @@ Steps 00 to 02 can be run days earlier, and again on the day.
 - Check: the login page loads, and only those two users can still log in. (Keeping `ccIntegrationUser` open is still to be tested, see Open items.)
 - If the migration is called off after 05: remove the indexing line from the runtime properties again and restart the target (or run 19), and un-retire the users retired with `Temp - migrating data`.
 
-**06 `06-backup-target.sh`** Runs the target backup commands (`TARGET_BACKUP_CMDS`), each shown and confirmed. [12] A Percona backup is enough here: it is what a failed import is restored from, so the settings run `mysqlbackup.sh --percona-only` (mirebalais-puppet #516; without it, the script notes the extra mysqldump). When every command has run, it writes `WORKDIR/backup-target.done`; 14 does not start the import without it. The backup is the longest wait before the import (about 60 minutes on ZL Central with `--percona-only`, about 80 with the mysqldump): 07 to 13 can run in another terminal meanwhile (HAI-1327). None of them changes data in the target database. That matters, because the Percona part of the backup holds a global read lock for several minutes.
+**06 `06-backup-target.sh`** Runs the target backup commands (`TARGET_BACKUP_CMDS`), each shown and confirmed. [12] It is a full backup, a mysqldump and a Percona backup (`mysqlbackup.sh` as the nightly cron runs it): a failed import is restored from it. When every command has run, it writes `WORKDIR/backup-target.done`; 14 does not start the import without it. The backup is the longest wait before the import (about 45 minutes on ZL Central for the SSPE migration in December 2026, the Azure upload included): 07 to 13 can run in another terminal meanwhile (HAI-1327). None of them changes data in the target database. That matters, because the Percona part of the backup holds a global read lock for several minutes.
 - Check: the backup files are on the target and look the right size.
 
 **07 `07-save-counts.sh`** Read-only. Saves the "before" counts for 18 in `WORKDIR/counts/`: object counts of both databases (`tools/omrs_object_count.sql`) and per-table row counts of the target [26]. Existing files are kept (delete them to save new counts). Run it after 04 and 05, so both servers are locked and the counts hold until the import; it can run while 06 backs up the target. It takes about 20 minutes on ZL Central. 14 does not start the import without the counts.

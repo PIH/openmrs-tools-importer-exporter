@@ -117,6 +117,24 @@ test_clean_asks_about_site_reports_before_archive() { _seed24; _l24env
   [ -d "$T/exports" ] && [ -f "$T/logs/invalid-identifiers-TestSource.csv" ] || { echo "changed"; exit 1; }
   [ ! -e "$WORKDIR/7z.argv" ] || { echo "7z ran"; exit 1; }
 }
+# Over ssh every report is copied, not only the first: ssh reads stdin like the real one (the stub drains it), which
+# in the copy loop is the rest of the report list. A local target (bash -c) never showed this (SSPE, 2026-12-21).
+test_clean_copies_every_report_over_ssh() { _seed24
+  printf '#!/usr/bin/env bash\nwhile [ $# -gt 0 ]; do case "$1" in -o) shift 2 ;; -t|-n) shift ;; *) break ;; esac; done\nshift\nin=$(mktemp); cat > "$in"; bash -c "$*" < "$in"; rc=$?; rm -f "$in"; exit $rc\n' > "$WORKDIR/stub/ssh"
+  chmod +x "$WORKDIR/stub/ssh"; _l24env SOURCE_HOST=fake-source TARGET_HOST=fake-target
+  printf 'h\n1\n2\n' > "$T/logs/visits-before-birthdate-TestSource.csv"; printf 'h\n1\n' > "$S/logs/source-data-fixes-TestSource.csv"
+  local R="$WORKDIR/reports-for-site"; rm -rf "$R"
+  # The answers come on fd 3, not stdin: the ssh stub drains stdin, as real ssh does.
+  out=$(MIGRATION_CONFIRM_INPUT=/dev/fd/3 ./23-archive-and-clean.sh "$WORKDIR/l.env" </dev/null 3< <(printf 'y\nn\n') 2>&1); rc=$?
+  rm -f "$WORKDIR/stub/ssh"; assert_eq 1 $rc "$out"
+  assert_contains "$out" "$R/invalid-identifiers-TestSource.csv: 0 rows"
+  assert_contains "$out" "$R/visits-before-birthdate-TestSource.csv: 2 rows"
+  assert_contains "$out" "$R/source-data-fixes-TestSource.csv: 1 rows"
+  assert_contains "$out" "$R/source-data-review-TestSource.csv: 0 rows"
+  assert_contains "$out" "$R/encounters-outside-visit-TestSource.csv: 1 rows"
+  assert_eq "$(printf 'h\n1\n2')" "$(cat "$R/visits-before-birthdate-TestSource.csv")"
+  assert_eq "$(printf 'h\n1')" "$(cat "$R/source-data-fixes-TestSource.csv")"; assert_eq review "$(cat "$R/source-data-review-TestSource.csv")"
+}
 test_clean_archive_holds_exports_logs_source_logs_mappings() { _seed24; _l24env
   _run24 'y\ny\ny\nn\n'; assert_eq 1 $rc "$out"
   assert_contains "$out" "tar c -C $S/logs ."; assert_contains "$out" "tar x -C $T/source-logs"
