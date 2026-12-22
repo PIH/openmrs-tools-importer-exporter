@@ -36,10 +36,10 @@ from collections import Counter, defaultdict, OrderedDict
 REQUIRED_COLUMNS = ['patient', 'encounter', 'encounterDatetime', 'reason', 'visit', 'visitStart', 'visitStop',
                     'visitHasAdmission']
 
-# New visits get a uuid derived from the original visit's uuid and the day, so a re-run finds the visit it
-# created before instead of creating another. The namespace still names pihemr, where the script first lived (and
-# ran on ZL Central for HSN): changing it would change the uuids, and a re-run would no longer find those visits.
-NEW_VISIT_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, 'https://github.com/PIH/pihemr/tools/fix-encounters-outside-visit')
+# New visits get a uuid derived from the original visit's uuid and the day (uuid5 in this namespace), so a re-run
+# finds the visit it created before instead of creating another. Never change the namespace: the uuids would change,
+# and a re-run would no longer find the visits earlier runs created (HSN on ZL Central, 2026-12).
+NEW_VISIT_NAMESPACE = uuid.UUID('e628ee46-0d11-56cc-934e-ef98238a018a')
 
 ENCOUNTER_REP = 'custom:(uuid,encounterDatetime,voided,patient:(uuid),visit:(uuid))'
 VISIT_REP = 'custom:(uuid,startDatetime,stopDatetime,voided,patient:(uuid),visitType:(uuid),location:(uuid))'

@@ -81,6 +81,12 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(len({fix.new_visit_uuid('v1', d1), fix.new_visit_uuid('v1', d2),
                               fix.new_visit_uuid('v2', d1)}), 3)
 
+    def test_new_visit_uuids_never_change(self):
+        # Re-runs on servers already fixed depend on this: see NEW_VISIT_NAMESPACE
+        self.assertEqual(fix.new_visit_uuid('7f1915ad-7e8a-4eb0-a120-3185756c2759',
+                                            fix.parse_dt('2026-08-12T00:00:00').date()),
+                         '75e268d5-cf27-5562-b7f0-dcd47a450392')
+
     def test_clinic_same_day_after_stop_or_before_start_widens(self):
         rows = [row('e1', '2026-08-03T15:00:00.000-0400'),
                 row('e2', '2026-08-03T07:00:00.000-0400', reason='before start'),
