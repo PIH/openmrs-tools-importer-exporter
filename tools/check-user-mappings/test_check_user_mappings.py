@@ -180,17 +180,120 @@ class LastLoginTest(unittest.TestCase):
         self.assertEqual(c.fmt_ts('garbage'), '')
         self.assertEqual(c.fmt_ts(None), '')
 
-    def test_case_a_columns(self):
+    def test_reactivated_and_logged_in(self):
         merge = c.parse_ts('2026-12-10T02:18Z')
         after = {'uuid': 't1', 'last_login': '2026-12-15T19:30:00Z'}
         before = {'uuid': 't1', 'last_login': '2026-12-01T10:00:00Z'}
-        self.assertEqual(c.case_a_columns('user', after, merge, {'t1'})['case_a'], 'yes')
-        self.assertEqual(c.case_a_columns('user', before, merge, {'t1'}),
-                         {'target_retired_before_merge': 'yes', 'target_login_after_merge': 'no', 'case_a': ''})
-        self.assertEqual(c.case_a_columns('user', after, merge, {'other'})['case_a'], '')
-        self.assertEqual(c.case_a_columns('user', after, None, None),
-                         {'target_retired_before_merge': '', 'target_login_after_merge': '', 'case_a': ''})
-        self.assertEqual(c.case_a_columns('provider', after, merge, {'t1'}), {})
+        col = 'reactivated_and_logged_in'
+        self.assertEqual(c.merge_columns('user', after, merge, {'t1'})[col], 'yes')
+        got = c.merge_columns('user', before, merge, {'t1'})
+        self.assertEqual((got['target_retired_before_merge'], got['target_login_after_merge'], got[col]), ('yes', 'no', ''))
+        self.assertEqual(c.merge_columns('user', after, merge, {'other'})[col], '')
+        got = c.merge_columns('user', after, None, None)
+        self.assertEqual((got['target_retired_before_merge'], got['target_login_after_merge'], got[col]), ('', '', ''))
+        self.assertEqual(c.merge_columns('provider', after, merge, {'t1'}), {})
+
+    def test_changed_since_merge(self):
+        merge = c.parse_ts('2026-12-10T02:18Z')  # 2026-12-09 21:18 server time (UTC-5)
+        by_admin = {'uuid': 't1', 'date_changed': '2026-12-12 09:00:00', 'changed_by': 'admin-uuid'}
+        by_self = {'uuid': 't1', 'date_changed': '2026-12-12 09:00:00', 'changed_by': 't1'}
+        just_before = {'uuid': 't1', 'date_changed': '2026-12-09 21:00:00', 'changed_by': 'admin-uuid'}
+        col = 'target_changed_since_merge'
+        self.assertEqual(c.merge_columns('user', by_admin, merge, None)[col],
+                         'by another user 2026-12-12 09:00 (server time)')
+        self.assertTrue(c.merge_columns('user', by_self, merge, None)[col].startswith('by itself'))
+        self.assertEqual(c.merge_columns('user', just_before, merge, None)[col], '')
+        self.assertEqual(c.merge_columns('user', {'uuid': 't1', 'force_password': 'true'}, merge, None)
+                         ['target_force_password'], 'true')
+
+    def test_site_encounters(self):
+        merge = c.parse_ts('2026-12-10T02:18Z')  # merge day 2026-12-09 (server time); 12-10 is left out too
+        enc = {'t1': [('site-a', '2026-11-01', 5), ('mire', '2026-11-02', 40), ('site-a', '2026-12-09', 900),
+                      ('site-a', '2026-12-10', 800), ('site-b', '2026-12-11', 7), ('mire', '2026-12-12', 1)]}
+        got = c.merge_columns('user', {'uuid': 't1'}, merge, None, {'site-a', 'site-b'}, enc)
+        self.assertEqual([got[k] for k in ('target_site_encounters_before', 'target_other_encounters_before',
+                                           'target_site_encounters_after', 'target_other_encounters_after')],
+                         [5, 40, 7, 1])
+        got = c.merge_columns('user', {'uuid': 't2'}, merge, None, {'site-a'}, enc)
+        self.assertEqual(got['target_site_encounters_after'], 0)
+
+    def test_site_location_set(self):
+        locs = {'top': ('Hopital Saint Nicolas', None), 'ward': ('Ward', 'top'), 'bed': ('Bed 1', 'ward'),
+                'other': ('Mirebalais', None)}
+        self.assertEqual(c.site_location_set(locs, ['top']), {'top', 'ward', 'bed'})
+        self.assertEqual(c.site_location_set(locs, ['hopital saint nicolas']), {'top', 'ward', 'bed'})
+        with self.assertRaises(SystemExit):
+            c.site_location_set(locs, ['nowhere'])
+
+    def test_load_target_new_rows(self):
+        with tempfile.NamedTemporaryFile('w', suffix='.tsv', delete=False, encoding='utf-8') as f:
+            f.write('\n'.join([
+                'U\ttu1\twdorvil\tNULL\t0\ttp1\tM\t2026-12-12 09:00:00\tadmin-uuid',
+                'U\ttu2\tolder\tNULL\t0\ttp2\tF',                     # older 7-column form still loads
+                'L\ttu1\tlastLoginTimestamp\t1797353403357',
+                'L\ttu1\tforcePassword\ttrue',
+                'O\tloc-1\tWard\tloc-0',
+                'E\ttu1\tloc-1\t2026-12-11\t7',
+            ]) + '\n')
+        try:
+            users, _, meta = c.load_target(f.name)
+        finally:
+            os.unlink(f.name)
+        self.assertEqual((users['tu1']['changed_by'], users['tu1']['force_password']), ('admin-uuid', 'true'))
+        self.assertIsNone(users['tu2']['date_changed'])
+        self.assertEqual(meta['locations']['loc-1'], ('Ward', 'loc-0'))
+        self.assertEqual(meta['encounters']['tu1'], [('loc-1', '2026-12-11', 7)])
+
+    def test_new_accounts_since_merge(self):
+        merge = c.parse_ts('2026-12-10T02:18Z')  # 2026-12-09 21:18 server time (UTC-5)
+        other_merge = c.parse_ts('2026-12-21T23:54Z')
+        src = {**rec(uuid='s1', names=[name('Rosaline', 'Jeanty')], username='rjeanty'), 'phones': ['37123456']}
+        def user(uuid, username, names=(), created='2026-12-14 10:00:00', phones=(), email=None, retired='0'):
+            return {'uuid': uuid, 'username': username, 'names': list(names), 'phones': list(phones),
+                    'email': email, 'retired': retired, 'date_created': created, 'last_login': None}
+        users = {u['uuid']: u for u in [
+            user('t-mapped', 'rjeanty', [name('Raymond', 'Jeanty')], created='2019-03-01 08:00:00'),
+            user('n-name', 'rosaline.j', [name('Rosaline', 'Jeanty')]),                 # names same
+            user('n-phone', 'rjhsn', [name('Rosa', 'Pierre')], phones=['+509 3712-3456']),  # phone same
+            user('n-variant', 'rjeanty2'),                                               # no names: username only
+            user('n-other', 'rjeanty3', [name('Wilner', 'Dorvil')]),                     # username but other names
+            user('n-before', 'rosaline', [name('Rosaline', 'Jeanty')], created='2026-12-09 20:00:00'),
+            user('n-merged', 'rjeanty-sspe', [name('Rosaline', 'Jeanty')], created='2026-12-21 19:10:00'),
+            user('s1', 'rjeanty-imported', [name('Rosaline', 'Jeanty')]),               # the source uuid itself
+            user('imported', 'rosaline2', [name('Rosaline', 'Jeanty')]),               # imported by the merge
+        ]}
+        enc = {'n-name': [('site-a', '2026-12-15', 4), ('mire', '2026-12-16', 2), ('site-a', '2026-12-01', 99)]}
+        text = c.new_accounts_since_merge(src, users, merge, {'imported'}, [other_merge], {'site-a'}, enc)
+        got = {g.split(' ')[0]: g for g in text.split(' | ')}
+        self.assertEqual(list(got)[-1], 'rjeanty-sspe')  # oldest first
+        self.assertEqual(set(got), {'rosaline.j', 'rjhsn', 'rjeanty2', 'rjeanty-sspe'})
+        self.assertIn('names same', got['rosaline.j'])
+        self.assertIn('encounters 6 (4 at the site)', got['rosaline.j'])
+        self.assertIn('phone same', got['rjhsn'])
+        self.assertIn('username variant', got['rjeanty2'])
+        self.assertIn('created during another merge', got['rjeanty-sspe'])
+        self.assertEqual(c.new_accounts_since_merge(src, users, None), '')
+
+    def test_load_target_date_created(self):
+        with tempfile.NamedTemporaryFile('w', suffix='.tsv', delete=False, encoding='utf-8') as f:
+            f.write('U\ttu1\twdorvil\tNULL\t0\ttp1\tM\tNULL\tNULL\t2026-12-14 10:00:00\n')
+        try:
+            users, _, _ = c.load_target(f.name)
+        finally:
+            os.unlink(f.name)
+        self.assertEqual(users['tu1']['date_created'], '2026-12-14 10:00:00')
+        self.assertIsNone(users['tu1']['date_changed'])
+
+    def test_load_other_mappings(self):
+        with tempfile.NamedTemporaryFile('w', suffix='.csv', delete=False, encoding='utf-8') as f:
+            f.write('s9 rjeanty,t-shared\ns8 UnknownProvider,t-unknown\n')
+        try:
+            got = c.load_other_mappings([f'sspe={f.name}'], 'user')
+            with self.assertRaises(SystemExit):
+                c.load_other_mappings([f.name], 'user')
+        finally:
+            os.unlink(f.name)
+        self.assertEqual(got, {'t-shared': ['sspe: rjeanty']})
 
     def test_load_target_last_login(self):
         with tempfile.NamedTemporaryFile('w', suffix='.tsv', delete=False, encoding='utf-8') as f:
@@ -280,8 +383,8 @@ class EndToEndTest(unittest.TestCase):
             su2 = next(r for r in rows if r['source_uuid'] == 'su2')
             self.assertIn('mapped_to_existing', su2['source_file'])
             su1 = next(r for r in rows if r['source_uuid'] == 'su1')
-            self.assertEqual((su1['target_last_login'], su1['case_a']), ('2026-12-15 19:30', 'yes'))
-            self.assertEqual((su2['target_retired_before_merge'], su2['case_a']), ('no', ''))
+            self.assertEqual((su1['target_last_login'], su1['reactivated_and_logged_in']), ('2026-12-15 19:30', 'yes'))
+            self.assertEqual((su2['target_retired_before_merge'], su2['reactivated_and_logged_in']), ('no', ''))
 
 
 class RebuildMappingsTest(unittest.TestCase):

@@ -48,11 +48,40 @@ Then, for each merge:
 
 Python 3.8 or later, standard library only. `--exports` takes several directories if the files are split up.
 
-Optional, for the HSN and SSPE merges (which gave mapped accounts that were retired on the target the source
-password, HAI-1321): `--merge-time` (when the users were imported, ISO in UTC, e.g. `2026-12-10T02:18Z`) and
-`--retired-log` (the merge's `mapped-users-retired-on-target-<site>.csv`). The CSV then says, for each user, whether
-the target account was retired before the merge and was logged into after it (`case_a` = `yes`): most likely the
-source person has been using that account since the merge.
+Optional, about what happened to each target user account since the merge (users only; CSV columns, never the
+verdict):
+
+- `--merge-time`: when the users were imported, ISO in UTC (e.g. `2026-12-10T02:18Z`). Gives
+  `target_login_after_merge`, `target_changed_since_merge` and `target_force_password`.
+  - `target_changed_since_merge`: the account's `date_changed` is after the merge, `by another user` (an admin, who
+    may have reset the password or edited the account) or `by itself` (the user changed their own password or
+    settings). The dump's `date_changed` is server-local time; `--server-utc-offset` (default `-5`, ZL Central) turns
+    it into UTC.
+- `--retired-log`: the merge's `mapped-users-retired-on-target-<site>.csv`. The HSN and SSPE merges gave mapped
+  accounts that were retired on the target the source user's password (HAI-1321), and un-retired them. Gives
+  `target_retired_before_merge` and `reactivated_and_logged_in`.
+  - `reactivated_and_logged_in` = `yes`: the account was retired before the merge, got the source password, and
+    has been logged into since. **It doesn't say who logged in.** Read it with the verdict: for an `OK` row it is the
+    right person; for a `MISMATCH` row it is most likely the source person, now working as the wrong account.
+- `--site-location` (repeatable; a location uuid or exact name, its child locations included): the site's
+  locations on the target, for example the site's facility uuid (`SOURCE_FACILITY_UUID` in `migration.env`). Gives
+  encounter counts the target account created at the site's locations and elsewhere, before and after the merge:
+  `target_site_encounters_before`, `target_other_encounters_before`, `target_site_encounters_after`,
+  `target_other_encounters_after`. The merge day and the next day are left out, so the import itself is not counted.
+  An account with no site work before the merge and a lot after it is being used by someone at the site.
+  Needs the `O` and `E` rows of the dump; the encounter query is heavy, so run it on a copy.
+- With `--merge-time`, `new_account_since_merge` lists target accounts created after the merge that look like the
+  source person's own new account: same or similar names, the same email or phone, or a username that contains the
+  source username (`rjeanty2`, `r.jeanty`, `rjeanty-hsn`; not when the names are different). Each comes with its
+  creation date, why it matched, its last login and its encounters since then (at the site, with
+  `--site-location`). Accounts the merges imported are left out (they keep their source uuids, which are in the
+  export). `--other-merge-time` (repeatable) gives the other merges' times: an account created around then is
+  marked, since that merge may have imported the same person from another site. An account created with a very
+  different spelling and no email or phone isn't found, and a match doesn't say why the account was made.
+- `--other-user-mappings SITE=PATH` and `--other-provider-mappings SITE=PATH` (repeatable): the other merges'
+  mapping files. `also_mapped_from` then lists the other sites (and their usernames) mapped onto the same target
+  account. Where more than one of them is wrong, decide whether those site users are one person or several before
+  fixing the account.
 
 ## What it compares
 
@@ -75,6 +104,8 @@ source person has been using that account since the merge.
    many providers share a role.
 5. **Last login** (`lastLoginTimestamp` user property) of both accounts: shown in the CSV only, never in the verdict.
    One person can use two servers, and the target's value has been overwritten by logins since the merge.
+6. **Since the merge** (optional, see above): reactivation and login, account changes, forced password change,
+   encounters at the site's locations and matching accounts created since. Shown in the CSV only, never in the verdict.
 
 ## Verdicts
 

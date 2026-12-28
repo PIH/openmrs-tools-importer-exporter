@@ -17,7 +17,7 @@ import re
 import sys
 import unicodedata
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 # Most severe first: the order of the review CSV.
@@ -81,7 +81,8 @@ def _unbatch(value):
     return ''.join(out)
 
 
-TARGET_ROW_WIDTH = {'U': 7, 'P': 8, 'N': 6, 'A': 5, 'R': 3, 'L': 3}
+# Allowed widths per row type (U and L also take their older, shorter form).
+TARGET_ROW_WIDTH = {'U': (7, 9, 10), 'P': (8,), 'N': (6,), 'A': (5,), 'R': (3,), 'L': (3, 4), 'O': (4,), 'E': (5,)}
 
 # The standard OpenMRS "Telephone Number" person attribute type; target types named like a phone are added to it.
 TELEPHONE_ATTRIBUTE_TYPE = '14d4f066-15f5-102d-96e4-000c29c2a5d7'
@@ -118,21 +119,26 @@ def fmt_ts(value):
 
 def load_target(path):
     """Reads target-users.sql output (mysql -N -B). Returns ({user uuid: rec}, {provider uuid: rec}, meta) with the
-    fields target_record expects; meta = {'roles': {provider role uuid: name}, 'phone_types': {attribute type uuid}}."""
+    fields target_record expects; meta = {'roles': {provider role uuid: name}, 'phone_types': {attribute type uuid},
+    'locations': {uuid: (name, parent uuid)}, 'encounters': {user uuid: [(location uuid, day, count)]}}."""
     users, providers, names, user_by_person = {}, {}, {}, {}
     attributes, roles, phone_types, last_login = {}, {}, {TELEPHONE_ATTRIBUTE_TYPE}, {}
+    force_password, locations, encounters = {}, {}, {}
     with open(path, encoding='utf-8') as f:
         for n, line in enumerate(f, 1):
             line = line.rstrip('\n')
             if not line:
                 continue
             cols = [_unbatch(v) for v in line.split('\t')]
-            if cols[0] not in TARGET_ROW_WIDTH or len(cols) != TARGET_ROW_WIDTH[cols[0]]:
+            if cols[0] not in TARGET_ROW_WIDTH or len(cols) not in TARGET_ROW_WIDTH[cols[0]]:
                 sys.exit(f'{path}:{n}: not a row of target-users.sql; run it with mysql -N -B (see README.md)')
             if cols[0] == 'U':
-                _, uuid, username, email, retired, person_uuid, gender = cols
+                _, uuid, username, email, retired, person_uuid, gender, *changed = cols
                 users[uuid] = {'kind': 'user', 'uuid': uuid, 'username': username, 'email': email,
-                               'retired': retired, 'person_uuid': person_uuid, 'gender': gender}
+                               'retired': retired, 'person_uuid': person_uuid, 'gender': gender,
+                               'date_changed': changed[0] if changed else None,
+                               'changed_by': changed[1] if changed else None,
+                               'date_created': changed[2] if len(changed) > 2 else None}
                 if person_uuid:
                     user_by_person.setdefault(person_uuid, []).append(users[uuid])
             elif cols[0] == 'P':
@@ -148,7 +154,17 @@ def load_target(path):
             elif cols[0] == 'R':
                 roles[cols[1]] = cols[2]
             elif cols[0] == 'L':
-                last_login[cols[1]] = cols[2]
+                if len(cols) == 3:  # older dumps: lastLoginTimestamp only
+                    last_login[cols[1]] = cols[2]
+                elif cols[2] == 'lastLoginTimestamp':
+                    last_login[cols[1]] = cols[3]
+                elif cols[2] == 'forcePassword':
+                    force_password[cols[1]] = cols[3]
+            elif cols[0] == 'O':
+                locations[cols[1]] = (cols[2], cols[3])
+            elif cols[0] == 'E':
+                _, creator, location, day, count = cols
+                encounters.setdefault(creator, []).append((location, day, int(count)))
             else:
                 _, person_uuid, given, middle, family, family2 = cols
                 names.setdefault(person_uuid, []).append(
@@ -164,6 +180,7 @@ def load_target(path):
         u['provider_ids'] = ids_by_person.get(u['person_uuid'], [])
         u['phones'] = phones(u['person_uuid'])
         u['last_login'] = last_login.get(u['uuid'])
+        u['force_password'] = force_password.get(u['uuid'])
     for pr in providers.values():
         same_person = user_by_person.get(pr['person_uuid'], []) if pr['person_uuid'] else []
         pr['names'] = names.get(pr['person_uuid'], []) if pr['person_uuid'] else []
@@ -172,7 +189,34 @@ def load_target(path):
         pr['phones'] = phones(pr['person_uuid'])
         pr['last_login'] = latest([u['last_login'] for u in same_person])
         pr['role'] = roles.get(pr['role_uuid'], pr['role_uuid']) if pr['role_uuid'] else None
-    return users, providers, {'roles': roles, 'phone_types': phone_types}
+    return users, providers, {'roles': roles, 'phone_types': phone_types, 'locations': locations,
+                              'encounters': encounters}
+
+
+def site_location_set(locations, wanted):
+    """The locations given (uuid or exact name, case ignored) and all their descendants. Exits on an unknown one."""
+    by_name = {}
+    for uuid, (name, _parent) in locations.items():
+        by_name.setdefault((name or '').strip().lower(), []).append(uuid)
+    roots = set()
+    for w in wanted:
+        if w in locations:
+            roots.add(w)
+        elif by_name.get(w.strip().lower()):
+            roots.update(by_name[w.strip().lower()])
+        else:
+            sys.exit(f'--site-location {w}: no location with this uuid or name in the target dump')
+    children = {}
+    for uuid, (_name, parent) in locations.items():
+        if parent:
+            children.setdefault(parent, []).append(uuid)
+    found, todo = set(), list(roots)
+    while todo:
+        loc = todo.pop()
+        if loc not in found:
+            found.add(loc)
+            todo.extend(children.get(loc, []))
+    return found
 
 
 def _names_from_rest_person(person):
@@ -205,7 +249,8 @@ def source_record(kind, data, meta=None):
 def target_record(kind, rec):
     out = {'uuid': rec.get('uuid'), 'person_uuid': rec.get('person_uuid'), 'gender': rec.get('gender'),
            'names': rec.get('names') or [], 'retired': rec.get('retired'), 'phones': rec.get('phones') or [],
-           'last_login': rec.get('last_login')}
+           'last_login': rec.get('last_login'), 'date_changed': rec.get('date_changed'),
+           'changed_by': rec.get('changed_by'), 'force_password': rec.get('force_password')}
     if kind == 'user':
         out.update(username=rec.get('username') or '', emails=[rec['email']] if rec.get('email') else [],
                    provider_ids=rec.get('provider_ids') or [])
@@ -375,19 +420,117 @@ COLUMNS = ['kind', 'verdict', 'reasons', 'source_uuid', 'source_label', 'source_
            'target_username', 'source_names', 'target_names', 'source_email', 'target_email', 'source_gender',
            'target_gender', 'source_phone', 'target_phone', 'source_provider_ids', 'target_provider_ids',
            'source_provider_role', 'target_provider_role', 'source_last_login', 'target_last_login', 'target_retired',
-           'target_retired_before_merge', 'target_login_after_merge', 'case_a', 'source_file']
+           'target_retired_before_merge', 'target_login_after_merge', 'reactivated_and_logged_in',
+           'target_changed_since_merge', 'target_force_password', 'target_site_encounters_before',
+           'target_other_encounters_before', 'target_site_encounters_after', 'target_other_encounters_after',
+           'new_account_since_merge', 'also_mapped_from', 'source_file']
 
 
-def case_a_columns(kind, tgt, merge_time, retired_before):
-    """Case A = the target account was retired before the merge (HAI-1321 gave it the source password, step 20
-    un-retired it) and someone logged into it after the merge. Users only; '' where the input to tell is missing."""
+def merge_columns(kind, tgt, merge_time, retired_before, site_locations=None, encounters=None, utc_offset=-5):
+    """What happened to the target account around the merge. Users only; '' where the input to tell is missing.
+    None of these say WHO did it: read them with the verdict (OK = the right person, MISMATCH = maybe not).
+
+    - reactivated_and_logged_in: the account was retired before the merge (so HAI-1321 gave it the source user's
+      password and step 20 un-retired it) and someone logged into it after the merge.
+    - target_changed_since_merge: the user record changed after the merge, by another user ('by another user') or by
+      the account itself ('by itself'); an admin password reset shows here (so do role or name edits).
+    - target_site_encounters_* / target_other_encounters_*: encounters the account created at the site's locations
+      or elsewhere, before the merge day and from the second day after it (the import's own days are left out:
+      imported records keep their own dates, but the import ran into the next day). Server dates are local
+      (utc_offset hours)."""
     if kind != 'user':
         return {}
     before = '' if retired_before is None else ('yes' if tgt['uuid'] in retired_before else 'no')
     login = parse_ts(tgt.get('last_login'))
     after = '' if merge_time is None or login is None else ('yes' if login > merge_time else 'no')
-    return {'target_retired_before_merge': before, 'target_login_after_merge': after,
-            'case_a': 'yes' if before == 'yes' and after == 'yes' else ''}
+    out = {'target_retired_before_merge': before, 'target_login_after_merge': after,
+           'reactivated_and_logged_in': 'yes' if before == 'yes' and after == 'yes' else '',
+           'target_force_password': tgt.get('force_password') or ''}
+    changed = parse_ts(tgt.get('date_changed'))
+    if merge_time and changed and changed.replace(tzinfo=timezone.utc) - timedelta(hours=utc_offset) > merge_time:
+        who = 'by itself' if tgt.get('changed_by') == tgt['uuid'] else 'by another user'
+        out['target_changed_since_merge'] = f'{who} {changed.strftime("%Y-%m-%d %H:%M")} (server time)'
+    else:
+        out['target_changed_since_merge'] = ''
+    if merge_time and site_locations is not None and encounters is not None:
+        merge_day = (merge_time + timedelta(hours=utc_offset)).date()
+        counts = Counter()
+        for location, day, n in encounters.get(tgt['uuid'], []):
+            d = datetime.strptime(day, '%Y-%m-%d').date()
+            period = 'before' if d < merge_day else ('after' if d > merge_day + timedelta(days=1) else None)
+            if period:
+                counts[('site' if location in site_locations else 'other', period)] += n
+        for where in ('site', 'other'):
+            for period in ('before', 'after'):
+                out[f'target_{where}_encounters_{period}'] = counts[(where, period)]
+    return out
+
+
+def username_key(username):
+    return re.sub(r'[^a-z0-9]', '', (username or '').lower())
+
+
+def new_accounts_since_merge(src, target_users, merge_time, exclude_uuids=frozenset(), other_merge_times=(),
+                             site_locations=None, encounters=None, utc_offset=-5):
+    """Target accounts created after the merge that look like the source person's own new account: same or similar
+    names, same email or phone, or a username that contains the source username (rjeanty2, r.jeanty, rjeanty-hsn).
+    A username alone doesn't count when the names are different. Accounts the merges imported (exclude_uuids: the
+    uuids in the export) are left out; one created around another merge's time is marked, since that merge may have
+    imported the same person from another site. Returns one '|'-separated string, oldest first; '' when none.
+    It finds accounts that match; it can't say why they were made."""
+    if merge_time is None:
+        return ''
+    skey = username_key(src.get('username'))
+    found = []
+    for u in target_users.values():
+        if u['uuid'] in exclude_uuids or u['uuid'] == src.get('uuid'):
+            continue
+        created = parse_ts(u.get('date_created'))
+        if created is None:
+            continue
+        created_utc = created.replace(tzinfo=timezone.utc) - timedelta(hours=utc_offset)
+        if created_utc <= merge_time:
+            continue
+        cand = target_record('user', u)
+        names = compare_names(src['names'], cand['names'])
+        why = [f'names {names}'] if names in ('same', 'similar') else []
+        if compare_sets(src['emails'], cand['emails'], norm_email) == 'same':
+            why.append('email same')
+        if compare_sets(src.get('phones') or [], cand['phones'], norm_phone) == 'same':
+            why.append('phone same')
+        if len(skey) >= 5 and skey in username_key(u['username']) and names != 'different':
+            why.append('username variant')
+        if not why:
+            continue
+        if any(t - timedelta(hours=1) <= created_utc <= t + timedelta(days=2) for t in other_merge_times):
+            why.append('created during another merge: maybe imported from another site')
+        if str(u.get('retired')) in ('1', 'true', 'True'):
+            why.append('retired')
+        use = f"last login {fmt_ts(u.get('last_login')) or 'none'}"
+        if encounters is not None:
+            day0 = created.date()
+            enc = [(loc, n) for loc, day, n in encounters.get(u['uuid'], [])
+                   if datetime.strptime(day, '%Y-%m-%d').date() >= day0]
+            use += f', encounters {sum(n for _, n in enc)}'
+            if site_locations is not None:
+                use += f' ({sum(n for loc, n in enc if loc in site_locations)} at the site)'
+        found.append((created, f"{u['username']} (created {created.strftime('%Y-%m-%d')} server time; "
+                               f"{', '.join(why)}; {use})"))
+    return ' | '.join(text for _, text in sorted(found))
+
+
+def load_other_mappings(specs, kind):
+    """--other-user-mappings / --other-provider-mappings SITE=PATH: {target uuid: ['SITE: label', ...]} from the
+    other merges' mapping files, to flag target accounts that more than one site was mapped onto."""
+    out = {}
+    for spec in specs:
+        site, sep, path = spec.partition('=')
+        if not sep or not site or not path:
+            sys.exit(f'--other-{kind}-mappings {spec}: give SITE=PATH')
+        for _s_uuid, label, t_uuid in load_mapping_file(path):
+            if label != 'UnknownProvider':
+                out.setdefault(t_uuid, []).append(f'{site}: {label}')
+    return out
 
 
 def load_retired_log(path):
@@ -397,8 +540,10 @@ def load_retired_log(path):
 
 
 def check(site, mapping_files, files, target_users, target_providers, meta=None, merge_time=None,
-          retired_before=None):
+          retired_before=None, site_locations=None, utc_offset=-5, other_merge_times=(), other_mappings=None):
     rows = []
+    # accounts the merges themselves imported keep their source uuids: never a "new account"
+    exported_users = {name[:-len('_user.json')] for name in files if name.endswith('_user.json')}
     src_login_by_person = {}  # source person uuid -> last login of the source user, for the provider rows
     for kind, mapping_file in mapping_files:
         if not mapping_file:
@@ -436,7 +581,16 @@ def check(site, mapping_files, files, target_users, target_providers, meta=None,
                     target_provider_ids=','.join(tgt['provider_ids']),
                     source_last_login=fmt_ts(src.get('last_login')), target_last_login=fmt_ts(tgt.get('last_login')),
                     target_retired=tgt.get('retired'), source_file=path,
-                    **case_a_columns(kind, tgt, merge_time, retired_before))
+                    **merge_columns(kind, tgt, merge_time, retired_before, site_locations,
+                                    (meta or {}).get('encounters') if site_locations is not None else None,
+                                    utc_offset))
+                if kind == 'user' and verdict != 'SYSTEM':
+                    row['new_account_since_merge'] = new_accounts_since_merge(
+                        src, target_users, merge_time, exported_users | {t_uuid}, other_merge_times,
+                        site_locations, (meta or {}).get('encounters') or None, utc_offset)
+            also = (other_mappings or {}).get(kind, {}).get(t_uuid)
+            if also and row['verdict'] != 'SYSTEM':
+                row['also_mapped_from'] = '; '.join(also)
             rows.append(row)
     rows.sort(key=lambda r: (VERDICTS.index(r['verdict']), r['kind'], r.get('source_label') or ''))
     return rows
@@ -464,6 +618,19 @@ def main(argv=None):
                                         'a later target login counts as after the merge')
     p.add_argument('--retired-log', help="the merge's mapped-users-retired-on-target-<site>.csv: target accounts "
                                          "that were retired before the merge")
+    p.add_argument('--site-location', action='append', default=[],
+                   help="the site's location on the target, uuid or exact name (its child locations count too); "
+                        "repeat for several. With --merge-time: counts the account's encounters there vs elsewhere")
+    p.add_argument('--server-utc-offset', type=float, default=-5,
+                   help='hours from UTC of the target server clock, for its dates (default -5, Haiti)')
+    p.add_argument('--other-merge-time', action='append', default=[],
+                   help="another merge's --merge-time (repeat): a new account created around then is marked, as "
+                        "that merge may have imported the same person from another site")
+    p.add_argument('--other-user-mappings', action='append', default=[], metavar='SITE=PATH',
+                   help="another merge's user_mappings.csv (repeat): flags target accounts that site was mapped "
+                        "onto too, in also_mapped_from")
+    p.add_argument('--other-provider-mappings', action='append', default=[], metavar='SITE=PATH',
+                   help="the same for another merge's provider_mappings.csv")
     a = p.parse_args(argv)
     if not a.user_mappings and not a.provider_mappings:
         p.error('give --user-mappings and/or --provider-mappings')
@@ -471,11 +638,20 @@ def main(argv=None):
     merge_time = parse_ts(a.merge_time) if a.merge_time else None
     if a.merge_time and merge_time is None:
         p.error(f'--merge-time {a.merge_time}: not an ISO date-time')
+    other_merge_times = [parse_ts(t) for t in a.other_merge_time]
+    if None in other_merge_times:
+        p.error('--other-merge-time: not an ISO date-time')
     retired_before = load_retired_log(a.retired_log) if a.retired_log else None
     target_users, target_providers, meta = load_target(a.target)
+    site_locations = site_location_set(meta['locations'], a.site_location) if a.site_location else None
+    if site_locations is not None and not meta['encounters']:
+        sys.exit(f'{a.target}: no encounter rows (E): make the dump with the current target-users.sql')
     files = index_export_files(a.exports)
     rows = check(a.site, [('user', a.user_mappings), ('provider', a.provider_mappings)], files,
-                 target_users, target_providers, meta, merge_time, retired_before)
+                 target_users, target_providers, meta, merge_time, retired_before, site_locations,
+                 a.server_utc_offset, other_merge_times,
+                 {'user': load_other_mappings(a.other_user_mappings, 'user'),
+                  'provider': load_other_mappings(a.other_provider_mappings, 'provider')})
     write_csv(a.out, a.site, rows)
 
     counts = Counter((r['kind'], r['verdict']) for r in rows)
@@ -485,10 +661,28 @@ def main(argv=None):
         line = ', '.join(f'{v} {counts[(kind, v)]}' for v in VERDICTS if counts[(kind, v)])
         if line:
             print(f'  {kind}s: {line}')
+    def by_verdict(label, test):
+        n = Counter(r['verdict'] for r in rows if r['kind'] == 'user' and test(r))
+        print(f'  {label}, users by verdict: ' + (', '.join(f'{v} {n[v]}' for v in VERDICTS if n[v]) or 'none'))
     if merge_time and retired_before is not None:
-        case_a = Counter(r['verdict'] for r in rows if r.get('case_a') == 'yes')
-        print('  case A (retired before the merge, logged into after it), users by verdict: '
-              + (', '.join(f'{v} {case_a[v]}' for v in VERDICTS if case_a[v]) or 'none'))
+        by_verdict('reactivated and logged in since the merge', lambda r: r.get('reactivated_and_logged_in') == 'yes')
+    if merge_time:
+        by_verdict('user record changed by another user since the merge',
+                   lambda r: (r.get('target_changed_since_merge') or '').startswith('by another user'))
+    if merge_time:
+        if not any(u.get('date_created') for u in target_users.values()):
+            print('  new accounts since the merge: not checked (dump has no date_created; use the current '
+                  'target-users.sql)')
+        else:
+            by_verdict('a matching account created since the merge', lambda r: r.get('new_account_since_merge'))
+    if a.other_user_mappings or a.other_provider_mappings:
+        for kind in ('user', 'provider'):
+            n = Counter(r['verdict'] for r in rows if r['kind'] == kind and r.get('also_mapped_from'))
+            print(f'  {kind}s also mapped from another site, by verdict: '
+                  + (', '.join(f'{v} {n[v]}' for v in VERDICTS if n[v]) or 'none'))
+    if site_locations is not None:
+        print(f'  site locations: {len(site_locations)}')
+        by_verdict('encounters at the site since the merge', lambda r: (r.get('target_site_encounters_after') or 0) > 0)
     print(f'Review list: {a.out} (holds staff names and emails: keep it local)')
     return 0
 
