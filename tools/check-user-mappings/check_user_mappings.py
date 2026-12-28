@@ -13,9 +13,11 @@ import difflib
 import html
 import json
 import os
+import re
 import sys
 import unicodedata
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 # Most severe first: the order of the review CSV.
@@ -79,13 +81,46 @@ def _unbatch(value):
     return ''.join(out)
 
 
-TARGET_ROW_WIDTH = {'U': 7, 'P': 7, 'N': 6}
+TARGET_ROW_WIDTH = {'U': 7, 'P': 8, 'N': 6, 'A': 5, 'R': 3, 'L': 3}
+
+# The standard OpenMRS "Telephone Number" person attribute type; target types named like a phone are added to it.
+TELEPHONE_ATTRIBUTE_TYPE = '14d4f066-15f5-102d-96e4-000c29c2a5d7'
+PHONE_TYPE_NAME = re.compile(r'phone|t[ée]l[ée]phone', re.IGNORECASE)
+
+
+def parse_ts(value):
+    """A lastLoginTimestamp value (epoch milliseconds or seconds, or an ISO date) as a UTC datetime, or None."""
+    if value in (None, ''):
+        return None
+    v = str(value).strip()
+    try:
+        n = float(v)
+        return datetime.fromtimestamp(n / 1000 if n > 1e11 else n, tz=timezone.utc)
+    except ValueError:
+        pass
+    try:
+        d = datetime.fromisoformat(v.replace('Z', '+00:00'))
+        return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def latest(values):
+    """The latest of some timestamp values (as given), or None."""
+    dated = [(parse_ts(v), v) for v in values if parse_ts(v)]
+    return max(dated)[1] if dated else None
+
+
+def fmt_ts(value):
+    d = parse_ts(value)
+    return d.strftime('%Y-%m-%d %H:%M') if d else ''
 
 
 def load_target(path):
-    """Reads target-users.sql output (mysql -N -B). Returns ({user uuid: rec}, {provider uuid: rec}) with the
-    fields target_record expects."""
+    """Reads target-users.sql output (mysql -N -B). Returns ({user uuid: rec}, {provider uuid: rec}, meta) with the
+    fields target_record expects; meta = {'roles': {provider role uuid: name}, 'phone_types': {attribute type uuid}}."""
     users, providers, names, user_by_person = {}, {}, {}, {}
+    attributes, roles, phone_types, last_login = {}, {}, {TELEPHONE_ATTRIBUTE_TYPE}, {}
     with open(path, encoding='utf-8') as f:
         for n, line in enumerate(f, 1):
             line = line.rstrip('\n')
@@ -101,10 +136,19 @@ def load_target(path):
                 if person_uuid:
                     user_by_person.setdefault(person_uuid, []).append(users[uuid])
             elif cols[0] == 'P':
-                _, uuid, identifier, pname, retired, person_uuid, gender = cols
+                _, uuid, identifier, pname, retired, person_uuid, gender, role_uuid = cols
                 providers[uuid] = {'kind': 'provider', 'uuid': uuid, 'identifier': identifier,
                                    'provider_name': pname, 'retired': retired, 'person_uuid': person_uuid,
-                                   'gender': gender}
+                                   'gender': gender, 'role_uuid': role_uuid}
+            elif cols[0] == 'A':
+                _, person_uuid, type_uuid, type_name, value = cols
+                attributes.setdefault(person_uuid, []).append((type_uuid, value))
+                if type_name and PHONE_TYPE_NAME.search(type_name):
+                    phone_types.add(type_uuid)
+            elif cols[0] == 'R':
+                roles[cols[1]] = cols[2]
+            elif cols[0] == 'L':
+                last_login[cols[1]] = cols[2]
             else:
                 _, person_uuid, given, middle, family, family2 = cols
                 names.setdefault(person_uuid, []).append(
@@ -113,15 +157,22 @@ def load_target(path):
     for pr in providers.values():
         if pr['person_uuid'] and pr['identifier']:
             ids_by_person.setdefault(pr['person_uuid'], []).append(pr['identifier'])
+    def phones(person_uuid):
+        return [v for t, v in attributes.get(person_uuid, []) if t in phone_types and v] if person_uuid else []
     for u in users.values():
         u['names'] = names.get(u['person_uuid'], [])
         u['provider_ids'] = ids_by_person.get(u['person_uuid'], [])
+        u['phones'] = phones(u['person_uuid'])
+        u['last_login'] = last_login.get(u['uuid'])
     for pr in providers.values():
         same_person = user_by_person.get(pr['person_uuid'], []) if pr['person_uuid'] else []
         pr['names'] = names.get(pr['person_uuid'], []) if pr['person_uuid'] else []
         pr['usernames'] = [u['username'] for u in same_person if u['username']]
         pr['emails'] = [u['email'] for u in same_person if u['email']]
-    return users, providers
+        pr['phones'] = phones(pr['person_uuid'])
+        pr['last_login'] = latest([u['last_login'] for u in same_person])
+        pr['role'] = roles.get(pr['role_uuid'], pr['role_uuid']) if pr['role_uuid'] else None
+    return users, providers, {'roles': roles, 'phone_types': phone_types}
 
 
 def _names_from_rest_person(person):
@@ -130,30 +181,38 @@ def _names_from_rest_person(person):
             for n in (person or {}).get('names') or []]
 
 
-def source_record(kind, data):
-    """The fields we compare, from a REST export (USER_CUSTOM_REP / PROVIDER_CUSTOM_REP)."""
+def source_record(kind, data, meta=None):
+    """The fields we compare, from a REST export (USER_CUSTOM_REP / PROVIDER_CUSTOM_REP). meta is load_target's: it
+    says which attribute types are phone numbers and names the provider roles."""
+    meta = meta or {}
+    phone_types = meta.get('phone_types') or {TELEPHONE_ATTRIBUTE_TYPE}
     person = data.get('person') or {}
     rec = {'uuid': data.get('uuid'), 'person_uuid': person.get('uuid'), 'gender': person.get('gender'),
-           'names': _names_from_rest_person(person)}
+           'names': _names_from_rest_person(person),
+           'phones': [a.get('value') for a in person.get('attributes') or []
+                      if (a.get('attributeType') or {}).get('uuid') in phone_types and a.get('value')]}
     if kind == 'user':
         rec.update(username=data.get('username'), emails=[data.get('email')] if data.get('email') else [],
-                   provider_ids=[])
+                   provider_ids=[], last_login=(data.get('userProperties') or {}).get('lastLoginTimestamp'))
     else:
+        role_uuid = (data.get('providerRole') or {}).get('uuid')
         rec.update(username='', emails=[], provider_ids=[data['identifier']] if data.get('identifier') else [],
-                   provider_name=data.get('name'))
+                   provider_name=data.get('name'),
+                   role=(meta.get('roles') or {}).get(role_uuid, role_uuid) if role_uuid else None)
     return rec
 
 
 def target_record(kind, rec):
     out = {'uuid': rec.get('uuid'), 'person_uuid': rec.get('person_uuid'), 'gender': rec.get('gender'),
-           'names': rec.get('names') or [], 'retired': rec.get('retired')}
+           'names': rec.get('names') or [], 'retired': rec.get('retired'), 'phones': rec.get('phones') or [],
+           'last_login': rec.get('last_login')}
     if kind == 'user':
         out.update(username=rec.get('username') or '', emails=[rec['email']] if rec.get('email') else [],
                    provider_ids=rec.get('provider_ids') or [])
     else:
         out.update(username=','.join(u for u in rec.get('usernames') or [] if u), emails=rec.get('emails') or [],
                    provider_ids=[rec['identifier']] if rec.get('identifier') else [],
-                   provider_name=rec.get('provider_name'))
+                   provider_name=rec.get('provider_name'), role=rec.get('role'))
     return out
 
 
@@ -241,6 +300,12 @@ def norm_email(e):
     return (e or '').strip().lower()
 
 
+def norm_phone(p):
+    """Digits only, last 8 (a Haitian number with or without +509 / 509 / 00509). Too short to tell: ''."""
+    digits = re.sub(r'\D', '', p or '')
+    return digits[-8:] if len(digits) >= 7 else ''
+
+
 def compare_sets(a, b, normalize=lambda x: (x or '').strip().lower()):
     a = {normalize(x) for x in a if normalize(x)}
     b = {normalize(x) for x in b if normalize(x)}
@@ -274,22 +339,28 @@ def classify(src, tgt, label=''):
     names = compare_names(src['names'], tgt['names'])
     email = compare_sets(src['emails'], tgt['emails'], norm_email)
     gender = compare_sets([src.get('gender')], [tgt.get('gender')])
+    phone = compare_sets(src.get('phones') or [], tgt.get('phones') or [], norm_phone)
     pids = compare_sets(src['provider_ids'], tgt['provider_ids'])
-    reasons = [f'names {names}', f'email {email}', f'gender {gender}', f'provider id {pids}']
-    conflict = email == 'different' or gender == 'different'
+    reasons = [f'names {names}', f'email {email}', f'phone {phone}', f'gender {gender}', f'provider id {pids}']
+    if 'role' in src or 'role' in tgt:  # providers: reported, never changes the verdict (many share a role)
+        reasons.append(f"provider role {compare_sets([src.get('role')], [tgt.get('role')])}")
+    # Email or phone the same: strong sign of one person. Different: against it, but people change numbers and
+    # addresses, so on its own it only turns a name match into CHECK.
+    contact_same = email == 'same' or phone == 'same'
+    conflict = email == 'different' or phone == 'different' or gender == 'different'
 
     if names == 'different':
-        verdict = 'CHECK' if email == 'same' else 'MISMATCH'
+        verdict = 'CHECK' if contact_same else 'MISMATCH'
     elif names == 'family-changed':
         verdict = 'CHECK'
     elif names == 'same':
         verdict = 'CHECK' if conflict else 'OK'
     elif names == 'similar':
-        verdict = 'OK' if email == 'same' else ('CHECK' if conflict else 'LIKELY')
+        verdict = 'OK' if contact_same else ('CHECK' if conflict else 'LIKELY')
     elif names == 'weak':
-        verdict = 'LIKELY' if email == 'same' else 'CHECK'
+        verdict = 'LIKELY' if contact_same else 'CHECK'
     else:  # missing
-        verdict = {'same': 'LIKELY', 'different': 'MISMATCH'}.get(email, 'UNKNOWN')
+        verdict = 'LIKELY' if contact_same else ('MISMATCH' if email == 'different' else 'UNKNOWN')
     return verdict, reasons
 
 
@@ -302,11 +373,33 @@ def fmt_names(names):
 
 COLUMNS = ['kind', 'verdict', 'reasons', 'source_uuid', 'source_label', 'source_username', 'target_uuid',
            'target_username', 'source_names', 'target_names', 'source_email', 'target_email', 'source_gender',
-           'target_gender', 'source_provider_ids', 'target_provider_ids', 'target_retired', 'source_file']
+           'target_gender', 'source_phone', 'target_phone', 'source_provider_ids', 'target_provider_ids',
+           'source_provider_role', 'target_provider_role', 'source_last_login', 'target_last_login', 'target_retired',
+           'target_retired_before_merge', 'target_login_after_merge', 'case_a', 'source_file']
 
 
-def check(site, mapping_files, files, target_users, target_providers):
+def case_a_columns(kind, tgt, merge_time, retired_before):
+    """Case A = the target account was retired before the merge (HAI-1321 gave it the source password, step 20
+    un-retired it) and someone logged into it after the merge. Users only; '' where the input to tell is missing."""
+    if kind != 'user':
+        return {}
+    before = '' if retired_before is None else ('yes' if tgt['uuid'] in retired_before else 'no')
+    login = parse_ts(tgt.get('last_login'))
+    after = '' if merge_time is None or login is None else ('yes' if login > merge_time else 'no')
+    return {'target_retired_before_merge': before, 'target_login_after_merge': after,
+            'case_a': 'yes' if before == 'yes' and after == 'yes' else ''}
+
+
+def load_retired_log(path):
+    """Target uuids from step 08/14's mapped-users-retired-on-target-<site>.csv (column target_uuid)."""
+    with open(path, encoding='utf-8') as f:
+        return {r['target_uuid'] for r in csv.DictReader(f) if r.get('target_uuid')}
+
+
+def check(site, mapping_files, files, target_users, target_providers, meta=None, merge_time=None,
+          retired_before=None):
     rows = []
+    src_login_by_person = {}  # source person uuid -> last login of the source user, for the provider rows
     for kind, mapping_file in mapping_files:
         if not mapping_file:
             continue
@@ -323,8 +416,12 @@ def check(site, mapping_files, files, target_users, target_providers):
                 row.update(verdict='NO_TARGET', reasons='target uuid not in the target dump', source_file=path)
             else:
                 with open(path, encoding='utf-8') as f:
-                    src = source_record(kind, json.load(f))
+                    src = source_record(kind, json.load(f), meta)
                 tgt = target_record(kind, tgt_raw)
+                if kind == 'user' and src.get('person_uuid'):
+                    src_login_by_person[src['person_uuid']] = src.get('last_login')
+                elif kind == 'provider':
+                    src['last_login'] = src_login_by_person.get(src.get('person_uuid'))
                 verdict, reasons = classify(src, tgt, label)
                 row.update(
                     verdict=verdict, reasons='; '.join(reasons), source_username=src['username'],
@@ -333,9 +430,13 @@ def check(site, mapping_files, files, target_users, target_providers):
                     target_names=fmt_names(tgt['names']) or tgt.get('provider_name') or '',
                     source_email=','.join(src['emails']), target_email=','.join(tgt['emails']),
                     source_gender=src.get('gender') or '', target_gender=tgt.get('gender') or '',
+                    source_phone=','.join(src['phones']), target_phone=','.join(tgt['phones']),
+                    source_provider_role=src.get('role') or '', target_provider_role=tgt.get('role') or '',
                     source_provider_ids=','.join(src['provider_ids']),
                     target_provider_ids=','.join(tgt['provider_ids']),
-                    target_retired=tgt.get('retired'), source_file=path)
+                    source_last_login=fmt_ts(src.get('last_login')), target_last_login=fmt_ts(tgt.get('last_login')),
+                    target_retired=tgt.get('retired'), source_file=path,
+                    **case_a_columns(kind, tgt, merge_time, retired_before))
             rows.append(row)
     rows.sort(key=lambda r: (VERDICTS.index(r['verdict']), r['kind'], r.get('source_label') or ''))
     return rows
@@ -359,14 +460,22 @@ def main(argv=None):
                    help='export directories to search (recursively) for <uuid>_user.json / _provider.json')
     p.add_argument('--target', required=True, help='output of target-users.sql (mysql -N -B)')
     p.add_argument('--out', required=True, help='review CSV to write (created with mode 600)')
+    p.add_argument('--merge-time', help='when the merge imported the users, ISO in UTC (e.g. 2026-12-10T02:18Z): '
+                                        'a later target login counts as after the merge')
+    p.add_argument('--retired-log', help="the merge's mapped-users-retired-on-target-<site>.csv: target accounts "
+                                         "that were retired before the merge")
     a = p.parse_args(argv)
     if not a.user_mappings and not a.provider_mappings:
         p.error('give --user-mappings and/or --provider-mappings')
 
-    target_users, target_providers = load_target(a.target)
+    merge_time = parse_ts(a.merge_time) if a.merge_time else None
+    if a.merge_time and merge_time is None:
+        p.error(f'--merge-time {a.merge_time}: not an ISO date-time')
+    retired_before = load_retired_log(a.retired_log) if a.retired_log else None
+    target_users, target_providers, meta = load_target(a.target)
     files = index_export_files(a.exports)
     rows = check(a.site, [('user', a.user_mappings), ('provider', a.provider_mappings)], files,
-                 target_users, target_providers)
+                 target_users, target_providers, meta, merge_time, retired_before)
     write_csv(a.out, a.site, rows)
 
     counts = Counter((r['kind'], r['verdict']) for r in rows)
@@ -376,6 +485,10 @@ def main(argv=None):
         line = ', '.join(f'{v} {counts[(kind, v)]}' for v in VERDICTS if counts[(kind, v)])
         if line:
             print(f'  {kind}s: {line}')
+    if merge_time and retired_before is not None:
+        case_a = Counter(r['verdict'] for r in rows if r.get('case_a') == 'yes')
+        print('  case A (retired before the merge, logged into after it), users by verdict: '
+              + (', '.join(f'{v} {case_a[v]}' for v in VERDICTS if case_a[v]) or 'none'))
     print(f'Review list: {a.out} (holds staff names and emails: keep it local)')
     return 0
 

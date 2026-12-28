@@ -48,6 +48,12 @@ Then, for each merge:
 
 Python 3.8 or later, standard library only. `--exports` takes several directories if the files are split up.
 
+Optional, for the HSN and SSPE merges (which gave mapped accounts that were retired on the target the source
+password, HAI-1321): `--merge-time` (when the users were imported, ISO in UTC, e.g. `2026-12-10T02:18Z`) and
+`--retired-log` (the merge's `mapped-users-retired-on-target-<site>.csv`). The CSV then says, for each user, whether
+the target account was retired before the merge and was logged into after it (`case_a` = `yes`): most likely the
+source person has been using that account since the merge.
+
 ## What it compares
 
 1. **Same user uuid or same person uuid** on both sides: the same person, OK. (ZL sites share part of their
@@ -59,8 +65,16 @@ Python 3.8 or later, standard library only. `--exports` takes several directorie
    enough: `Jean Robert` / `Jean Claude` is different. A family name match with a different given name, which is
    the HAI-1346 case, is a mismatch. The other way round (given names agree, family names differ) is only CHECK:
    it may be one person whose family name changed, for example at marriage, and the shared username fits that.
-3. **Email** (case-insensitive), **gender** and **provider identifier**, where both sides have one. Provider
-   identifiers are often generated per server, so they are reported but don't change the verdict.
+3. **Email** (case-insensitive), **phone number**, **gender** and **provider identifier**, where both sides have one.
+   Phone numbers come from the person attributes of the standard Telephone Number type, plus any target attribute
+   type whose name has "phone" or "téléphone" in it; only the last 8 digits are compared, so `+509 3712-3456` and
+   `37123456` agree. The same email or phone counts strongly for one person. A different one counts against it, but
+   people change numbers, so on its own it only turns a name match into CHECK. Provider identifiers are often
+   generated per server, so they are reported but don't change the verdict.
+4. **Provider role** (providers only): shown in the CSV and in `reasons`, but it never changes the verdict, since
+   many providers share a role.
+5. **Last login** (`lastLoginTimestamp` user property) of both accounts: shown in the CSV only, never in the verdict.
+   One person can use two servers, and the target's value has been overwritten by logins since the merge.
 
 ## Verdicts
 
@@ -69,7 +83,7 @@ The CSV is sorted most severe first.
 | Verdict | Meaning |
 |---|---|
 | `MISMATCH` | Names differ (and the email doesn't agree), or no names and the emails differ. Very likely different people. |
-| `CHECK` | Mixed signals: same given names but a different family name (name change?), same names but a different email or gender, an initial only, or different names but the same email. |
+| `CHECK` | Mixed signals: same given names but a different family name (name change?), same names but a different email, phone or gender, an initial only, or different names but the same email or phone. |
 | `UNKNOWN` | Not enough data on one side to say. |
 | `NO_SOURCE_FILE` | No `<uuid>_user.json` / `_provider.json` found under `--exports`. |
 | `NO_TARGET` | The target uuid is not in the dump (account deleted or wrong dump). |

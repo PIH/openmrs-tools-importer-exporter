@@ -81,7 +81,7 @@ def main(argv=None):
     if not Path(a.mapped_dir).is_dir():
         sys.exit(f'{a.mapped_dir}: not a directory')
 
-    users, providers = load_target(a.target)
+    users, providers, _meta = load_target(a.target)
     user_lines, provider_lines, problems = rebuild(a.mapped_dir, users, providers)
     out = Path(a.out_dir)
     out.mkdir(parents=True, exist_ok=True)
