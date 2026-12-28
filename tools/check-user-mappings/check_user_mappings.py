@@ -426,14 +426,17 @@ COLUMNS = ['kind', 'verdict', 'reasons', 'source_uuid', 'source_label', 'source_
            'new_account_since_merge', 'also_mapped_from', 'source_file']
 
 
-def merge_columns(kind, tgt, merge_time, retired_before, site_locations=None, encounters=None, utc_offset=-5):
+def merge_columns(kind, tgt, merge_time, retired_before, site_locations=None, encounters=None, utc_offset=-5,
+                  other_merge_times=()):
     """What happened to the target account around the merge. Users only; '' where the input to tell is missing.
     None of these say WHO did it: read them with the verdict (OK = the right person, MISMATCH = maybe not).
 
     - reactivated_and_logged_in: the account was retired before the merge (so HAI-1321 gave it the source user's
       password and step 20 un-retired it) and someone logged into it after the merge.
     - target_changed_since_merge: the user record changed after the merge, by another user ('by another user') or by
-      the account itself ('by itself'); an admin password reset shows here (so do role or name edits).
+      the account itself ('by itself'); an admin password reset shows here (so do role or name edits). A change in
+      the two days after this merge or another one (other_merge_times) is the merge's own ('by this merge', 'by a
+      later merge'). Only the last change is stored, so a later merge hides an earlier admin change.
     - target_site_encounters_* / target_other_encounters_*: encounters the account created at the site's locations
       or elsewhere, before the merge day and from the second day after it (the import's own days are left out:
       imported records keep their own dates, but the import ran into the next day). Server dates are local
@@ -447,8 +450,18 @@ def merge_columns(kind, tgt, merge_time, retired_before, site_locations=None, en
            'reactivated_and_logged_in': 'yes' if before == 'yes' and after == 'yes' else '',
            'target_force_password': tgt.get('force_password') or ''}
     changed = parse_ts(tgt.get('date_changed'))
-    if merge_time and changed and changed.replace(tzinfo=timezone.utc) - timedelta(hours=utc_offset) > merge_time:
-        who = 'by itself' if tgt.get('changed_by') == tgt['uuid'] else 'by another user'
+    changed_utc = changed.replace(tzinfo=timezone.utc) - timedelta(hours=utc_offset) if changed else None
+    if merge_time and changed_utc and changed_utc > merge_time:
+        def during(t):
+            return t - timedelta(hours=1) <= changed_utc <= t + timedelta(days=2)
+        if during(merge_time):
+            who = 'by this merge'
+        elif any(during(t) for t in other_merge_times if t > merge_time):
+            who = 'by a later merge (hides any earlier change)'
+        elif tgt.get('changed_by') == tgt['uuid']:
+            who = 'by itself'
+        else:
+            who = 'by another user'
         out['target_changed_since_merge'] = f'{who} {changed.strftime("%Y-%m-%d %H:%M")} (server time)'
     else:
         out['target_changed_since_merge'] = ''
@@ -583,7 +596,7 @@ def check(site, mapping_files, files, target_users, target_providers, meta=None,
                     target_retired=tgt.get('retired'), source_file=path,
                     **merge_columns(kind, tgt, merge_time, retired_before, site_locations,
                                     (meta or {}).get('encounters') if site_locations is not None else None,
-                                    utc_offset))
+                                    utc_offset, other_merge_times))
                 if kind == 'user' and verdict != 'SYSTEM':
                     row['new_account_since_merge'] = new_accounts_since_merge(
                         src, target_users, merge_time, exported_users | {t_uuid}, other_merge_times,

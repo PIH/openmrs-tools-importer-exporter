@@ -203,6 +203,11 @@ class LastLoginTest(unittest.TestCase):
                          'by another user 2026-12-12 09:00 (server time)')
         self.assertTrue(c.merge_columns('user', by_self, merge, None)[col].startswith('by itself'))
         self.assertEqual(c.merge_columns('user', just_before, merge, None)[col], '')
+        during = {'uuid': 't1', 'date_changed': '2026-12-09 22:30:00', 'changed_by': 'admin-uuid'}
+        self.assertTrue(c.merge_columns('user', during, merge, None)[col].startswith('by this merge'))
+        later = {'uuid': 't1', 'date_changed': '2026-12-21 20:00:00', 'changed_by': 'admin-uuid'}
+        self.assertTrue(c.merge_columns('user', later, merge, None, other_merge_times=[c.parse_ts('2026-12-21T23:54Z')])
+                        [col].startswith('by a later merge'))
         self.assertEqual(c.merge_columns('user', {'uuid': 't1', 'force_password': 'true'}, merge, None)
                          ['target_force_password'], 'true')
 

@@ -55,7 +55,9 @@ verdict):
   `target_login_after_merge`, `target_changed_since_merge` and `target_force_password`.
   - `target_changed_since_merge`: the account's `date_changed` is after the merge, `by another user` (an admin, who
     may have reset the password or edited the account) or `by itself` (the user changed their own password or
-    settings). The dump's `date_changed` is server-local time; `--server-utc-offset` (default `-5`, ZL Central) turns
+    settings). A change in the two days after this merge is `by this merge`, and one around a later merge
+    (`--other-merge-time`) is `by a later merge`: only the last change is stored, so a later merge hides an earlier
+    admin change. The dump's `date_changed` is server-local time; `--server-utc-offset` (default `-5`, ZL Central) turns
     it into UTC.
 - `--retired-log`: the merge's `mapped-users-retired-on-target-<site>.csv`. The HSN and SSPE merges gave mapped
   accounts that were retired on the target the source user's password (HAI-1321), and un-retired them. Gives
