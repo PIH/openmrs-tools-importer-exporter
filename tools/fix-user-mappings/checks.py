@@ -28,6 +28,8 @@ class TargetState:
     swap_done (case 2): X (the Central account) is already renamed to '<name>-central' (X's username ends
     with '-central') and the new account exists. x_username is X's current username.
     reuse_user_id / reuse_provider_id: the reuse account and the provider of its person, if any.
+    retired_before_merge: X is in a retired_log (the merge reactivated it): for case 1 the logs of the group's
+    own sites, for case 2 the log of any configured site (the swap then retires X instead of resetting it).
     """
     central_user_id: int
     central_person_id: int
@@ -173,7 +175,8 @@ def load_state(groups: List[Group], settings: Settings, db: Mysql) -> Tuple[Dict
     user is missing are left out. Also the current MAX(user_id): new accounts get luhn_system_id(max + 1),
     max + 2, ... in plan order."""
     f = _fetch(groups, settings, db)
-    retired, _ = _retired_logs(settings, (r.site for g in groups for r in g.rows))
+    # every configured site's log: case 2 counts X as retired before the merge if ANY merge's log lists it
+    retired, _ = _retired_logs(settings, settings.sites)
     states = {}
     for g in groups:
         o = g.owner
@@ -188,7 +191,8 @@ def load_state(groups: List[Group], settings: Settings, db: Mysql) -> Tuple[Dict
         states[o.site_user_uuid] = TargetState(
             central_user_id=x.user_id, central_person_id=x.person_id,
             central_provider_id=prov[0] if prov else None,
-            retired_before_merge=any(o.central_user_uuid in retired.get(r.site, ()) for r in g.rows),
+            retired_before_merge=any(o.central_user_uuid in retired.get(s, ())
+                                     for s in (settings.sites if o.case == '2' else {r.site for r in g.rows})),
             logged_in_since_merge=login is not None and login > merge_ms,
             existing_new_account_id=new.user_id if new else None,
             swap_done=_swap_done(o, f),
@@ -281,7 +285,8 @@ def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Option
     elif not f.acting_found:
         problems.append('acting user not found on the target')
     selected = select_site(groups, site)
-    _, log_problems = _retired_logs(settings, (r.site for g, _ in selected for r in g.rows))
+    # every configured log: case 2 reads all of them (load_state)
+    _, log_problems = _retired_logs(settings, settings.sites)
     problems.extend(log_problems)
     problems.extend(later_site_problems(groups, settings, site))
     problems.extend(case2_group_problems(groups, site))

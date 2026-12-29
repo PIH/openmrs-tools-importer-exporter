@@ -246,6 +246,20 @@ class ChecksTest(IntegrationBase):
         st, groups = self.load()
         self.assertTrue(checks.load_state(groups, st, self.db)[0][self.site.site_user_uuid].retired_before_merge)
 
+    def test_case2_retired_in_any_site_log(self):
+        """Case 2: X listed only in the retired log of a site with no row for it still counts as retired before
+        the merge (the swap retires X); a case 1 group keeps looking at its own sites' logs only."""
+        self.db.run(fake_site.add_sspe(self.site))
+        ini = self.site.settings_path
+        ini.write_text(ini.read_text().replace('[sspe]\n', '[sspe]\nretired_log = retired-sspe.csv\n'))
+        (ini.parent / 'retired-sspe.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                                     % self.site.central_user_uuid)
+        st, groups = self.load()
+        self.assertTrue(checks.load_state(groups, st, self.db)[0][self.site.site_user_uuid].retired_before_merge)
+        self.site.csv_path.write_text(self.site.csv_path.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rj-c,,'))
+        st, groups = self.load()
+        self.assertFalse(checks.load_state(groups, st, self.db)[0][self.site.site_user_uuid].retired_before_merge)
+
     def test_retired_in_later_site_log(self):
         fake_site.add_hsn(self.site)
         ini = self.site.settings_path
@@ -734,16 +748,16 @@ class TransactionTest(IntegrationBase):
             self.assertEqual(len(plans), 1)
             passwords[site] = [u for u, _ in plans[0].passwords]
             self.assertEqual(actions.parse_counts(out)[1], [plans[0].key])
-        self.assertEqual(passwords, {'cange': ['rjeanty-central'], 'hsn': ['rjeanty-hsn']})
+        self.assertEqual(passwords, {'cange': [], 'hsn': ['rjeanty-hsn']})   # X is retired, not reset
         cange_id, hsn_id = self.user_id(S.site_user_uuid), self.user_id(S.hsn_user_uuid)
         # the site person logs in as before (X's hash copied, not wiped by the HSN case 1 group)
         self.assertEqual(self.db.run("select username, password, salt, retired from users where user_id = %d;"
                                      % cange_id),
                          [['rjeanty', fake_site.SITE_PASSWORD_HASH, fake_site.SITE_PASSWORD_SALT, '0']])
-        # X's final state comes from the swap: renamed and reset (not retired: Cange's log does not list X)
-        x = self.db.run("select username, password, retired, retire_reason from users where user_id = 3;")[0]
-        self.assertEqual((x[0], x[2], x[3]), ('rjeanty-central', '0', None))
-        self.assertNotIn(x[1], (None, fake_site.SITE_PASSWORD_HASH))
+        # X's final state comes from the swap: renamed and retired (HSN's log lists X, as retired before a merge)
+        self.assertEqual(self.db.run("select username, password, salt, retired, retire_reason from users "
+                                     "where user_id = 3;"),
+                         [['rjeanty-central', None, None, '1', actions.REACTIVATED_REASON]])
         self.assertEqual(self.one("select username from users where user_id = %d;" % hsn_id), 'rjeanty-hsn')
         self.assertEqual(self.col('creator', 'encounter', S.enc1_uuid), cange_id)
         self.assertEqual(self.col('creator', 'encounter', S.late_enc_uuid), cange_id)
