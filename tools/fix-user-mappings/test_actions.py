@@ -1,6 +1,8 @@
 """Tests for actions.py: the SQL that loads export entries and moves a group's site records."""
 import re
 import unittest
+from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 import actions
 from db import Schema
@@ -105,6 +107,84 @@ class ActionsTest(unittest.TestCase):
             self.assertTrue(sql.startswith('SET @new_user = NULL, @new_person = NULL, @new_provider = NULL;'))
             self.assertTrue(sql.rstrip().endswith('WHERE @new_user IS NULL OR @new_provider IS NULL);'))
             self.assertIn("'account', ROW_COUNT();", sql)
+
+
+    def test_merge_local_winter_and_summer(self):
+        tz = ZoneInfo('America/Port-au-Prince')
+        self.assertEqual(actions.merge_local(datetime(2026, 12, 10, 2, 18, tzinfo=timezone.utc), tz),
+                         '2026-12-09 21:18:00')   # UTC-5
+        self.assertEqual(actions.merge_local(datetime(2026, 10, 22, 21, 47, tzinfo=timezone.utc), tz),
+                         '2026-10-22 17:47:00')   # DST, UTC-4
+
+
+def account_schema():
+    """schema() plus the account tables and a few columns with no date pair."""
+    s = schema()
+    s.user_columns += [('users', 'creator'), ('users', 'changed_by'), ('provider', 'creator'),
+                       ('user_role', 'user_id'), ('user_property', 'user_id'), ('notification', 'user_id')]
+    s.date_pairs.update({('users', 'creator'): 'date_created', ('users', 'changed_by'): 'date_changed',
+                         ('provider', 'creator'): 'date_created'})
+    s.has_date_created |= {'users', 'provider', 'encounter_provider'}
+    return s
+
+
+MERGE = '2026-10-22 17:47:00'
+
+
+class SinceMergeTest(unittest.TestCase):
+    def test_since_merge_skips_account_tables(self):
+        sql = actions.since_merge_moves_sql(GRP, account_schema(), 3, 7, MERGE)
+        for table in ('users', 'provider', 'user_role', 'user_property'):
+            self.assertNotIn(' %s ' % table, sql.replace("'", ' '), table)
+        self.assertIn("UPDATE encounter SET creator = @new_user WHERE creator = 3 AND date_created > '%s' "
+                      "AND @new_user IS NOT NULL;" % MERGE, sql)
+        self.assertIn("UPDATE obs SET voided_by = @new_user WHERE voided_by = 3 AND date_voided > '%s'" % MERGE, sql)
+        self.assertIn("SELECT 'COUNT', '%s', 'encounter', 'creator', 'since-merge', ROW_COUNT();" % GRP, sql)
+        self.assertEqual(sql.count('UPDATE '), sql.count("'since-merge'"))
+
+    def test_since_merge_reports_columns_without_date(self):
+        s = account_schema()
+        del s.date_pairs[('obs', 'changed_by')]
+        sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE)
+        self.assertNotIn('UPDATE obs SET changed_by', sql)
+        self.assertIn("SELECT 'NODATE', '%s', 'obs', 'changed_by', COUNT(*) FROM obs WHERE changed_by = 3;" % GRP,
+                      sql)
+        self.assertIn("SELECT 'NODATE', '%s', 'notification', 'user_id', COUNT(*) FROM notification "
+                      "WHERE user_id = 3;" % GRP, sql)
+        # provider columns: moved on tables with date_created, reported on the others
+        self.assertIn("UPDATE encounter_provider SET provider_id = @new_provider WHERE provider_id = 7 AND "
+                      "date_created > '%s' AND @new_provider IS NOT NULL;" % MERGE, sql)
+        self.assertNotIn('UPDATE orders', sql)
+        self.assertIn("SELECT 'NODATE', '%s', 'orders', 'orderer', COUNT(*) FROM orders WHERE orderer = 7;" % GRP,
+                      sql)
+
+
+class SwapTest(unittest.TestCase):
+    def test_swap_order_and_guard(self):
+        sql = actions.swap_sql(3, 'rjeanty', 'rjeanty-central', 'admin', True, None, GRP)
+        self.assertTrue(sql.startswith('SET @fix_guard'))
+        self.assertIn('@new_user IS NULL', sql.split('\n')[0])
+        rename_x = sql.index("SET username = 'rjeanty-central'")
+        rename_new = sql.index("SET username = 'rjeanty'")
+        self.assertLess(rename_x, rename_new)
+        for prop in ('authentication.secondaryType', 'authentication.totp.secret', 'allowedVisitLocations',
+                     'defaultLocale'):
+            self.assertIn("'%s'" % prop, sql)
+        self.assertIn('INSERT IGNORE INTO user_role', sql)
+        self.assertIn("'swap', ROW_COUNT();", sql)
+        self.assertNotIn("'account'", sql)
+        self.assertIn('retired = 1', sql)
+        self.assertIn(actions.REACTIVATED_REASON.replace("'", "''"), sql)
+
+    def test_swap_reset(self):
+        sql = actions.swap_sql(3, 'rjeanty', 'rjeanty-central', 'admin', False, ('HASH', 'SALT'), GRP)
+        self.assertNotIn('retired = 1', sql)
+        self.assertIn("password = 'HASH', salt = 'SALT'", sql)
+        self.assertIn("(3, 'forcePassword', 'true')", sql)
+
+    def test_swap_needs_retire_or_reset(self):
+        with self.assertRaises(ValueError):
+            actions.swap_sql(3, 'rjeanty', 'rjeanty-central', 'admin', False, None, GRP)
 
 
 if __name__ == '__main__':

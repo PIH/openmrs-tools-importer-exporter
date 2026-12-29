@@ -1,11 +1,14 @@
-"""Case 1 SQL of fix-user-mappings (HAI-1349): load the export entries, create or reuse the site person's account,
-move the site's records exactly as the export says, and retire and wipe a Central account the merge reactivated.
+"""Case 1 and 2 SQL of fix-user-mappings (HAI-1349): load the export entries, create or reuse the site person's
+account, move the site's records exactly as the export says, and retire and wipe a Central account the merge
+reactivated. Case 2 also moves everything X / P did after the merge and swaps the logins.
 
 Each function returns SQL text. The fix_entry temporary table and the @acting, @new_user and @new_provider
 variables live in one mysql session, so the caller sends a group's SQL as one script. Statements that move
 rows are followed by SELECT 'COUNT', '<group>', '<table>', '<column>', '<source>', ROW_COUNT().
 """
+from datetime import datetime
 from typing import Iterable, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from db import Schema
 from exports import Entry
@@ -16,6 +19,11 @@ BATCH = 500
 TOLERANCE_S = 1  # the importer's AUDIT_DATE_TOLERANCE_MS = 1000
 REACTIVATED_REASON = 'HAI-1349: reactivated by the merge for another person; retired again'
 SECOND_FACTOR_PROPERTIES = ('authentication.secondaryType', 'authentication.totp.secret')
+# Case 2: the login state the swap copies from X to the new account. forcePassword goes with the password: the
+# new account's own (set for its random password) is dropped, and X's, if any, is kept with X's password.
+SWAP_PROPERTIES = SECOND_FACTOR_PROPERTIES + ('allowedVisitLocations', 'defaultLocale', 'forcePassword')
+# Account tables the since-merge moves leave alone (the swap handles the accounts themselves)
+ACCOUNT_TABLES = {'users', 'user_property', 'user_role', 'provider'}
 
 # Entry keys of these tables start with a kind tag ('person' / 'encounter') that fix_entry leaves out
 _TAGGED_KEYS = {'patient', 'person_address', 'encounter_provider'}
@@ -246,3 +254,83 @@ def retire_and_wipe_sql(x_id: int, acting_user: str, reason: str, group_key: str
             + 'DELETE FROM user_property WHERE user_id = %d AND property IN (%s);\n'
             % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES))
             + _account(group_key, 'user_property'))
+
+
+def merge_local(merge_time_utc: datetime, tz: ZoneInfo) -> str:
+    """The merge time (aware, UTC) as server-local wall clock 'YYYY-MM-DD HH:MM:SS' (DST-aware)."""
+    return merge_time_utc.astimezone(tz).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, merge_local: str) -> str:
+    """Case 2: move to @new_user / @new_provider everything X / P did after the merge (server-local time).
+
+    A user column (not on an account table) moves where it is x_id and its paired date is after the merge; a
+    provider column moves where it is p_id and the row's date_created is after the merge. Run after
+    export_moves_sql, so it only counts what those left. A column without such a date is not moved and is
+    reported with SELECT 'NODATE', '<group>', '<table>', '<column>', COUNT(*). Safe to run again.
+    """
+    sql = ''
+    for columns, new, old, date_of in (
+            (schema.user_columns, '@new_user', x_id, lambda t, c: schema.date_pairs.get((t, c))),
+            (schema.provider_columns, '@new_provider', p_id,
+             lambda t, c: 'date_created' if t in schema.has_date_created else None)):
+        for table, column in columns:
+            if table in ACCOUNT_TABLES:
+                continue
+            date_col = date_of(table, column)
+            if not date_col:
+                sql += ("SELECT 'NODATE', %s, %s, %s, COUNT(*) FROM %s WHERE %s = %d;\n"
+                        % (_s(group_key), _s(table), _s(column), table, column, old))
+                continue
+            sql += ('UPDATE %s SET %s = %s WHERE %s = %d AND %s > %s AND %s IS NOT NULL;\n'
+                    % (table, column, new, column, old, date_col, _s(merge_local), new))
+            sql += _count(group_key, table, column, 'since-merge')
+    return sql
+
+
+def swap_sql(x_id: int, original_username: str, central_username: str, acting_user: str, x_retired_before: bool,
+             reset_password: Optional[Tuple[str, str]], group_key: str = '') -> str:
+    """Case 2: give the new account (@new_user) X's login, and X the '-central' name.
+
+    The new account gets X's password, salt, secret question and answer, X's user properties in
+    SWAP_PROPERTIES (each replacing the new account's; one X lacks keeps the new account's, apart from
+    forcePassword, which is dropped) and X's roles. X is renamed to central_username first (usernames are
+    unique), then the new account to original_username. X loses its password, salt, secret question and
+    answer and second-factor properties; then it is retired again (x_retired_before) or gets reset_password
+    (hash, salt) with forcePassword=true. group_key labels the COUNT lines (source 'swap'). Fails the script,
+    before any change, if @new_user is NULL.
+    """
+    if not x_retired_before and not reset_password:
+        raise ValueError('X needs retiring or a reset password')
+    props = ', '.join(_s(p) for p in SWAP_PROPERTIES)
+    count = lambda table, column: _count(group_key, table, column, 'swap')
+    sql = _guard('@new_user IS NULL') + _acting(acting_user)
+    sql += ('UPDATE users n JOIN users x ON x.user_id = %d SET n.password = x.password, n.salt = x.salt, '
+            'n.secret_question = x.secret_question, n.secret_answer = x.secret_answer, n.changed_by = @acting, '
+            'n.date_changed = NOW() WHERE n.user_id = @new_user;\n' % x_id) + count('users', 'password')
+    sql += ("DELETE n FROM user_property n LEFT JOIN user_property x ON x.user_id = %d AND x.property = n.property "
+            "WHERE n.user_id = @new_user AND n.property IN (%s) AND (x.user_id IS NOT NULL "
+            "OR n.property = 'forcePassword');\n" % (x_id, props)) + count('user_property', 'new')
+    sql += ('INSERT INTO user_property (user_id, property, property_value) SELECT @new_user, property, '
+            'property_value FROM user_property WHERE user_id = %d AND property IN (%s);\n' % (x_id, props)
+            + count('user_property', 'copied'))
+    sql += ('INSERT IGNORE INTO user_role (user_id, role) SELECT @new_user, role FROM user_role WHERE user_id = %d;\n'
+            % x_id) + count('user_role', 'role')
+    sql += ('UPDATE users SET username = %s, changed_by = @acting, date_changed = NOW() WHERE user_id = %d;\n'
+            % (_s(central_username), x_id)) + count('users', 'username')
+    sql += ('UPDATE users SET username = %s WHERE user_id = @new_user;\n' % _s(original_username)
+            + count('users', 'username'))
+    if x_retired_before:
+        login = ('password = NULL, salt = NULL, retired = 1, retired_by = @acting, date_retired = NOW(), '
+                 'retire_reason = %s' % _s(REACTIVATED_REASON))
+    else:
+        login = 'password = %s, salt = %s' % (_s(reset_password[0]), _s(reset_password[1]))
+    sql += ('UPDATE users SET %s, secret_question = NULL, secret_answer = NULL, changed_by = @acting, '
+            'date_changed = NOW() WHERE user_id = %d;\n' % (login, x_id)) + count('users', 'x_login')
+    sql += ('DELETE FROM user_property WHERE user_id = %d AND property IN (%s);\n'
+            % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES + ('forcePassword',))))
+    sql += count('user_property', 'x_wiped')
+    if not x_retired_before:
+        sql += ("INSERT INTO user_property (user_id, property, property_value) VALUES (%d, 'forcePassword', 'true');\n"
+                % x_id) + count('user_property', 'x_force')
+    return sql

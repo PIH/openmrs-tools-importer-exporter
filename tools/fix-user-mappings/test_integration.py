@@ -249,8 +249,8 @@ class ChecksTest(IntegrationBase):
         self.assertTrue(s.retired_before_merge)
 
 
-class Case1Test(IntegrationBase):
-    """Case 1 SQL on the fake site: create the site person's account, move what the export says."""
+class CaseBase(IntegrationBase):
+    """The fake site's settings, row, schema, export entries and helpers for the case SQL tests."""
 
     def setUp(self):
         super().setUp()
@@ -280,6 +280,11 @@ class Case1Test(IntegrationBase):
         return actions.create_account_sql(self.row, self.cange, self.export_user, 'admin', username, self.password,
                                           self.salt, passwords.luhn_system_id(5), lock_reason=lock_reason,
                                           export_provider=self.export_provider)
+
+
+
+class Case1Test(CaseBase):
+    """Case 1 SQL on the fake site: create the site person's account, move what the export says."""
 
     def test_case1_apply(self):
         out = self.db.run(self.create() + self.moves())
@@ -395,6 +400,117 @@ class Case1Test(IntegrationBase):
         self.assertEqual(self.one("select orderer from orders where uuid = '%s';" % S.order_uuid), '9')
         self.assertEqual(self.one("select provider_id from encounter_provider where uuid = '%s';"
                                   % fake_site.uid('ep-1')), '9')
+
+
+
+class Case2Test(CaseBase):
+    """Case 2 SQL on the fake site: create under a temporary name, move per export and since the merge, swap."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.run(fake_site.case2_seed_sql())
+
+    def state(self, retired_before):
+        if retired_before:
+            ini = self.site.settings_path
+            ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+            (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                                    % self.site.central_user_uuid)
+            self.st = inputs.load_settings(self.site.settings_path)
+            self.cange = self.st.sites['cange']
+        groups = inputs.build_groups(inputs.load_rows(self.cange), self.st)
+        self.assertEqual(checks.db_problems(groups, self.st, self.db), [])
+        return checks.load_state(groups, self.st, self.db)[0][self.key]
+
+    def since(self):
+        return actions.since_merge_moves_sql(self.key, self.schema, 3, 1,
+                                             actions.merge_local(self.cange.merge_time, self.st.server_timezone))
+
+    def apply(self, retired_before):
+        s = self.state(retired_before)
+        self.assertEqual(s.retired_before_merge, retired_before)
+        self.reset = None
+        if not retired_before:
+            self.reset_password, reset_salt = passwords.random_password(), passwords.new_salt()
+            self.reset = (passwords.openmrs_hash(self.reset_password, reset_salt), reset_salt)
+        return self.db.run(self.create(s.x_username + '-fixtmp') + self.moves() + self.since()
+                           + actions.swap_sql(3, s.x_username, s.x_username + '-central', 'admin', retired_before,
+                                              self.reset, self.key))
+
+    def full_counts(self, out):
+        return {(t, c, src): int(n) for t, c, src, n in [r[1:] for r in db.tagged(out, 'COUNT')]}
+
+    def test_case2_apply(self):
+        out = self.apply(True)
+        S = fake_site.FakeSite
+        u = self.db.run("select user_id, username, password, salt, secret_question, secret_answer, retired "
+                        "from users where uuid = '%s';" % S.site_user_uuid)[0]
+        new_id = int(u[0])
+        self.assertEqual(u[1:], ['rjeanty', fake_site.SITE_PASSWORD_HASH, fake_site.SITE_PASSWORD_SALT, 'q', 'a',
+                                 '0'])
+        props = dict(self.db.run("select property, property_value from user_property where user_id = %d;" % new_id))
+        self.assertEqual(props, {'authentication.secondaryType': 'totp',
+                                 'authentication.totp.secret': 'made-up-secret',
+                                 'allowedVisitLocations': fake_site.X_LOCATIONS, 'defaultLocale': 'fr'})
+        self.assertEqual(sorted(r for (r,) in self.db.run("select role from user_role where user_id = %d;" % new_id)),
+                         ['Data Clerk', 'Provider'])
+        x = self.db.run("select username, password, salt, secret_question, secret_answer, retired, retired_by, "
+                        "retire_reason from users where user_id = 3;")[0]
+        self.assertEqual(x, ['rjeanty-central', None, None, None, None, '1', '1', actions.REACTIVATED_REASON])
+        self.assertEqual(sorted(p for (p,) in self.db.run("select property from user_property where user_id = 3;")),
+                         ['allowedVisitLocations', 'defaultLocale', 'lastLoginTimestamp'])
+        new_prov = int(self.one("select provider_id from provider where uuid = '%s';" % S.site_provider_uuid))
+        col = lambda c, table, uuid: int(self.one("select %s from %s where uuid = '%s';" % (c, table, uuid)))
+        # per export, as case 1
+        for table, uuid in [('encounter', S.enc1_uuid), ('obs', S.obs1_uuid), ('visit', S.visit2_uuid),
+                            ('person_address', S.address_uuid)]:
+            self.assertEqual(col('creator', table, uuid), new_id, (table, uuid))
+        self.assertEqual(col('orderer', 'orders', S.order_uuid), new_prov)
+        # since the merge: everything X / P did after it
+        self.assertEqual(col('changed_by', 'encounter', S.enc2_uuid), new_id)
+        self.assertEqual(col('voided_by', 'obs', S.obs3_uuid), new_id)
+        for table, uuid in [('encounter', S.late_enc_uuid), ('obs', S.late_obs_uuid),
+                            ('person_address', S.late_address_uuid), ('encounter_provider', S.late_ep_uuid),
+                            ('encounter_provider', S.late_enc_ep_uuid)]:
+            self.assertEqual(col('creator', table, uuid), new_id, (table, uuid))
+        self.assertEqual(col('provider_id', 'encounter_provider', S.late_ep_uuid), new_prov)
+        self.assertEqual(col('provider_id', 'encounter_provider', S.late_enc_ep_uuid), new_prov)
+        # before the merge and not the site's: stays on X
+        self.assertEqual(col('creator', 'encounter', S.central_enc_uuid), 3)
+        self.assertEqual(col('creator', 'encounter', S.other_site_enc_uuid), 3)
+        self.assertEqual(col('creator', 'concept', S.concept_uuid), 3)
+        self.assertEqual(col('creator', 'obs', S.obs2_uuid), 4)
+        c = self.full_counts(out)
+        self.assertEqual(c[('encounter', 'creator', 'export')], 2)
+        self.assertEqual(c[('encounter', 'creator', 'since-merge')], 1)   # enc-late only: no double counting
+        self.assertEqual(c[('encounter_provider', 'provider_id', 'since-merge')], 2)
+        self.assertEqual(c[('users', 'username', 'swap')], 1)
+        self.assertNotIn(('users', 'creator', 'since-merge'), c)
+        # a rerun (swap done, so no swap) finds the account and moves nothing
+        again = self.db.run(actions.reuse_account_sql(self.row, S.site_user_uuid, self.cange, 'admin',
+                                                      self.export_provider) + self.moves() + self.since())
+        self.assertEqual(set(self.full_counts(again).values()), {0})
+        self.assertTrue(self.state(False).swap_done)
+
+    def test_case2_central_active_gets_reset(self):
+        self.apply(False)
+        x = self.db.run("select username, password, salt, secret_question, secret_answer, retired from users "
+                        "where user_id = 3;")[0]
+        self.assertEqual(x, ['rjeanty-central', passwords.openmrs_hash(self.reset_password, self.reset[1]),
+                             self.reset[1], None, None, '0'])
+        props = dict(self.db.run("select property, property_value from user_property where user_id = 3;"))
+        self.assertEqual(props['forcePassword'], 'true')
+        self.assertNotIn('authentication.totp.secret', props)
+        self.assertNotIn('authentication.secondaryType', props)
+        self.assertEqual(self.one("select password from users where uuid = '%s';" % self.site.site_user_uuid),
+                         fake_site.SITE_PASSWORD_HASH)
+
+    def test_swap_without_account_fails_and_changes_nothing(self):
+        with self.assertRaises(db.MysqlError) as cm:
+            self.db.run('SET @new_user = NULL;' + actions.swap_sql(3, 'rjeanty', 'rjeanty-central', 'admin', True,
+                                                                     None, self.key))
+        self.assertIn('1242', cm.exception.message)
+        self.assertEqual(self.one("select username from users where user_id = 3;"), 'rjeanty')
 
 
 if __name__ == '__main__':

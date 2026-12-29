@@ -74,6 +74,12 @@ class FakeSite:
     hsn_user_uuid = uid('hsn-rosaline')
     hsn_person_uuid = uid('hsn-rosaline-person')
     hsn_provider_uuid = uid('hsn-rosaline-prov')
+    # case 2 (case2_seed_sql)
+    clerk_role_uuid = uid('role-3')
+    central_enc_uuid = uid('enc-central')     # Central rjeanty's own, before the merge
+    late_enc_uuid = uid('enc-late')           # created by X after the merge
+    late_enc_ep_uuid = uid('enc-late-prov')
+    late_obs_uuid = uid('obs-late')
 
 
 def _ref(u):
@@ -230,3 +236,34 @@ def add_hsn(site: FakeSite, same_person: bool = True):
                                                  S.hsn_person_uuid, S.hsn_provider_uuid))
     with open(site.settings_path, 'a') as f:
         f.write('\n[hsn]\ncsv = hsn.csv\nexports = export-hsn\nmerge_time = 2026-12-10T02:18Z\nfacility = Test Clinic\n')
+
+
+CENTRAL_ENC_T = '2025-05-01 08:00:00'   # before the merge: the real Central rjeanty's own work
+SITE_PASSWORD_HASH = 'a1' * 64          # made-up stand-ins for what HAI-1321 copied onto X
+SITE_PASSWORD_SALT = 'b2' * 64
+X_LOCATIONS = 'loc-uuid-a,loc-uuid-b'
+
+
+def case2_seed_sql() -> str:
+    """Case 2 state on top of the seed: X (Central rjeanty) carries the site person's login (password, secret
+    question, 2FA, allowed locations, an extra role), has a pre-merge encounter of its own, and created an
+    encounter with an obs and an encounter provider after the merge (the site person logging in as X)."""
+    S = FakeSite
+    return """
+insert into role (role, description, uuid) values ('Data Clerk', 'entry', '%(r3)s');
+insert into user_role (user_id, role) values (3, 'Data Clerk');
+update users set password = '%(hash)s', salt = '%(salt)s', secret_question = 'q', secret_answer = 'a'
+  where user_id = 3;
+insert into user_property (user_id, property, property_value) values
+  (3, 'authentication.secondaryType', 'totp'), (3, 'authentication.totp.secret', 'made-up-secret'),
+  (3, 'allowedVisitLocations', '%(locs)s');
+insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, date_created, uuid) values
+  (4, 5, 1, '%(central_t)s', 3, '%(central_t)s', '%(central_enc)s'),
+  (5, 5, 1, '%(later)s', 3, '%(later)s', '%(late_enc)s');
+insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, date_created, uuid)
+  values (5, 1, 1, 3, '%(later)s', '%(late_enc_ep)s');
+insert into obs (person_id, concept_id, encounter_id, obs_datetime, creator, date_created, uuid)
+  values (5, 1, 5, '%(later)s', 3, '%(later)s', '%(late_obs)s');
+""" % dict(r3=S.clerk_role_uuid, hash=SITE_PASSWORD_HASH, salt=SITE_PASSWORD_SALT, locs=X_LOCATIONS,
+           central_t=CENTRAL_ENC_T, later=LATER, central_enc=S.central_enc_uuid, late_enc=S.late_enc_uuid,
+           late_enc_ep=S.late_enc_ep_uuid, late_obs=S.late_obs_uuid)
