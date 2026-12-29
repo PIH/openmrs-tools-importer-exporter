@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 ROW_COLUMNS = ['username', 'case', 'new_username', 'reuse_account_uuid', 'same_person_as',
                'central_user_uuid', 'central_provider_uuid', 'site_user_uuid',
@@ -36,7 +37,7 @@ class Site:
 @dataclass
 class Settings:
     sites: Dict[str, Site]  # ordered by merge_time
-    utc_offset: float
+    server_timezone: ZoneInfo
     acting_user: str
 
 
@@ -70,7 +71,11 @@ def load_settings(path: Path) -> Settings:
         sys.exit('cannot read settings file %s' % path)
     base = path.parent
     general = cp['general'] if cp.has_section('general') else {}
-    utc_offset = float(general.get('server_utc_offset', '-5'))
+    zone_name = general.get('server_timezone', 'America/Port-au-Prince').strip()
+    try:
+        server_timezone = ZoneInfo(zone_name)
+    except Exception:  # unknown zone, bad key, or no tz database
+        sys.exit('%s: unknown server_timezone %r' % (path, zone_name))
     acting_user = general.get('acting_user', 'admin').strip()
     sites = []
     for name in cp.sections():
@@ -93,7 +98,7 @@ def load_settings(path: Path) -> Settings:
             facility=sec['facility'].strip(),
             retired_log=base / retired if retired else None))
     sites.sort(key=lambda s: s.merge_time)
-    return Settings({s.name: s for s in sites}, utc_offset, acting_user)
+    return Settings({s.name: s for s in sites}, server_timezone, acting_user)
 
 
 def _norm_case(value: str) -> str:

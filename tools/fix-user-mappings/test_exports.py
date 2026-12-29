@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from zoneinfo import ZoneInfo
+
 import exports
 from exports import Entry
 
@@ -18,7 +20,7 @@ SU = uid('site-user-1')
 OTHER = uid('other-user')
 SP = uid('site-prov-1')
 PERSON = uid('person-1')
-OFFSET = -5
+OFFSET = ZoneInfo('America/Port-au-Prince')
 T = '2026-03-01T15:00:00.000+0000'   # 10:00 local
 L = '2026-03-01 10:00:00'
 
@@ -50,11 +52,22 @@ class ExportsTest(unittest.TestCase):
         return exports.collect_entries([self.dir], set(users), set(providers), OFFSET)
 
     def test_to_server_local(self):
-        self.assertEqual(exports.to_server_local('2026-03-01T15:00:00.000+0000', -5), L)
-        self.assertEqual(exports.to_server_local('2026-03-01T10:00:00.000-0500', -5), L)
-        self.assertEqual(exports.to_server_local('2026-03-01T10:00:00.000-05:00', -5), L)
-        self.assertEqual(exports.to_server_local('2026-03-01T15:00:00Z', -5), L)
-        self.assertEqual(exports.to_server_local('2026-03-01', -5), '2026-03-01 00:00:00')
+        f = exports.to_server_local
+        self.assertEqual(f('2026-03-01T15:00:00.000+0000', OFFSET), '2026-03-01 10:00:00')  # winter
+        self.assertEqual(f('2026-01-15T15:00:00.000+0000', OFFSET), '2026-01-15 10:00:00')
+        self.assertEqual(f('2026-07-01T16:00:00.000+0000', OFFSET), '2026-07-01 12:00:00')  # summer (DST)
+        self.assertEqual(f('2026-07-01T12:00:00.000-0400', OFFSET), '2026-07-01 12:00:00')
+        self.assertEqual(f('2026-03-01T10:00:00.000-05:00', OFFSET), L)
+        self.assertEqual(f('2026-03-01T15:00:00Z', OFFSET), L)
+        self.assertEqual(f('2026-03-01', OFFSET), '2026-03-01 00:00:00')
+        self.assertEqual(f('2026-03-01T00:00:00', OFFSET), '2026-03-01 00:00:00')
+        self.assertEqual(f('2026-03-01T23:59:59', OFFSET), '2026-03-01 23:59:59')
+
+    def test_patient_dated_before_person_uses_person_date(self):
+        early, late = '2026-03-01T15:00:00.000+0000', '2026-03-02T15:00:00.000+0000'
+        self.write('p_patient.json', {'patient': {'uuid': PERSON, **audit(date=early), 'person': {
+            'uuid': PERSON, 'dateCreated': late, 'creator': ref(OTHER)}}})
+        self.assertEqual(self.collect(), [Entry('patient', ('person', PERSON), 'creator', SU, '2026-03-02 10:00:00')])
 
     def test_encounter_and_obs(self):
         enc, grp, m1, m2 = uid('enc'), uid('grp'), uid('m1'), uid('m2')

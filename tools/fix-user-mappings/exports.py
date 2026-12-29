@@ -7,9 +7,10 @@ server-local time. The layout follows what src/services/exporterService.js write
 import json
 import re
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from zoneinfo import ZoneInfo
 
 MAPPED_DIR = 'mapped_to_existing'
 VOIDED_RECORDS_KEY = 'voidedRecordsForDispenses'  # src/services/voidedDispenseOrders.js
@@ -26,22 +27,25 @@ class Entry:
     date: Optional[str]
 
 
-def to_server_local(iso: str, utc_offset: float) -> str:
-    """Converts an exported ISO date (with an offset, Z, or date-only) to server-local 'YYYY-MM-DD HH:MM:SS'."""
+def to_server_local(iso: str, tz: ZoneInfo) -> str:
+    """Converts an exported ISO date to server-local 'YYYY-MM-DD HH:MM:SS'.
+
+    Values with an offset or Z are converted to the server time zone (DST-aware). Values without one (bare
+    dates, and the exporter's stripped midnight / second-before-midnight times) are already server wall-clock.
+    """
     m = _ISO.match(iso)
     if not m:
         raise ValueError('unrecognized date format')
-    y, mo, d, h, mi, s, _frac, tz = m.groups()
-    if h is None:  # date-only: the exporter strips midnight times, already server-local
-        return '%s-%s-%s 00:00:00' % (y, mo, d)
-    local = datetime(int(y), int(mo), int(d), int(h), int(mi), int(s))
-    if tz is not None:
-        if tz == 'Z':
-            offset = 0
+    y, mo, d, h, mi, s, _frac, off = m.groups()
+    local = datetime(int(y), int(mo), int(d), int(h or 0), int(mi or 0), int(s or 0))
+    if off is not None:
+        if off == 'Z':
+            minutes = 0
         else:
-            digits = tz[1:].replace(':', '')
-            offset = (1 if tz[0] == '+' else -1) * (int(digits[:2]) * 60 + int(digits[2:]))
-        local = local - timedelta(minutes=offset) + timedelta(hours=utc_offset)
+            digits = off[1:].replace(':', '')
+            minutes = (1 if off[0] == '+' else -1) * (int(digits[:2]) * 60 + int(digits[2:]))
+        aware = local.replace(tzinfo=timezone(timedelta(minutes=minutes)))
+        local = aware.astimezone(tz).replace(tzinfo=None)
     return local.strftime('%Y-%m-%d %H:%M:%S')
 
 
@@ -98,7 +102,7 @@ def _uuid_of(value) -> Optional[str]:
     return value if isinstance(value, str) else None
 
 
-def _key(node, rec, ctx, utc_offset) -> Optional[Tuple[str, ...]]:
+def _key(node, rec, ctx, tz) -> Optional[Tuple[str, ...]]:
     kind = node['key']
     if kind == 'uuid':
         u = rec.get('uuid')
@@ -110,7 +114,7 @@ def _key(node, rec, ctx, utc_offset) -> Optional[Tuple[str, ...]]:
         created = rec.get('dateCreated')
         if not ctx.get('person') or not isinstance(created, str):
             return None
-        return ('person', ctx['person'], to_server_local(created, utc_offset))
+        return ('person', ctx['person'], to_server_local(created, tz))
     if kind == 'encounter_provider':
         if not ctx.get('encounter'):
             return None
@@ -119,12 +123,21 @@ def _key(node, rec, ctx, utc_offset) -> Optional[Tuple[str, ...]]:
     return None
 
 
-def _local_date(rec, field, utc_offset) -> Optional[str]:
+def _local_date(rec, field, tz) -> Optional[str]:
     value = rec.get(field)
-    return to_server_local(value, utc_offset) if isinstance(value, str) else None
+    return to_server_local(value, tz) if isinstance(value, str) else None
 
 
-def _walk(node, rec, ctx, users, providers, utc_offset, out):
+def _patient_created_date(patient, date, tz) -> Optional[str]:
+    """The patient's date_created on the target: when the export's patient is dated before its person, the importer
+    sends the person's dateCreated with the patient (importerService.js, coreSaveDefaults.js), so that is stored."""
+    person_created = _local_date(patient.get('person') or {}, 'dateCreated', tz)
+    if date is not None and person_created is not None and date < person_created:
+        return person_created
+    return date
+
+
+def _walk(node, rec, ctx, users, providers, tz, out):
     if not isinstance(rec, dict):
         return
     ctx = dict(ctx)
@@ -134,12 +147,15 @@ def _walk(node, rec, ctx, users, providers, utc_offset, out):
     if node['table'] == 'encounter':
         ctx['encounter'] = rec.get('uuid')
     if node['table']:
-        key = _key(node, rec, ctx, utc_offset)
+        key = _key(node, rec, ctx, tz)
         if key is not None:
             for column, field, date_field in node['users']:
                 u = _uuid_of(rec.get(field))
                 if u in users:
-                    out.append(Entry(node['table'], key, column, u, _local_date(rec, date_field, utc_offset)))
+                    date = _local_date(rec, date_field, tz)
+                    if node['table'] == 'patient' and column == 'creator':
+                        date = _patient_created_date(rec, date, tz)
+                    out.append(Entry(node['table'], key, column, u, date))
             for column, field in node['providers']:
                 u = _uuid_of(rec.get(field))
                 if u in providers:
@@ -147,7 +163,7 @@ def _walk(node, rec, ctx, users, providers, utc_offset, out):
     for field, child in node['children'].items():
         value = rec.get(field)
         for item in (value if isinstance(value, list) else [value]):
-            _walk(child, item, ctx, users, providers, utc_offset, out)
+            _walk(child, item, ctx, users, providers, tz, out)
 
 
 def _files(export_dirs: List[Path]):
@@ -157,7 +173,7 @@ def _files(export_dirs: List[Path]):
 
 
 def collect_entries(export_dirs: List[Path], wanted_users: Set[str], wanted_providers: Set[str],
-                    utc_offset: float) -> List[Entry]:
+                    tz: ZoneInfo) -> List[Entry]:
     """Entries whose site value is a wanted user (creator/changed_by) or provider; skips mapped_to_existing/."""
     out: List[Entry] = []
     for path in _files(export_dirs):
@@ -168,7 +184,7 @@ def collect_entries(export_dirs: List[Path], wanted_users: Set[str], wanted_prov
             continue
         with open(path, encoding='utf-8') as f:
             data = json.load(f)
-        _walk(EXPORT_LAYOUT[suffix], data, {}, wanted_users, wanted_providers, utc_offset, out)
+        _walk(EXPORT_LAYOUT[suffix], data, {}, wanted_users, wanted_providers, tz, out)
     return list(dict.fromkeys(out))  # drop repeats, keep order
 
 
