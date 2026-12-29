@@ -445,13 +445,14 @@ def swap_sql(x_id: int, original_username: str, central_username: str, acting_us
     answer, second-factor properties, forcePassword, loginAttempts and lockoutTimestamp; then it is retired
     again (x_retired_before) or gets reset_password (hash, salt) with forcePassword=true. group_key labels the
     COUNT lines (source 'swap'; the renames are columns username_x / username_new). Fails the script, before
-    any change, if @new_user is NULL.
+    any change, if @new_user is NULL or X has no password or salt to copy (already wiped).
     """
     if not x_retired_before and not reset_password:
         raise ValueError('X needs retiring or a reset password')
     props = ', '.join(_s(p) for p in SWAP_PROPERTIES)
     count = lambda table, column: _count(group_key, table, column, 'swap')
-    sql = _guard('@new_user IS NULL') + _acting(acting_user)
+    sql = _guard('@new_user IS NULL OR NOT EXISTS (SELECT 1 FROM users WHERE user_id = %d AND password IS NOT NULL '
+                 'AND salt IS NOT NULL)' % x_id) + _acting(acting_user)
     sql += ('UPDATE users n JOIN users x ON x.user_id = %d SET n.password = x.password, n.salt = x.salt, '
             'n.secret_question = x.secret_question, n.secret_answer = x.secret_answer, n.changed_by = @acting, '
             'n.date_changed = NOW() WHERE n.user_id = @new_user;\n' % x_id) + count('users', 'password')

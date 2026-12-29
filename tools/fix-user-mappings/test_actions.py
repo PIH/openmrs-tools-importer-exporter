@@ -239,6 +239,10 @@ class SwapTest(unittest.TestCase):
         sql = actions.swap_sql(3, 'rjeanty', 'rjeanty-central', 'admin', True, None, GRP)
         self.assertTrue(sql.startswith('SET @fix_guard'))
         self.assertIn('@new_user IS NULL', sql.split('\n')[0])
+        # and X must still have a password and salt to copy
+        self.assertIn('NOT EXISTS (SELECT 1 FROM users WHERE user_id = 3 AND password IS NOT NULL '
+                      'AND salt IS NOT NULL)',
+                      sql.split('\n')[0])
         rename_x = sql.index("SET username = 'rjeanty-central'")
         rename_new = sql.index("SET username = 'rjeanty'")
         self.assertLess(rename_x, rename_new)

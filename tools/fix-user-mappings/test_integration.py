@@ -215,6 +215,19 @@ class ChecksTest(IntegrationBase):
         self.assertEqual(s.existing_new_account_id, 50)
         self.assertEqual(s.x_username, 'rjeanty-central')
 
+    def test_case2_central_account_wiped(self):
+        self.db.run("update users set password = NULL where user_id = 3;")
+        problem = ['cange rjeanty: case 2 but the ZL Central account has no password (already wiped?); fix by hand '
+                   'or mark manual']
+        self.assertEqual(self.problems(), problem)
+        self.db.run("update users set password = 'x', salt = NULL where user_id = 3;")
+        self.assertEqual(self.problems(), problem)
+        # after the swap X has no password by design: no problem on a rerun
+        self.db.run("update users set username = 'rjeanty-central', salt = NULL, password = NULL where user_id = 3;")
+        self.create_new_account(self.site.site_user_uuid, self.site.site_person_uuid,
+                                self.site.site_provider_uuid, 'rjeanty')
+        self.assertEqual(self.problems(), [])
+
     def test_case2_central_name_taken(self):
         self.db.run("insert into users (system_id, username, creator, date_created, person_id, uuid) "
                     "values ('9-1', 'RJeanty-Central', 1, now(), 1, 'other-uuid');")
@@ -548,6 +561,15 @@ class Case2Test(CaseBase):
         self.assertNotIn('lockoutTimestamp', props)
         self.assertEqual(self.one("select password from users where uuid = '%s';" % self.site.site_user_uuid),
                          fake_site.SITE_PASSWORD_HASH)
+
+    def test_swap_with_wiped_central_account_fails_and_changes_nothing(self):
+        self.db.run(self.create('rjeanty-fixtmp') + "update users set password = NULL, salt = NULL where user_id = 3;")
+        before = self.db.run("select user_id, username, password, salt from users order by user_id;")
+        with self.assertRaises(db.MysqlError) as cm:
+            self.db.run("SET @new_user = (SELECT user_id FROM users WHERE uuid = '%s');" % self.site.site_user_uuid
+                        + actions.swap_sql(3, 'rjeanty', 'rjeanty-central', 'admin', True, None, self.key))
+        self.assertIn('1242', cm.exception.message)
+        self.assertEqual(self.db.run("select user_id, username, password, salt from users order by user_id;"), before)
 
     def test_swap_without_account_fails_and_changes_nothing(self):
         with self.assertRaises(db.MysqlError) as cm:

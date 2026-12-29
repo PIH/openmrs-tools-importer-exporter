@@ -62,6 +62,7 @@ class _User:
     person_id: int
     username: str
     person_uuid: str
+    no_password: bool = False   # password or salt is NULL (wiped)
 
 
 @dataclass
@@ -94,7 +95,8 @@ def _fetch(groups: List[Group], settings: Settings, db: Mysql) -> _Facts:
     acting = settings.acting_user if _name_ok(settings.acting_user) else ''
     reuse = _valid_uuids({r.reuse_account_uuid for r in rows})
     out = db.run(
-        "select 'u', u.uuid, u.user_id, u.person_id, u.username, p.uuid from users u "
+        "select 'u', u.uuid, u.user_id, u.person_id, u.username, p.uuid, "
+        "(u.password is null or u.salt is null) from users u "
         "left join person p on p.person_id = u.person_id where u.uuid in (%s);"
         "select 'p', uuid, provider_id, person_id from provider where uuid in (%s);"
         "select 'pe', uuid from person where uuid in (%s);"
@@ -117,8 +119,8 @@ def _fetch(groups: List[Group], settings: Settings, db: Mysql) -> _Facts:
         except (TypeError, ValueError):
             pass
     return _Facts(
-        users={u.lower(): _User(int(i), int(p) if p is not None else 0, n, (pu or '').lower())
-               for u, i, p, n, pu in tagged(out, 'u')},
+        users={u.lower(): _User(int(i), int(p) if p is not None else 0, n, (pu or '').lower(), nopw == '1')
+               for u, i, p, n, pu, nopw in tagged(out, 'u')},
         providers={u.lower(): (int(i), int(p) if p is not None else 0) for u, i, p in tagged(out, 'p')},
         persons={u.lower() for (u,) in tagged(out, 'pe')},
         names=by_name,
@@ -336,6 +338,9 @@ def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Option
                     add(r, 'the -central username is already taken on the target')
             if r.reuse_account_uuid and r.reuse_account_uuid not in f.users:
                 add(r, 'reuse_account_uuid not found on the target')
+            if r.case == '2' and r is o and not swap_done and cu is not None and cu.no_password:
+                # the swap copies X's password and salt to the site person's account
+                add(r, 'case 2 but the ZL Central account has no password (already wiped?); fix by hand or mark manual')
             if r.case == '2' and r is o and cu is not None and own is None:
                 login = f.logins.get(cu.user_id)
                 if login is None or login <= int(settings.sites[o.site].merge_time.timestamp() * 1000):
