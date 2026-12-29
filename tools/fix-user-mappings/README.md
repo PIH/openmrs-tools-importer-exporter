@@ -23,22 +23,24 @@ Python 3.9 or later (for `zoneinfo`), standard library only. MySQL 5.6 SQL only.
 
 | `case` | Meaning | What the tool does |
 | --- | --- | --- |
-| `1` | The site person did not use X afterwards. | Creates the site person's own account (username `new_username`, the site's user, person and provider uuids, a random password, forced to change at first login), or reuses one (below). Moves the site's records from X / P to it, **only where the site's export says the record held the site user / provider** and the record's date still equals the export's (1 second tolerance). Anything else on X, such as a later edit by the ZL Central person, stays. If the merge had reactivated X (it is in the site's `retired_log`), X is retired again and its password, salt, secret question and second factor are wiped (they were copied from the site person). |
+| `1` | The site person did not use X afterwards. | Creates the site person's own account (username `new_username`, the site's user, person and provider uuids, a random password, forced to change at first login), or reuses one (below). Moves the site's records from X / P to it, **only where the site's export says the record held the site user / provider**. `changed_by`, `voided_by` and `retired_by` move only where the record's matching date still equals the export's (1 second tolerance), so a later edit by the ZL Central person stays; so do addresses and encounter providers, which have no uuid in the export. `creator` (and `date_created`) never change after the import, so a `creator` moves by its record alone, even if the import shifted its date. If the merge had reactivated X (it is in the site's `retired_log`), X is retired again and its password, salt, secret question and second factor are wiped (they were copied from the site person). |
 | `2` | The site person has been logging in as X since the merge. | Does case 1's work, then **swaps the logins**: the new account gets the original username and X's current password, salt and second factor (the site person logs in as before); X is renamed `<username>-central` and loses them (retired again if it was retired before, otherwise given a random password with a forced change). Also moves what X / P did after the merge (see Case 2 safety). |
 | `manual` | Not decided by the rules. | Listed and skipped. Fix by hand. |
 | empty or anything else | Not reviewed. | A problem: nothing runs until every row has a case. |
 
 Other columns:
 
-- `new_username`: the new account's username (case 1 without `reuse_account_uuid`). Case 2 does not use it: the
-  new account gets the original username and X becomes `<username>-central`.
+- `new_username`: the new account's username (case 1 without `reuse_account_uuid`). Two people (rows not linked
+  by `same_person_as`, in any site) may not have the same `new_username`, letter case ignored: that stops the run
+  before the database is touched. Case 2 does not use it: the new account gets the original username and X becomes
+  `<username>-central`.
 - `reuse_account_uuid`: case 1 only. An account someone already made by hand for the site person; records move to
   it and its provider (one is created on its person if it has none). Nothing new is created. Note that
   `check_user_mappings.py` still reports such rows (it reads the merge's mapping file); `--verify` is the check.
 - `same_person_as`: the site (lowercase, e.g. `hsn`) where the same person has a row for the same ZL Central
   account. The rows form one group: the earliest merge's run creates (or reuses) the account and the later site's
-  run moves its own records to it. Linked rows must have the same `case`. Running the later site first is refused
-  ("run <site> first").
+  run moves its own records to it. Linked rows must have the same `case`, `same_person_as` must name another site,
+  and a group has at most one row per site. Running the later site first is refused ("run <site> first").
 - The five uuid columns, all required on every case 1 and 2 row: `central_user_uuid`, `central_provider_uuid`
   (X and P on ZL Central), `site_user_uuid`, `site_person_uuid`, `site_provider_uuid` (the site's own, from the
   export). The site's uuids must not exist on ZL Central yet (except on an account this tool made on an earlier run).
@@ -100,7 +102,10 @@ provider_mappings = <archive>/sspe/mappings/provider_mappings.csv
 - `user_mappings` and `provider_mappings`: step 08's files with the `*.manual.csv` lines merged in. They are needed
   for **every site merged after a case 2 row's site**, as are that site's `exports`: case 2 must not move the
   records a later site imported under X / P.
-- `[general] merges` must list every site section, in merge order.
+- `[general] merges` must list every site section, in merge order. `[general]` knows only `server_timezone`,
+  `acting_user` and `merges`; an unknown key stops the run.
+- A value with a backslash (in a CSV, an export or the settings) stops the run before anything changes
+  (`stopped: ValueError`, exit 4): its meaning in SQL depends on the server's settings. Fix the value.
 
 ## Running it
 
@@ -121,9 +126,9 @@ password goes depends on where `mysql` runs, because an exported variable stays 
 - ssh: `MYSQL_PWD` does **not** reach the remote `mysql`. Keep the password in `~/.my.cnf` (mode 600) on the remote
   host, or use `--defaults-extra-file=<path on the remote host>`.
 
-The database user needs SELECT, INSERT,
-UPDATE and DELETE on the OpenMRS tables and **CREATE TEMPORARY TABLES** (the export entries go into a session
-temporary table; verify needs it too).
+The database user needs SELECT, INSERT, UPDATE and DELETE on the OpenMRS tables and **CREATE TEMPORARY TABLES**
+(the export entries go into a session temporary table; verify needs it too). Every run first prints
+`connected database: <name>`: check it is the one you mean.
 
 ### One site at a time
 
@@ -138,6 +143,10 @@ other sites' CSVs are still read for the cross-site checks.
 
    Read the files it writes (below): the problems file if it stops with exit 1, otherwise the summary, the plan
    CSV and, for case 2, the case2 file. Fix the CSV or settings and rerun until it reports no problems.
+   A dry run runs the real UPDATEs and then rolls them back, so it holds row locks while it runs: on production,
+   dry-run only in the downtime. Its counts can differ from the apply's for groups that share one ZL Central
+   account: each dry-run group is rolled back before the next one starts, so it still sees the records an earlier
+   group would have moved.
 2. **Apply**, naming the database you mean (it must equal the connected database, or nothing is changed):
 
    ```
@@ -209,8 +218,13 @@ A case 2 swap changes who owns an account that people use today, so it is slow t
 - `--apply` skips case 2 groups unless `--include-case2` is given. They show in the dry run, and a skipped group is
   noted in the case2 file.
 - Until a case 2 group runs, X stays reactivated (not retired), even when a case 1 row on the same account would
-  retire it; the swap decides X's end state. X is retired again if any site's `retired_log` lists it, otherwise it is
-  reset (random password, forced change, renamed `-central`).
+  retire it; the swap decides X's end state. X is retired again if the `retired_log` of the row's own site (or of a
+  site linked to it by `same_person_as`) lists it, otherwise it is reset (random password, forced change, renamed
+  `-central`).
+- **X in another site's `retired_log` refuses the row** ("reactivated by the <site> merge, ... mark manual"): that
+  merge copied its own site person's password, secret question and second factor onto X (migration step 15), so
+  the swap would give that person's password to the case 2 person, and X's work since then may be that person's.
+  `--verify` refuses the same input.
 - A case 2 row needs X to have logged in since the merge, a password still on X, and `-central` free as a name.
 - What case 2 moves, besides the export-driven records: user columns equal to X (`creator`, `changed_by`,
   `voided_by`, `retired_by`) on rows whose matching date is after the merge, and provider
@@ -223,13 +237,14 @@ A case 2 swap changes who owns an account that people use today, so it is slow t
   `skipped_column` in the case2 file.
 - The case2 file (`fix-case2-<time>.csv`: `site, username, item, name, count`) lists per case 2 group:
   `end_state` (`reset`, `retired` or `already_swapped`), `later_site` (each later site whose records are
-  excluded), `encounter_location` (the encounters X created since the merge, counted by location name: check that
+  excluded; `count` is the number of that site's export entries excluded, 0 when it mapped nobody onto X / P),
+  `encounter_location` (the encounters X created since the merge, counted by location name: check that
   these are the site's locations), `skipped_column` / `nodate_column` / `nofk_column` (columns that were not
   moved, with counts) and `note`. With `--site`, a group's lines carry the group owner's site and username, so a
   later site's file can show the owner's site.
-- **One ZL Central account mapped from several sites**: at most one case 2 row (group) per account; other rows
-  must be linked with `same_person_as` or marked `manual`. The swap decides the account's end state, and case 1
-  rows on the same account then keep X untouched.
+- **One ZL Central account mapped from several sites**: at most one case 2 group per account; another case 2 row
+  on it must be linked with `same_person_as` or marked `manual`. Case 1 rows on the same account are fine: the swap
+  decides the account's end state, and those case 1 rows keep X untouched.
 
 ## Output files
 
@@ -251,9 +266,13 @@ is in the name (`fix-plan-cange-<time>.csv`).
 | `fix-error-<time>.txt` | A Python traceback after an unexpected error | keep local |
 
 The new-passwords file is written (status `pending`) before the script runs, then replaced atomically with
-`committed` or `not committed` per account. `pending` after a crash or Ctrl-C means: check the database for which
-groups committed. Passwords exist only for `--apply`. Deliver them to the person by a private channel and delete
-the file afterwards.
+`committed` or `not committed` per account. After a mysql failure or a Ctrl-C during the run the tool asks the
+database which of the new accounts exist (a group's account and its password change commit together), so a
+dropped connection after a commit still shows `committed`. `not confirmed` means the database could not be asked:
+check by hand whether the account (the site user uuid) exists. `pending` is left only if the tool itself died
+before the rewrite: check the database the same way. After a Ctrl-C over ssh the remote mysql may still be
+finishing: check again before you rely on `not committed`. Passwords exist only for `--apply`. Deliver them to the
+person by a private channel and delete the file afterwards.
 
 ## Exit codes
 
@@ -262,7 +281,7 @@ the file afterwards.
 | 0 | Done (dry run, apply, verify with every check passed, lock, unlock) |
 | 1 | Problems found, nothing changed (see the problems file), or a `--verify` check failed, or a lock problem (bad name, unknown acting user, users left unlocked) |
 | 2 | Bad command line, or `--confirm-db` is not the connected database |
-| 3 | The mysql command failed part way or the run was interrupted after the passwords file existed: groups that finished are committed (see the problems file and the passwords file) |
+| 3 | The mysql command failed part way or the run was interrupted after the passwords file existed: groups that finished are committed (see the problems file and the passwords file's `status`) |
 | 4 | Database or unexpected error, or an output file exists already (`fix-error-<time>.txt` has the details) |
 | 130 | Interrupted before anything was written |
 
@@ -270,7 +289,7 @@ the file afterwards.
 
 ```
 python3 -m unittest discover -s tools/fix-user-mappings       # unit tests, no database
-tools/fix-user-mappings/tests/run-integration.sh             # MySQL 5.6 in Docker (needs Docker; about 95 s)
+tools/fix-user-mappings/tests/run-integration.sh             # MySQL 5.6 in Docker (needs Docker; about 100 s)
 ```
 
 The integration script starts the throwaway container `hai1309-test-mysql` (made-up people only) and removes it
