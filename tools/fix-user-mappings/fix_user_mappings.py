@@ -13,6 +13,7 @@ import csv
 import os
 import sys
 import time
+import traceback
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -41,18 +42,29 @@ CASE2_NOTE = ('skipped (run without --include-case2); the ZL Central account sta
               'until this case 2 group runs')
 
 
-def _write(path: Path, text: str):
-    """Write a file readable by its owner only."""
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
-        os.fchmod(f.fileno(), 0o600)
+class OutputExists(Exception):
+    """An output file of this name exists already (files are never overwritten)."""
+
+
+def _open(path: Path, overwrite: bool = False):
+    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if overwrite else os.O_EXCL)
+    try:
+        fd = os.open(str(path), flags, 0o600)
+    except FileExistsError:
+        raise OutputExists(path.name)
+    os.fchmod(fd, 0o600)
+    return fd
+
+
+def _write(path: Path, text: str, overwrite: bool = False):
+    """Write a new file readable by its owner only."""
+    with os.fdopen(_open(path, overwrite), 'w', encoding='utf-8', newline='') as f:
         f.write(text)
 
 
-def _csv(path: Path, header: List[str], rows: List[list]):
-    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8', newline='') as f:
-        os.fchmod(f.fileno(), 0o600)
+def _csv(path: Path, header: List[str], rows: List[list], overwrite: bool = False):
+    """A CSV with a BOM (utf-8-sig) so Excel reads accents right."""
+    with os.fdopen(_open(path, overwrite), 'w', encoding='utf-8-sig', newline='') as f:
         w = csv.writer(f)
         w.writerow(header)
         w.writerows(rows)
@@ -128,61 +140,101 @@ def case2_rows(plans, states, details, skipped: List[inputs.Group]) -> List[list
     return out
 
 
-def _print_summary(summary: List[list], manual: int):
+def _print_summary(summary: List[list], plans, manual: int):
     """Per site and case: rows and totals per kind. No usernames."""
     groups = Counter((l[0], l[2]) for l in summary)
+    keys: Dict[Tuple[str, str], set] = {}
+    for plan in plans:
+        for row in plan.rows:
+            keys.setdefault((row.site, row.case), set()).add(plan.key)
     totals: Dict[Tuple[str, str], Counter] = {}
     for l in summary:
         t = totals.setdefault((l[0], l[2]), Counter())
         for i, k in enumerate(KIND_NAMES):
             t[k] += l[3 + 2 * i] + (l[4 + 2 * i] or 0)
     for (site, case), n in sorted(groups.items()):
-        print('%s case %s: %d row(s); %s' % (site, case, n, ', '.join('%s %d' % (k, totals[(site, case)][k])
-                                                                      for k in KIND_NAMES)))
+        print('%s case %s: %d group(s), %d row(s); %s'
+              % (site, case, len(keys.get((site, case), ())), n,
+                 ', '.join('%s %d' % (k, totals[(site, case)][k]) for k in KIND_NAMES)))
     print('manual rows (not touched): %d' % manual)
 
 
-def main(argv=None) -> int:
+def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description='Fix users wrongly mapped by username during site merges (HAI-1349).')
     ap.add_argument('--settings', required=True, type=Path)
     ap.add_argument('--mysql', required=True, help='command that runs mysql on the ZL Central database')
     ap.add_argument('--site', help='only this site (default: all, in merge order)')
     ap.add_argument('--apply', action='store_true', help='commit the changes (default: dry run, rolled back)')
-    ap.add_argument('--confirm-db', help='database name; must equal the connected database with --apply')
+    ap.add_argument('--confirm-db', help='database name; must equal the connected database (needed with --apply)')
     ap.add_argument('--include-case2', action='store_true', help='with --apply, also run case 2 groups')
     ap.add_argument('--verify', action='store_true', help='check an applied run (not built yet)')
     ap.add_argument('--out', type=Path, help='directory for the output files (default: the settings file\'s)')
+    return ap
+
+
+def main(argv=None) -> int:
+    """Exit codes: 0 done, 1 problems found, 2 usage / wrong --confirm-db, 3 failed part way (or interrupted),
+    4 could not talk to the database, an output file exists, or an unexpected error (details in fix-error-<time>.txt)."""
+    ap = _parser()
     args = ap.parse_args(argv)
     if args.apply and not args.confirm_db:
         ap.error('--apply needs --confirm-db <database name>')
     if args.verify:
         ap.error('--verify is not built yet')
-    t0 = time.time()
+    out_dir = args.out or args.settings.resolve().parent
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    try:
+        return _run(ap, args, out_dir, stamp)
+    except OutputExists as e:
+        print('output file %s exists already; nothing was changed by this message (wait a second or use --out)' % e)
+        return 4
+    except Exception as e:
+        # the screen gets the redacted mysql message or the exception type; the traceback goes to a private file
+        shown = e.message if isinstance(e, db.MysqlError) else type(e).__name__
+        path = out_dir / ('fix-error-%s.txt' % stamp)
+        try:
+            _write(path, traceback.format_exc(), overwrite=True)
+            where = ' See %s' % path.name
+        except OSError:
+            where = ''
+        print('stopped: %s.%s' % (shown, where))
+        return 4
+
+
+def _run(ap, args, out_dir: Path, stamp: str) -> int:
     timings: Dict[str, float] = {}
 
     def phase(name, since):
         timings[name] = timings.get(name, 0.0) + time.time() - since
         return time.time()
 
+    t = time.time()
     settings = inputs.load_settings(args.settings)
     if args.site is not None:
         args.site = args.site.strip().lower()
         if args.site not in settings.sites:
             ap.error('--site must be one of: %s' % ', '.join(settings.sites))
-    out_dir = args.out or args.settings.resolve().parent
     out_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     mid = '-%s' % args.site if args.site else ''
 
     def name(kind: str, ext: str = 'csv', suffix: str = '') -> Path:
-        return out_dir / ('fix-%s%s-%s%s.%s' % (kind, mid, stamp, suffix, ext) if kind != 'passwords'
-                          else 'new-passwords%s-%s.%s' % (mid, stamp, ext))
+        if kind == 'passwords':
+            return out_dir / ('new-passwords%s-%s.%s' % (mid, stamp, ext))
+        return out_dir / ('fix-%s%s-%s%s.%s' % (kind, mid, stamp, suffix, ext))
 
+    plan_stem = name('plan', 'csv').stem
+    entries_name = '%s-entries.tsv' % plan_stem
+    for existing in [name(k, e) for k, e in (('plan', 'csv'), ('plan', 'sql'), ('summary', 'csv'), ('case2', 'csv'),
+                                             ('changes', 'csv'), ('passwords', 'csv'), ('problems', 'txt'))] \
+            + [out_dir / entries_name]:
+        if existing.exists():
+            raise OutputExists(existing.name)
     written: List[str] = []
 
-    def write_csv(path, header, rows):
-        _csv(path, header, rows)
-        written.append(path.name)
+    def write_csv(path, header, rows, overwrite=False):
+        _csv(path, header, rows, overwrite)
+        if path.name not in written:
+            written.append(path.name)
 
     def write_text(path, text):
         _write(path, text)
@@ -193,12 +245,12 @@ def main(argv=None) -> int:
     groups = inputs.build_groups([r for r in rows if r.central_user_uuid], settings)
     mysql = db.Mysql(args.mysql)
     schema = db.discover_schema(mysql)
-    if args.apply and args.confirm_db != schema.database:
+    if args.confirm_db and args.confirm_db != schema.database:
         print('--confirm-db does not match the connected database; nothing was changed.')
         return 2
     if not problems:
         problems += checks.db_problems(groups, settings, mysql, site=args.site)
-    t = phase('checks', t0)
+    t = phase('checks', t)
     if problems:
         write_text(name('problems', 'txt'), '\n'.join(problems) + '\n')
         print('%d problem(s) found; nothing was changed. See %s' % (len(problems), written[-1]))
@@ -220,25 +272,34 @@ def main(argv=None) -> int:
     t = phase('reading exports', t)
     plans = actions.build_plans(selected, states, settings, schema, entries, max_id,
                                 lock_reason=LOCK_REASON if locked else None, all_groups=groups)
-    plan_stem = name('plan', 'csv').stem
-    entries_name = '%s-entries.tsv' % plan_stem
     script = actions.run_script(plans, args.apply)
     sql_text = actions.run_script(plans, args.apply, entries_note=entries_name)
+    pw_path = name('passwords')
+    pw_header = ['username', 'temporary_password', 'status']
+    if args.apply:
+        # before the run: a password is never lost if the run or this program dies after a commit
+        write_csv(pw_path, pw_header, [[u, p, 'pending'] for plan in plans for u, p in plan.passwords])
     t = time.time()
     error = None
+    interrupted = False
     try:
         result = mysql.run(script)
     except db.MysqlError as e:
         error, result = e, e.rows
+    except KeyboardInterrupt:
+        interrupted, result = True, []
     t = phase('running the script', t)
     counts, done = actions.parse_counts(result)
     details = actions.parse_details(result)
     finished = [p for p in plans if p.key in set(done)]
 
+    if args.apply and not interrupted:
+        write_csv(pw_path, pw_header, [[u, p, 'committed' if plan.key in set(done) else 'not committed']
+                                       for plan in plans for u, p in plan.passwords], overwrite=True)
+        write_csv(name('changes'), PLAN_COLUMNS, plan_lines(finished, counts))
     write_text(out_dir / entries_name, ''.join(
         '%s\t%s\t%s\t%s\t%s\t%s\n' % (grp, e.table, '|'.join(e.key), e.column, e.site_value, e.date)
         for p in plans for grp, e in p.entries))
-    written.append(entries_name)
     write_text(name('plan', 'sql'), sql_text)
     write_csv(name('plan'), PLAN_COLUMNS, plan_lines(finished, counts))
     summary = summary_rows(finished, counts)
@@ -246,28 +307,27 @@ def main(argv=None) -> int:
     c2 = case2_rows(finished, states, details, skipped)
     if c2:
         write_csv(name('case2'), ['site', 'username', 'item', 'name', 'count'], c2)
-    if args.apply:
-        write_csv(name('changes'), PLAN_COLUMNS, plan_lines(finished, counts))
-        pw = [list(p) for plan in finished for p in plan.passwords]
-        write_csv(name('passwords'), ['username', 'temporary_password'], pw)
     if error is not None:
         write_text(name('problems', 'txt'), 'mysql failed: %s\n' % error.message)
     t = phase('writing files', t)
 
-    if error is not None:
+    if interrupted:
+        print('interrupted. %s Check the database for which groups committed.'
+              % ('The pending passwords file is kept (status pending, mode 600).' if args.apply else ''))
+    elif error is not None:
         print('mysql failed: %s' % error.message)
         print('%d group(s) %s, %d not' % (len(done), 'committed' if args.apply else 'finished (rolled back)',
                                           len(plans) - len(done)))
     else:
         print('%s: %d group(s) %s' % ('applied' if args.apply else 'dry run', len(done),
                                       'committed' if args.apply else 'rolled back'))
-    _print_summary(summary, sum(1 for r in rows if r.case == 'manual'))
+    _print_summary(summary, finished, sum(1 for r in rows if r.case == 'manual'))
     if skipped:
         print('%d case 2 group(s) skipped (use --include-case2 to run them)' % len(skipped))
     print('files: %s' % ', '.join(written))
     for label, secs in timings.items():
         print('%s: %.1f s' % (label, secs))
-    return 3 if error is not None else 0
+    return 3 if error is not None or interrupted else 0
 
 
 if __name__ == '__main__':

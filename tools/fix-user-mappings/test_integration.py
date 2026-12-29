@@ -851,7 +851,7 @@ class CliTest(IntegrationBase):
 
     def read_csv(self, path):
         import csv
-        with open(path, newline='', encoding='utf-8') as f:
+        with open(path, newline='', encoding='utf-8-sig') as f:
             return list(csv.DictReader(f))
 
     def assertNoSecrets(self, *extra):
@@ -959,7 +959,8 @@ class CliTest(IntegrationBase):
             self.assertEqual(len(files), 1)
             self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
         pw = self.read_csv(self.files('new-passwords-')[0])
-        self.assertEqual(list(pw[0]), ['username', 'temporary_password'])
+        self.assertEqual(list(pw[0]), ['username', 'temporary_password', 'status'])
+        self.assertEqual({r['status'] for r in pw}, {'committed'})
         self.assertNoSecrets(*[r['temporary_password'] for r in pw])
 
     def test_cli_site_in_file_names(self):
@@ -987,11 +988,12 @@ class CliTest(IntegrationBase):
         self.assertTrue(changes)
         self.assertEqual({r['site'] for r in changes}, {'cange'})
         pw = self.read_csv(self.files('new-passwords-')[0])
-        self.assertEqual([r['username'] for r in pw], ['rjeanty-cange'])
+        self.assertEqual([(r['username'], r['status']) for r in pw], [('rjeanty-cange', 'committed'),
+                                                                       ('rjeanty-hsn', 'not committed')])
         problems = self.files('fix-problems-')[0]
         self.assertEqual(problems.stat().st_mode & 0o777, 0o600)
         self.assertIn('1146', problems.read_text())
-        self.assertNoSecrets(pw[0]['temporary_password'])
+        self.assertNoSecrets(*[r['temporary_password'] for r in pw])
 
     def test_cli_locked_users(self):
         import fix_user_mappings
@@ -1004,3 +1006,48 @@ class CliTest(IntegrationBase):
         self.assertEqual(self.run_cli(), 0, self.stdout)
         for phase in ('reading exports', 'checks', 'running the script', 'writing files'):
             self.assertRegex(self.stdout, r'%s: [0-9.]+ s' % phase)
+
+    def test_cli_mysql_unavailable(self):
+        import subprocess
+        for command in ('false', '/nonexistent/mysql-binary'):
+            self.out = Path(self.tmp.name) / ('out-' + command.strip('/').replace('/', '_'))
+            self.out.mkdir()
+            argv = ['--settings', str(self.site.settings_path), '--mysql', command, '--out', str(self.out)]
+            proc = subprocess.run([sys.executable, str(Path(__file__).parent / 'fix_user_mappings.py')] + argv,
+                                  capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+            self.assertNotIn('Traceback', proc.stdout + proc.stderr)
+            err = self.files('fix-error-')
+            self.assertEqual(len(err), 1)
+            self.assertEqual(err[0].stat().st_mode & 0o777, 0o600)
+            self.assertIn('Traceback', err[0].read_text())
+
+    def test_cli_pending_passwords_survive_interrupt(self):
+        from unittest import mock
+        with mock.patch.object(db.Mysql, 'run', autospec=True, side_effect=lambda self_, sql, real=db.Mysql.run:
+                               (_ for _ in ()).throw(KeyboardInterrupt()) if 'START TRANSACTION' in sql
+                               else real(self_, sql)):
+            self.assertEqual(self.run_cli(apply=True, confirm=self.database, include_case2=True), 3, self.stdout)
+        pw = self.read_csv(self.files('new-passwords-')[0])
+        self.assertEqual({r['status'] for r in pw}, {'pending'})
+        self.assertEqual(self.files('fix-changes-'), [])
+        self.assertNoSecrets(*[r['temporary_password'] for r in pw])
+
+    def test_cli_existing_file_not_overwritten(self):
+        import fix_user_mappings
+        from unittest import mock
+        with mock.patch('fix_user_mappings.datetime') as dt:
+            dt.now.return_value.strftime.return_value = 'fixed'
+            self.assertEqual(self.run_cli(), 0, self.stdout)
+            self.assertEqual(self.run_cli(), 4, self.stdout)
+        self.assertIn('exists already', self.stdout)
+
+    def test_cli_confirm_db_checked_in_dry_run(self):
+        self.assertEqual(self.run_cli(confirm='wrong_db'), 2)
+        self.assertEqual(self.files('fix-plan-'), [])
+
+    def test_cli_files_listed_once(self):
+        self.assertEqual(self.run_cli(), 0, self.stdout)
+        line = [l for l in self.stdout.split('\n') if l.startswith('files:')][0]
+        self.assertEqual(line.count('-entries.tsv'), 1)
+        self.assertIn('group(s)', self.stdout)
