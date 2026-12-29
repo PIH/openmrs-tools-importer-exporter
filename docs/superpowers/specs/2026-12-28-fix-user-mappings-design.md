@@ -45,7 +45,7 @@ plan before applying it. On production they run it themselves (ssh); no AI is in
 
 ## Constraints
 
-- Python 3.8+, standard library only, like the other tools. It talks to MySQL only through a `mysql` command given
+- Python 3.9+ (for `zoneinfo`), standard library only, like the other tools. It talks to MySQL only through a `mysql` command given
   on the command line (for example `docker exec -i mysql56 mysql -u root -p… openmrs`, or the same behind `ssh` on
   production), the way `migration/` does. MySQL 5.6: no JSON functions, no window functions, no CTEs.
 - Changing `creator`, `changed_by` and the like is not possible through the REST API, so this is SQL.
@@ -83,7 +83,7 @@ New accounts' passwords (decided): random, with a forced change at first login.
 - Per site: the export directories and the merge time (UTC): Cange 2026-10-22T21:47Z, HSN 2026-12-10T02:18Z,
   SSPE 2026-12-21T23:54Z. Given in a small settings file, one section per site (CSV path, export dirs, merge time),
   since `same_person_as` needs all three sites in one run.
-- `--mysql '<command>'`, `--server-utc-offset` (default -5; database dates are server-local).
+- `--mysql '<command>'`, `server_timezone` in the settings (default `America/Port-au-Prince`; database dates are server-local wall-clock, and Haiti observes daylight saving time, so never a fixed offset).
 
 ### Checks before any change (the whole run stops on any failure, nothing changed)
 

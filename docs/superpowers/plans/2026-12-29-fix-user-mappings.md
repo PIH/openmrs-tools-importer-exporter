@@ -6,18 +6,18 @@
 
 **Architecture:** Pure Python modules build everything from the reviewed CSVs and the site exports (decisions, the exact list of site columns to move, the SQL); one `mysql` session per run executes a generated script, one transaction per account group, and prints tagged lines the tool parses back. The dry run is the same script ending each transaction with `ROLLBACK`, so its counts are exact.
 
-**Tech Stack:** Python 3.8+ standard library only (`argparse`, `configparser`, `csv`, `json`, `hashlib`, `secrets`, `subprocess`, `shlex`, `unittest`); MySQL 5.6 through a user-given `mysql` command; the MySQL 5.6 test container from `migration/tests/testdb.sh`.
+**Tech Stack:** Python 3.9+ standard library only (`zoneinfo`, `argparse`, `configparser`, `csv`, `json`, `hashlib`, `secrets`, `subprocess`, `shlex`, `unittest`); MySQL 5.6 through a user-given `mysql` command; the MySQL 5.6 test container from `migration/tests/testdb.sh`.
 
 **Spec:** `docs/superpowers/specs/2026-12-28-fix-user-mappings-design.md`
 
 ## Global Constraints
 
-- Python 3.8+, standard library only. Run tests with `python3 -m unittest discover -s tools/fix-user-mappings`.
+- Python 3.9+ (for `zoneinfo`), standard library only. Run tests with `python3 -m unittest discover -s tools/fix-user-mappings`.
 - MySQL 5.6 SQL only: no JSON functions, window functions or CTEs.
 - Never print or log a password, hash, salt, secret answer, TOTP secret, staff name or username. The screen gets counts only. Files with any of these are written mode 600 (`os.open(..., 0o600)`).
 - Export files hold patient data: read them only to collect uuids, dates and audit/provider values; never print their content.
 - The repo is public: tests and docs use made-up people only (Rosaline Jeanty / `rjeanty`, Wilner Dorvil / `wdorvil`, phone `37123456`).
-- Merge times (UTC): Cange `2026-10-22T21:47Z`, HSN `2026-12-10T02:18Z`, SSPE `2026-12-21T23:54Z`. Server UTC offset default `-5`.
+- Merge times (UTC): Cange `2026-10-22T21:47Z`, HSN `2026-12-10T02:18Z`, SSPE `2026-12-21T23:54Z`. Server time zone: setting `server_timezone`, IANA zone, default `America/Port-au-Prince` (Haiti observes DST); all server-local conversions via `zoneinfo`, never a fixed offset.
 - Audit-date match tolerance: 1 second (the importer's `AUDIT_DATE_TOLERANCE_MS = 1000`).
 - Input CSV columns read (all others ignored): `case`, `new_username`, `reuse_account_uuid`, `same_person_as`, `username`, `central_user_uuid`, `central_provider_uuid`, `site_user_uuid`, `site_person_uuid`, `site_provider_uuid`. Files may be saved by Excel as CSV UTF-8 (BOM, CRLF).
 - New and changed accounts record `--acting-user` (default `admin`) as `creator` / `changed_by` / `retired_by`, with `NOW()`.
@@ -63,8 +63,8 @@ All under `tools/fix-user-mappings/`:
 **Interfaces:**
 - Produces:
   - `@dataclass Site: name: str, csv: Path, exports: List[Path], merge_time: datetime (UTC, aware), facility: str, retired_log: Optional[Path]`
-  - `@dataclass Settings: sites: Dict[str, Site] (ordered by merge_time), utc_offset: float, acting_user: str`
-  - `load_settings(path: Path) -> Settings`: INI; `[general]` keys `server_utc_offset` (default `-5`), `acting_user` (default `admin`); one section per site with `csv`, `exports` (comma-separated), `merge_time`, `facility`, optional `retired_log`. Relative paths resolve against the settings file's directory.
+  - `@dataclass Settings: sites: Dict[str, Site] (ordered by merge_time), server_timezone: ZoneInfo, acting_user: str`
+  - `load_settings(path: Path) -> Settings`: INI; `[general]` keys `server_timezone` (default `America/Port-au-Prince`), `acting_user` (default `admin`); one section per site with `csv`, `exports` (comma-separated), `merge_time`, `facility`, optional `retired_log`. Relative paths resolve against the settings file's directory.
   - `@dataclass Row: site: str, username: str, case: str ('1'|'2'|'manual'), new_username: str, reuse_account_uuid: str, same_person_as: str, central_user_uuid, central_provider_uuid, site_user_uuid, site_person_uuid, site_provider_uuid: str`
   - `load_rows(site: Site) -> List[Row]`
   - `offline_problems(rows: List[Row], settings: Settings) -> List[str]`: problems needing no database, each `"<site> <username>: <reason>"`
@@ -115,8 +115,8 @@ All under `tools/fix-user-mappings/`:
 **Interfaces:**
 - Produces:
   - `@dataclass(frozen=True) Entry: table: str, key: Tuple[str, ...], column: str, site_value: str, date: Optional[str]` — `key` is `(uuid,)` for tables matched by uuid; `('person', person_uuid, date_created)` for `person_address`; `('encounter', encounter_uuid, provider_uuid, encounter_role_uuid)` for `encounter_provider`; `('person', person_uuid)` for `patient`. `date` is the server-local naive `'YYYY-MM-DD HH:MM:SS'` of the column's paired date (`dateCreated` for `creator`, `dateChanged` for `changed_by`; `None` for provider columns).
-  - `to_server_local(iso: str, utc_offset: float) -> str`
-  - `collect_entries(export_dirs: List[Path], wanted_users: Set[str], wanted_providers: Set[str], utc_offset: float) -> List[Entry]`: entries only where the site value is in `wanted_users` (for `creator`/`changed_by`) or `wanted_providers` (provider columns). Skips everything under `mapped_to_existing/`.
+  - `to_server_local(iso: str, tz: ZoneInfo) -> str`
+  - `collect_entries(export_dirs: List[Path], wanted_users: Set[str], wanted_providers: Set[str], tz: ZoneInfo) -> List[Entry]`: entries only where the site value is in `wanted_users` (for `creator`/`changed_by`) or `wanted_providers` (provider columns). Skips everything under `mapped_to_existing/`.
   - `site_user_file(export_dirs: List[Path], site_user_uuid: str) -> Optional[Path]` (finds `mapped_to_existing/<uuid>_user.json` anywhere under the dirs)
   - `EXPORT_LAYOUT`: the table below, as data
 
