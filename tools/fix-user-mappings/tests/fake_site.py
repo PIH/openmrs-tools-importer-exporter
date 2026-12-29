@@ -1,0 +1,166 @@
+"""A made-up site for the integration tests: export files, settings, reviewed CSV and the target seed SQL.
+
+Story: at the site, user `rosaline` (Rosaline Jeanty) did the work. In the merge she was wrongly mapped
+to Central `rjeanty`, so on the target her records say creator = rjeanty. The seed holds that state,
+plus things that must NOT move (a concept made by the real Central rjeanty, post-merge changes).
+Server local time is UTC-5 in March, so export 15:00Z is 10:00 local.
+"""
+import json
+from dataclasses import dataclass
+from pathlib import Path
+
+EXPORT_T = '2026-03-01T15:00:00.000+0000'   # 10:00 local
+EXPORT_T2 = '2026-03-02T15:00:00.000+0000'  # 10:00 local, next day
+LOCAL_T = '2026-03-01 10:00:00'
+LOCAL_T2 = '2026-03-02 10:00:00'
+LATER = '2026-11-05 09:00:00'               # after the merge (merge_time below is 2026-10-22)
+
+
+def uid(name: str) -> str:
+    """A made-up uuid-shaped id from a short name."""
+    digits = ''.join('%02x' % ord(c) for c in name)[:32].ljust(32, '0')
+    return '-'.join([digits[:8], digits[8:12], digits[12:16], digits[16:20], digits[20:32]])
+
+
+@dataclass
+class FakeSite:
+    settings_path: Path
+    csv_path: Path
+    export_dir: Path
+    seed_sql: str
+    # ids on the target (users.user_id etc.)
+    admin_id = 1
+    integration_id = 2
+    central_user_id = 3       # Central rjeanty
+    wilner_id = 4             # Wilner Dorvil (imported as himself)
+    central_provider_id = 1
+    # uuids
+    central_user_uuid = uid('central-rjeanty')
+    central_provider_uuid = uid('central-rjeanty-prov')
+    central_person_uuid = uid('central-rjeanty-person')
+    site_user_uuid = uid('site-rosaline')
+    site_person_uuid = uid('site-rosaline-person')
+    site_provider_uuid = uid('site-rosaline-prov')
+    wilner_uuid = uid('site-wilner')
+    patient_uuid = uid('patient-person')
+    visit_uuid = uid('visit-1')
+    enc1_uuid = uid('enc-1')
+    enc2_uuid = uid('enc-2')
+    obs1_uuid = uid('obs-1')
+    obs2_uuid = uid('obs-2')      # by Wilner
+    obs3_uuid = uid('obs-3')      # voided by Central after the merge
+    order_uuid = uid('order-1')
+    role_uuid = uid('enc-role')
+    concept_uuid = uid('concept-1')
+    late_ep_uuid = uid('enc-prov-late')
+
+
+def _ref(u):
+    return {'uuid': u}
+
+
+def _audit(user, date=EXPORT_T, changed_by=None, changed=None):
+    rec = {'creator': _ref(user), 'dateCreated': date}
+    if changed_by:
+        rec['changedBy'] = _ref(changed_by)
+        rec['dateChanged'] = changed
+    return rec
+
+
+def _write(path: Path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def build(tmp: Path) -> FakeSite:
+    S = FakeSite
+    exp = tmp / 'export'
+    # site user file (mapped to Central) and an imported, non-mapped user
+    _write(exp / 'mapped_to_existing' / (S.site_user_uuid + '_user.json'),
+           {'uuid': S.site_user_uuid, 'person': {'uuid': S.site_person_uuid}, **_audit(S.wilner_uuid)})
+    _write(exp / ('%s_user.json' % S.wilner_uuid),
+           {'uuid': S.wilner_uuid, 'person': {'uuid': uid('wilner-person')}, **_audit(S.site_user_uuid)})
+    _write(exp / 'mapped_to_existing' / (S.site_provider_uuid + '_provider.json'),
+           {'uuid': S.site_provider_uuid, 'person': {'uuid': S.site_person_uuid}, **_audit(S.site_user_uuid)})
+    _write(exp / 'p1_patient.json', {
+        'patient': {'uuid': S.patient_uuid, **_audit(S.site_user_uuid),
+                    'person': {'uuid': S.patient_uuid, **_audit(S.site_user_uuid), 'names': [
+                        {'uuid': uid('name-1'), **_audit(S.site_user_uuid)}]}},
+        'visits': [{'uuid': S.visit_uuid, **_audit(S.site_user_uuid)}],
+        'encounters': [
+            {'uuid': S.enc1_uuid, **_audit(S.site_user_uuid),
+             'encounterProviders': [{'provider': _ref(S.site_provider_uuid), 'encounterRole': _ref(S.role_uuid),
+                                     **_audit(S.site_user_uuid)}],
+             'obs': [{'uuid': S.obs1_uuid, **_audit(S.site_user_uuid), 'groupMembers': []},
+                     {'uuid': S.obs2_uuid, **_audit(S.wilner_uuid), 'groupMembers': []},
+                     {'uuid': S.obs3_uuid, **_audit(S.site_user_uuid), 'groupMembers': []}]},
+            {'uuid': S.enc2_uuid, **_audit(S.site_user_uuid, EXPORT_T, S.site_user_uuid, EXPORT_T2),
+             'encounterProviders': [], 'obs': []}],
+        'drugOrders': [{'uuid': S.order_uuid, 'orderer': _ref(S.site_provider_uuid), **_audit(S.site_user_uuid)}]})
+
+    (tmp / 'cange.csv').write_text(
+        'username,case,new_username,reuse_account_uuid,same_person_as,central_user_uuid,central_provider_uuid,'
+        'site_user_uuid,site_person_uuid,site_provider_uuid\n'
+        'rosaline,2,,,,%s,%s,%s,%s,%s\n' % (S.central_user_uuid, S.central_provider_uuid, S.site_user_uuid,
+                                           S.site_person_uuid, S.site_provider_uuid))
+    (tmp / 'settings.ini').write_text(
+        '[general]\nserver_timezone = America/Port-au-Prince\nacting_user = admin\n\n'
+        '[cange]\ncsv = cange.csv\nexports = export\nmerge_time = 2026-10-22T21:47Z\nfacility = Test Clinic\n')
+
+    seed = """
+set foreign_key_checks = 0;
+insert into person (person_id, gender, creator, date_created, uuid) values
+  (1, 'M', 1, '2020-01-01 00:00:00', '%(p_admin)s'),
+  (2, 'M', 1, '2020-01-01 00:00:00', '%(p_int)s'),
+  (3, 'F', 1, '2020-01-01 00:00:00', '%(p_central)s'),
+  (4, 'M', 1, '%(t)s', '%(p_wilner)s'),
+  (5, 'F', 3, '%(t2)s', '%(patient)s');
+insert into person_name (person_id, given_name, family_name, preferred, creator, date_created, uuid) values
+  (3, 'Rosaline', 'Jeanty', 1, 1, '2020-01-01 00:00:00', '%(n_central)s'),
+  (5, 'Test', 'Patient', 1, 3, '%(t)s', '%(n_patient)s');
+insert into users (user_id, system_id, username, password, salt, creator, date_created, person_id, uuid) values
+  (1, 'admin', 'admin', 'x', 'x', 1, '2020-01-01 00:00:00', 1, '%(u_admin)s'),
+  (2, 'ccIntegrationUser', 'ccIntegrationUser', 'x', 'x', 1, '2020-01-01 00:00:00', 2, '%(u_int)s'),
+  (3, 'rjeanty', 'rjeanty', 'x', 'x', 1, '2020-01-01 00:00:00', 3, '%(central_user)s'),
+  (4, 'wdorvil', 'wdorvil', 'x', 'x', 1, '%(t)s', 4, '%(wilner)s');
+insert into role (role, description, uuid) values
+  ('System Developer', 'all', '%(r1)s'), ('Provider', 'clinician', '%(r2)s');
+insert into user_role (user_id, role) values (1, 'System Developer'), (2, 'System Developer'),
+  (3, 'Provider'), (4, 'Provider');
+insert into providermanagement_provider_role (provider_role_id, name, creator, date_created, uuid)
+  values (1, 'Clinician', 1, '2020-01-01 00:00:00', '%(pr)s');
+insert into provider (provider_id, person_id, identifier, provider_role_id, creator, date_created, uuid)
+  values (1, 3, 'rjeanty', 1, 1, '2020-01-01 00:00:00', '%(central_prov)s');
+insert into encounter_role (encounter_role_id, name, creator, date_created, uuid)
+  values (1, 'Clinician', 1, '2020-01-01 00:00:00', '%(role)s');
+insert into concept (concept_id, short_name, creator, date_created, uuid)
+  values (1, 'Made by Central', 3, '2020-06-01 00:00:00', '%(concept)s');
+insert into patient (patient_id, creator, date_created) values (5, 3, '%(t2)s');
+insert into visit (visit_id, patient_id, date_started, creator, date_created, uuid)
+  values (1, 5, '%(t)s', 3, '%(t)s', '%(visit)s');
+insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, date_created, uuid)
+  values (1, 5, 1, '%(t)s', 3, '%(t)s', '%(enc1)s');
+-- enc2: site user changed it in the export (3 Mar); on the target Central changed it later (post-merge)
+insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, date_created,
+                       changed_by, date_changed, uuid)
+  values (2, 5, 1, '%(t)s', 3, '%(t)s', 3, '%(later)s', '%(enc2)s');
+insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, date_created, uuid)
+  values (1, 1, 1, 3, '%(t)s', '%(ep1)s'), (1, 1, 1, 3, '%(later)s', '%(ep_late)s');
+insert into obs (person_id, concept_id, encounter_id, obs_datetime, creator, date_created, uuid) values
+  (5, 1, 1, '%(t)s', 3, '%(t)s', '%(obs1)s'),
+  (5, 1, 1, '%(t)s', 4, '%(t)s', '%(obs2)s');
+insert into obs (person_id, concept_id, encounter_id, obs_datetime, creator, date_created,
+                 voided, voided_by, date_voided, uuid)
+  values (5, 1, 1, '%(t)s', 3, '%(t)s', 1, 3, '%(later)s', '%(obs3)s');
+insert into orders (concept_id, orderer, patient_id, encounter_id, creator, date_created, uuid)
+  values (1, 1, 5, 1, 3, '%(t)s', '%(order)s');
+set foreign_key_checks = 1;
+""" % dict(
+        t=LOCAL_T, t2=LOCAL_T2, later=LATER, patient=S.patient_uuid, visit=S.visit_uuid, enc1=S.enc1_uuid,
+        enc2=S.enc2_uuid, obs1=S.obs1_uuid, obs2=S.obs2_uuid, obs3=S.obs3_uuid, order=S.order_uuid,
+        role=S.role_uuid, concept=S.concept_uuid, central_user=S.central_user_uuid,
+        central_prov=S.central_provider_uuid, wilner=S.wilner_uuid, ep_late=S.late_ep_uuid,
+        p_admin=uid('p-admin'), p_int=uid('p-int'), p_central=S.central_person_uuid, p_wilner=uid('wilner-person'),
+        n_central=uid('n-central'), n_patient=uid('name-1'), u_admin=uid('u-admin'), u_int=uid('u-int'),
+        r1=uid('role-1'), r2=uid('role-2'), pr=uid('prov-role'), ep1=uid('ep-1'))
+    return FakeSite(tmp / 'settings.ini', tmp / 'cange.csv', exp, seed)
