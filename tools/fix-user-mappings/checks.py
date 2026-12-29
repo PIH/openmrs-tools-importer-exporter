@@ -8,6 +8,7 @@ import csv
 import json
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from db import Mysql, tagged
@@ -28,8 +29,9 @@ class TargetState:
     swap_done (case 2): X (the Central account) is already renamed to '<name>-central' (X's username ends
     with '-central') and the new account exists. x_username is X's current username.
     reuse_user_id / reuse_provider_id: the reuse account and the provider of its person, if any.
-    retired_before_merge: X is in a retired_log (the merge reactivated it): for case 1 the logs of the group's
-    own sites, for case 2 the log of any configured site (the swap then retires X instead of resetting it).
+    retired_before_merge: X is in the retired_log of one of the group's own sites (that merge reactivated it for
+    this person). Case 1 then retires X again; case 2's swap retires X instead of resetting it. For case 2, X in
+    any other site's log is refused (reactivated_problems).
     """
     central_user_id: int
     central_person_id: int
@@ -177,7 +179,6 @@ def load_state(groups: List[Group], settings: Settings, db: Mysql) -> Tuple[Dict
     user is missing are left out. Also the current MAX(user_id): new accounts get luhn_system_id(max + 1),
     max + 2, ... in plan order."""
     f = _fetch(groups, settings, db)
-    # every configured site's log: case 2 counts X as retired before the merge if ANY merge's log lists it
     retired, _ = _retired_logs(settings, settings.sites)
     states = {}
     for g in groups:
@@ -193,8 +194,7 @@ def load_state(groups: List[Group], settings: Settings, db: Mysql) -> Tuple[Dict
         states[o.site_user_uuid] = TargetState(
             central_user_id=x.user_id, central_person_id=x.person_id,
             central_provider_id=prov[0] if prov else None,
-            retired_before_merge=any(o.central_user_uuid in retired.get(s, ())
-                                     for s in (settings.sites if o.case == '2' else {r.site for r in g.rows})),
+            retired_before_merge=any(o.central_user_uuid in retired.get(s, ()) for s in {r.site for r in g.rows}),
             logged_in_since_merge=login is not None and login > merge_ms,
             existing_new_account_id=new.user_id if new else None,
             swap_done=_swap_done(o, f),
@@ -204,11 +204,8 @@ def load_state(groups: List[Group], settings: Settings, db: Mysql) -> Tuple[Dict
     return states, f.max_user_id
 
 
-def _export_person(settings: Settings, r: Row) -> Optional[str]:
-    """person.uuid of the site user's export file; None when there is no file or it has no person."""
-    path = site_user_file(settings.sites[r.site].exports, r.site_user_uuid)
-    if path is None:
-        return None
+def _export_person(path: Path) -> Optional[str]:
+    """person.uuid of a site user's export file; None when it cannot be read or has no person."""
     try:
         person = json.loads(path.read_text(encoding='utf-8')).get('person')
     except (OSError, ValueError):
@@ -255,6 +252,29 @@ def later_site_problems(groups: List[Group], settings: Settings, site: Optional[
     return problems
 
 
+def reactivated_problems(groups: List[Group], settings: Settings, site: Optional[str] = None) -> List[str]:
+    """Case 2 rows whose ZL Central account is in the retired_log of another site: that merge reactivated X and
+    copied its own site person's password (and secret question, second factor) onto it (migration step 15,
+    HAI-1321/1334/1335), so X's login may not be this row's person's, and X's work since then may be that other
+    person's. Such rows must be marked manual. X in the log of the row's own site, or of another site of its
+    same_person_as group (the same person), is fine: the password is that person's own, and the swap retires X.
+    Reads only the logs; with `site`, only that site's rows."""
+    retired, _ = _retired_logs(settings, settings.sites)
+    problems: List[str] = []
+    for g, rows in select_site(groups, site):
+        own_sites = {r.site for r in g.rows}
+        for r in rows:
+            if r.case != '2':
+                continue
+            for s in settings.sites:
+                if s not in own_sites and r.central_user_uuid in retired.get(s, ()):
+                    p = ("%s %s: case 2 but the ZL Central account was reactivated by the %s merge, which copied "
+                         "that person's password; mark manual" % (r.site, r.username, s))
+                    if p not in problems:
+                        problems.append(p)
+    return problems
+
+
 def case2_group_problems(groups: List[Group], site: Optional[str] = None) -> List[str]:
     """Case 2 rows whose ZL Central account another, unlinked case 2 group also maps: the swap gives X's login to
     one person only, so such rows must be linked with same_person_as or marked manual. Case 1 groups beside one
@@ -287,10 +307,11 @@ def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Option
     elif not f.acting_found:
         problems.append('acting user not found on the target')
     selected = select_site(groups, site)
-    # every configured log: case 2 reads all of them (load_state)
+    # every configured log: case 2 rows are checked against all of them (reactivated_problems)
     _, log_problems = _retired_logs(settings, settings.sites)
     problems.extend(log_problems)
     problems.extend(later_site_problems(groups, settings, site))
+    problems.extend(reactivated_problems(groups, settings, site))
     problems.extend(case2_group_problems(groups, site))
     for g, rows in selected:
         o = g.owner
@@ -315,9 +336,11 @@ def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Option
                 add(r, 'ZL Central provider not found on the target')
             elif cu is not None and prov[1] != cu.person_id:
                 add(r, 'ZL Central provider belongs to another person than the user')
-            if site_user_file(settings.sites[r.site].exports, r.site_user_uuid) is None:
+            # the export index is built once per site (exports.mapped_index), not walked per row
+            user_file = site_user_file(settings.sites[r.site].exports, r.site_user_uuid)
+            if user_file is None:
                 add(r, 'site user export file not found')
-            elif _export_person(settings, r) != r.site_person_uuid:
+            elif _export_person(user_file) != r.site_person_uuid:
                 add(r, 'site user export file has another person than site_person_uuid')
             # the site's own ids must not be on the target, except the owner's account from an earlier run
             if not (r is o and own is not None):

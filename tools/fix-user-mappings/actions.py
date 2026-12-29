@@ -11,7 +11,6 @@ in its own transaction (COMMIT with --apply, ROLLBACK for a dry run), and parse_
 output back.
 """
 import json
-from functools import lru_cache
 from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import count
@@ -21,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from checks import TargetState
 from db import Schema
-from exports import MAPPED_DIR, Entry, collect_entries, layout_columns
+from exports import Entry, collect_entries, layout_columns, mapped_file
 from inputs import Group, Row, Settings, Site, load_mapping_file
 from passwords import luhn_system_id, new_salt, openmrs_hash, random_password
 
@@ -57,6 +56,19 @@ USER_ENTRY_COLUMNS = {'creator', 'changed_by'}  # Entry columns holding a user; 
 
 # Entry keys of these tables start with a kind tag ('person' / 'encounter') that fix_entry leaves out
 _TAGGED_KEYS = {'patient', 'person_address', 'encounter_provider'}
+# Tables whose export record has no uuid: their user columns always match the paired date too
+DATE_KEYED_TABLES = {'person_address', 'encounter_provider'}
+
+
+def match_date(table: str, column: str) -> bool:
+    """Whether an export entry of a user column must also match its paired date (within a second).
+
+    Not for creator on a uuid-keyed table or patient: creator and date_created never change after the import
+    inserts the row, so the record key and creator = X already pin it (a date that drifted in the import, e.g. DST
+    or a stripped midnight, must not leave it behind). changed_by / voided_by / retired_by can change again on ZL
+    Central after the merge, and person_address / encounter_provider have no uuid, so those keep the date.
+    """
+    return column != 'creator' or table in DATE_KEYED_TABLES
 
 
 def _s(value) -> str:
@@ -146,8 +158,9 @@ def _join(table: str) -> str:
 def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterable[Entry]) -> str:
     """Move the group's site records off X / P exactly where the entries say, one UPDATE per (table, column).
 
-    A user column moves from x_id to @new_user only where its paired date still equals the entry's date
-    (within a second). A provider column moves from p_id to @new_provider where the record is the entry's;
+    A user column moves from x_id to @new_user where the record is the entry's and, unless match_date says
+    otherwise (creator on a uuid-keyed table or patient), its paired date still equals the entry's date (within a
+    second). A provider column moves from p_id to @new_provider where the record is the entry's;
     encounter providers (no uuid in the export) also need date_created to equal the entry's, so a later
     encounter provider with the same encounter and role stays. A (table, column) that is not a user column
     with a date or a provider column on the target is not moved and is reported with SELECT 'SKIP', ...
@@ -161,7 +174,8 @@ def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterab
             new, old = '@new_provider', p_id
             date_col = 'date_created' if table == 'encounter_provider' else None
         elif (table, column) in users and (table, column) in schema.date_pairs:
-            new, old, date_col = '@new_user', x_id, schema.date_pairs[(table, column)]
+            new, old = '@new_user', x_id
+            date_col = schema.date_pairs[(table, column)] if match_date(table, column) else None
         else:
             sql += ("SELECT 'SKIP', %s, %s, %s, COUNT(*) FROM fix_entry e WHERE %s;\n"
                     % (_s(group_key), _s(table), _s(column), on))
@@ -338,8 +352,8 @@ def later_site_entries(settings: Settings, site: str, central_user_uuid: str,
 def _not_imported(exclude: str, table: str, column: str, date_col: Optional[str]) -> str:
     """' AND NOT EXISTS (...)': the row's column is not one a later site's import set (fix_entry group
     `exclude`), matched as export_moves_sql matches: by uuid, by person uuid (patient; person_address with its
-    date_created), by encounter uuid and role (encounter_provider), and the paired date (within a second; an
-    entry without a date matches any). Uses fix_entry's (grp, tbl, col, k1) key."""
+    date_created), by encounter uuid and role (encounter_provider), and, when date_col is given, the paired date
+    (within a second; an entry without a date matches any). Uses fix_entry's (grp, tbl, col, k1) key."""
     if table == 'patient':
         key = 'e.k1 = (SELECT uuid FROM person WHERE person_id = t.patient_id)'
     elif table == 'person_address':
@@ -357,13 +371,13 @@ def _not_imported(exclude: str, table: str, column: str, date_col: Optional[str]
 
 
 def _since_condition(table: str, column: str, old: int, date_col: str, merge_at: str, exclude: str,
-                     match_date: bool, guard: str = '') -> str:
+                     dated: bool, guard: str = '') -> str:
     """WHERE of a since-merge move (target alias t): column = old, date_col after the merge, the guard (e.g.
     ' AND @new_user IS NOT NULL'), and, for a (table, column) an export can hold, not one a later site's import
-    set (see _not_imported)."""
+    set (see _not_imported; matched with the date when `dated` and match_date say so, as export_moves_sql)."""
     cond = 't.%s = %d AND t.%s > %s%s' % (column, old, date_col, _s(merge_at), guard)
     if (table, column) in layout_columns():
-        cond += _not_imported(exclude, table, column, date_col if match_date else None)
+        cond += _not_imported(exclude, table, column, date_col if dated and match_date(table, column) else None)
     return cond
 
 
@@ -402,9 +416,9 @@ def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, 
                                                 % (tag, q(group_key), q(table), q(column), table, where))
     after = lambda date_col: ' AND %s > %s' % (date_col, q(merge_at))
 
-    def move(table, column, new, old, date_col, match_date):
+    def move(table, column, new, old, date_col, dated):
         return ('UPDATE %s t SET t.%s = %s WHERE %s;\n'
-                % (table, column, new, _since_condition(table, column, old, date_col, merge_at, exclude, match_date,
+                % (table, column, new, _since_condition(table, column, old, date_col, merge_at, exclude, dated,
                                                         ' AND %s IS NOT NULL' % new))
                 + _count(group_key, table, column, 'since-merge'))
 
@@ -502,22 +516,9 @@ def _row_entries(entries_by_site: Dict[str, List[Entry]], row: Row) -> List[Entr
     return _pick(entries_by_site[row.site], {row.site_user_uuid}, {row.site_provider_uuid})
 
 
-@lru_cache(maxsize=None)
-def _mapped_index(export_dirs: Tuple[Path, ...]) -> Dict[str, Path]:
-    """File name -> path of every file under a mapped_to_existing/ directory of the export dirs (first dir wins),
-    built once per set of export dirs (one walk of the tree instead of one per group)."""
-    index: Dict[str, Path] = {}
-    for d in export_dirs:
-        for mapped in sorted(Path(d).rglob(MAPPED_DIR)):
-            if mapped.is_dir():
-                for path in sorted(mapped.iterdir()):
-                    index.setdefault(path.name, path)
-    return index
-
-
 def _mapped_json(export_dirs: List[Path], uuid: str, suffix: str) -> Optional[dict]:
     """The mapped_to_existing/<uuid><suffix> export file (the site's _user.json / _provider.json), or None."""
-    path = _mapped_index(tuple(Path(d) for d in export_dirs)).get(uuid + suffix)
+    path = mapped_file(export_dirs, uuid + suffix)
     return json.loads(path.read_text(encoding='utf-8')) if path else None
 
 
@@ -579,7 +580,8 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
     Owner row: case 1 creates the account (named new_username), or reuses reuse_account_uuid; case 2 creates it
     as '<X's username>-fixtmp'. If the account exists already (an earlier run) it is only looked up: no create,
     no password, no system id. Then the export moves; case 2 then (unless the swap is done) loads the later
-    sites' entries under exclude_key, reports 'LATER' per later site and the encounters by location, moves what
+    sites' entries under exclude_key, reports 'LATER' per later site (with the number of its entries excluded)
+    and the encounters by location, moves what
     X / P did since the merge and swaps the logins (X's reset password made here when X was not retired before
     the merge). Later rows (same_person_as), in merge order, move their own site's entries from their own row's
     Central user and provider (@row_x / @row_p, looked up by uuid; the script fails if either is missing) onto
@@ -626,9 +628,10 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                                                         o.central_provider_uuid):
                 if name not in entries_by_site:
                     raise ValueError('%s: no entries collected for later site %s' % (o.site, name))
+                picked = _pick(entries_by_site[name], users, providers)
                 plan.later_sites.append(name)
-                plan.entries += [(exclude, e) for e in _pick(entries_by_site[name], users, providers)]
-                plan.sql += "SELECT 'LATER', %s, %s;\n" % (_s(key), _s(name))
+                plan.entries += [(exclude, e) for e in picked]
+                plan.sql += "SELECT 'LATER', %s, %s, %d;\n" % (_s(key), _s(name), len(picked))
             plan.sql += since_merge_moves_sql(key, schema, x, p, merge_local(owner_site.merge_time,
                                                                             settings.server_timezone), exclude)
             reset = None
@@ -711,10 +714,10 @@ def parse_counts(rows: List[List[Optional[str]]]) -> Tuple[Dict[str, List[Tuple[
 @dataclass
 class Details:
     """The other lines of a run, per group key: encounter_locations ('ENCLOC': location name or '(none)',
-    encounters the since-merge moves), later_sites ('LATER'), reports ('SKIP', 'NODATE', 'NOFK': tag, table,
+    encounters the since-merge moves), later_sites ('LATER': site, entries excluded), reports ('SKIP', 'NODATE', 'NOFK': tag, table,
     column, rows not moved)."""
     encounter_locations: Dict[str, List[Tuple[str, int]]]
-    later_sites: Dict[str, List[str]]
+    later_sites: Dict[str, List[Tuple[str, int]]]
     reports: Dict[str, List[Tuple[str, str, str, int]]]
 
 
@@ -726,8 +729,8 @@ def parse_details(rows: List[List[Optional[str]]]) -> Details:
             continue
         if r[0] == 'ENCLOC' and len(r) == 4:
             d.encounter_locations.setdefault(r[1], []).append((r[2] if r[2] is not None else '(none)', int(r[3])))
-        elif r[0] == 'LATER' and len(r) == 3:
-            d.later_sites.setdefault(r[1], []).append(r[2])
+        elif r[0] == 'LATER' and len(r) == 4:
+            d.later_sites.setdefault(r[1], []).append((r[2], int(r[3])))
         elif r[0] in ('SKIP', 'NODATE', 'NOFK') and len(r) == 5:
             d.reports.setdefault(r[1], []).append((r[0], r[2], r[3], int(r[4])))
     return d

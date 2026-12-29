@@ -49,11 +49,23 @@ class ActionsTest(unittest.TestCase):
         self.assertIn('t.date_changed', sql)
 
     def test_moves_need_value_and_date(self):
-        sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry('obs', ('o1',))])
-        self.assertIn('t.creator = 3', sql)
-        self.assertIn('ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.dt)) <= 1', sql)
-        self.assertIn('SET t.creator = @new_user', sql)
+        sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry('obs', ('o1',), 'changed_by')])
+        self.assertIn('t.changed_by = 3', sql)
+        self.assertIn('ABS(TIMESTAMPDIFF(SECOND, t.date_changed, e.dt)) <= 1', sql)
+        self.assertIn('SET t.changed_by = @new_user', sql)
         self.assertIn('@new_user IS NOT NULL', sql)
+
+    def test_creator_matches_by_record_only(self):
+        """creator never changes after the import inserts the row: a uuid-keyed record (and patient) moves by its
+        key and creator = X alone; person_address and encounter_provider (no uuid in the export) keep the date."""
+        for table, key in (('obs', ('o1',)), ('patient', ('person', 'p1'))):
+            sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry(table, key)])
+            self.assertIn('t.creator = 3', sql)
+            self.assertNotIn('TIMESTAMPDIFF(SECOND, t.date_created, e.dt)', sql, table)
+        for table, key in (('person_address', ('person', 'p1', L)), ('encounter_provider', ('encounter', 'e1', SP,
+                                                                                            'r1'))):
+            sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry(table, key)])
+            self.assertIn('ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.dt)) <= 1', sql, table)
 
     def test_provider_moves(self):
         entries = [entry('orders', ('o1',), 'orderer', SP),
@@ -146,10 +158,12 @@ class SinceMergeTest(unittest.TestCase):
         sql = actions.since_merge_moves_sql(GRP, account_schema(), 3, 7, MERGE, EXCL)
         for table in ('users', 'provider', 'user_role', 'user_property'):
             self.assertNotIn(' %s ' % table, sql.replace("'", ' '), table)
+        # creator: a later site's record is excluded by its uuid alone (its date may have drifted)
         self.assertIn("UPDATE encounter t SET t.creator = @new_user WHERE t.creator = 3 AND t.date_created > '%s' "
                       "AND @new_user IS NOT NULL AND NOT EXISTS (SELECT 1 FROM fix_entry e WHERE e.grp = '%s' "
-                      "AND e.tbl = 'encounter' AND e.col = 'creator' AND e.k1 = t.uuid AND (e.dt IS NULL OR "
-                      "ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.dt)) <= 1));" % (MERGE, EXCL), sql)
+                      "AND e.tbl = 'encounter' AND e.col = 'creator' AND e.k1 = t.uuid);" % (MERGE, EXCL), sql)
+        self.assertIn("AND e.tbl = 'encounter' AND e.col = 'changed_by' AND e.k1 = t.uuid AND (e.dt IS NULL OR "
+                      "ABS(TIMESTAMPDIFF(SECOND, t.date_changed, e.dt)) <= 1));", sql)
         # obs voided_by is never in an export: no exclusion clause
         self.assertIn("UPDATE obs t SET t.voided_by = @new_user WHERE t.voided_by = 3 AND t.date_voided > '%s' "
                       "AND @new_user IS NOT NULL;" % MERGE, sql)
@@ -234,6 +248,19 @@ class SinceMergeTest(unittest.TestCase):
         self.assertIn('grp VARCHAR(64)', actions.load_entries_sql([], EXCL))
 
 
+class VerifySqlTest(unittest.TestCase):
+    def test_creator_still_on_x_without_date(self):
+        """verify counts a creator entry still on X as 'still' whatever its date (apply moves it by record);
+        changed_by still needs the date (a later change on ZL Central is 'changed after the merge')."""
+        import verify
+        sql = verify.export_sql(GRP, schema(), [entry('obs', ('o1',)), entry('obs', ('o1',), 'changed_by')])
+        creator, changed = [l for l in sql.split('\n') if l.startswith("SELECT 'EXP'")]
+        self.assertIn("'creator'", creator)
+        self.assertIn('t.creator = @v_x)', creator)
+        self.assertNotIn('TIMESTAMPDIFF', creator)
+        self.assertIn('t.changed_by = @v_x AND ABS(TIMESTAMPDIFF(SECOND, t.date_changed, e.dt)) <= 1', changed)
+
+
 class SwapTest(unittest.TestCase):
     def test_swap_order_and_guard(self):
         sql = actions.swap_sql(3, 'rjeanty', 'rjeanty-central', 'admin', True, None, GRP)
@@ -315,8 +342,9 @@ class PlanTest(unittest.TestCase):
         self.assertIn("'rjeanty-fixtmp'", sql)
         self.assertIn("'%s'" % passwords.luhn_system_id(7), sql)
         self.assertEqual(next(self.ids), 8)
-        self.assertIn("SELECT 'LATER', '%s', 'hsn';" % key, sql)
-        self.assertIn("SELECT 'LATER', '%s', 'sspe';" % key, sql)
+        # each later site's line carries the number of its entries excluded from the since-merge moves
+        self.assertIn("SELECT 'LATER', '%s', 'hsn', 3;" % key, sql)
+        self.assertIn("SELECT 'LATER', '%s', 'sspe', 3;" % key, sql)
         self.assertEqual(plan.later_sites, ['hsn', 'sspe'])
         # only X's reset password: the new account takes X's login
         self.assertEqual([u for u, _ in plan.passwords], ['rjeanty-central'])
@@ -440,7 +468,7 @@ class RunScriptTest(unittest.TestCase):
 
     def test_parse(self):
         rows = [['COUNT', 'k1', 'obs', 'creator', 'export', '3'], ['SKIP', 'k1', 'visit', 'creator', '2'],
-                ['ENCLOC', 'k1', 'Test Clinic', '4'], ['ENCLOC', 'k1', '(none)', '1'], ['LATER', 'k1', 'hsn'],
+                ['ENCLOC', 'k1', 'Test Clinic', '4'], ['ENCLOC', 'k1', '(none)', '1'], ['LATER', 'k1', 'hsn', '3'],
                 ['NODATE', 'k1', 'orders', 'orderer', '0'], ['DONE', 'k1'], ['COUNT', 'k2', 'obs', 'creator',
                                                                             'export', '0']]
         rows += [['COUNT', 'k1:hsn', 'obs', 'creator', 'export', '1'], ['ENCLOC', 'k1', None, '2']]
@@ -450,7 +478,7 @@ class RunScriptTest(unittest.TestCase):
         self.assertEqual(done, ['k1'])
         d = actions.parse_details(rows)
         self.assertEqual(d.encounter_locations, {'k1': [('Test Clinic', 4), ('(none)', 1), ('(none)', 2)]})
-        self.assertEqual(d.later_sites, {'k1': ['hsn']})
+        self.assertEqual(d.later_sites, {'k1': [('hsn', 3)]})
         self.assertEqual(d.reports, {'k1': [('SKIP', 'visit', 'creator', 2), ('NODATE', 'orders', 'orderer', 0)]})
 
 

@@ -157,7 +157,8 @@ def case2_rows(plans, states, details, skipped: List[inputs.Group]) -> List[list
         state = states[key]
         end = 'already_swapped' if state.swap_done else 'retired' if state.retired_before_merge else 'reset'
         out.append([o.site, o.username, 'end_state', end, ''])
-        out += [[o.site, o.username, 'later_site', s, ''] for s in details.later_sites.get(key, [])]
+        # count: the later site's entries excluded from the since-merge moves (records it imported under X / P)
+        out += [[o.site, o.username, 'later_site', s, n] for s, n in details.later_sites.get(key, [])]
         out += [[o.site, o.username, 'encounter_location', name, n]
                 for name, n in details.encounter_locations.get(key, [])]
         out += [[o.site, o.username, REPORT_ITEMS[tag], '%s.%s' % (table, column), n]
@@ -165,6 +166,23 @@ def case2_rows(plans, states, details, skipped: List[inputs.Group]) -> List[list
     for g in skipped:
         out.append([g.owner.site, g.owner.username, 'note', CASE2_NOTE, ''])
     return out
+
+
+def account_status(mysql: db.Mysql, plans, done: List[str]) -> Dict[str, str]:
+    """After a failed or interrupted --apply: per group key with passwords, 'committed' or 'not committed' from
+    whether its new account (the owner's site user uuid; created in the same transaction as any reset) exists now.
+    If the database cannot be asked, 'committed' for groups whose DONE line arrived and 'not confirmed' for the
+    rest."""
+    keys = [p.key for p in plans if p.passwords]
+    if not keys:
+        return {}
+    try:
+        rows = mysql.run("SELECT 'NEWACC', uuid FROM users WHERE uuid IN (%s);"
+                         % ', '.join(actions._s(k) for k in keys))
+    except (db.MysqlError, OSError):
+        return {k: 'committed' if k in done else 'not confirmed' for k in keys}
+    found = {(r[1] or '').lower() for r in rows if r and r[0] == 'NEWACC'}
+    return {k: 'committed' if k in found else 'not committed' for k in keys}
 
 
 def _print_summary(summary: List[list], plans, manual: int):
@@ -302,6 +320,7 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     groups = inputs.build_groups([r for r in rows if r.central_user_uuid], settings)
     mysql = db.Mysql(args.mysql)
     schema = db.discover_schema(mysql)
+    print('connected database: %s' % schema.database)   # SELECT DATABASE(), shown before anything runs
     if args.confirm_db and args.confirm_db != schema.database:
         print('--confirm-db does not match the connected database; nothing was changed.')
         return 2
@@ -353,10 +372,16 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     details = actions.parse_details(result)
     finished = [p for p in plans if p.key in set(done)]
 
-    if args.apply and not interrupted:
-        write_csv(pw_path, pw_header, [[u, p, 'committed' if plan.key in set(done) else 'not committed']
+    if args.apply:
+        if error is None and not interrupted:
+            status = {p.key: 'committed' for p in plans}
+        else:
+            # a DONE line can be lost after its COMMIT (connection dropped): ask the database which accounts exist
+            status = account_status(mysql, plans, done)
+        write_csv(pw_path, pw_header, [[u, p, status.get(plan.key, 'not confirmed')]
                                        for plan in plans for u, p in plan.passwords], replace=True)
-        write_csv(name('changes'), PLAN_COLUMNS, plan_lines(finished, counts))
+        if not interrupted:
+            write_csv(name('changes'), PLAN_COLUMNS, plan_lines(finished, counts))
     write_text(out_dir / entries_name, ''.join(
         '%s\t%s\t%s\t%s\t%s\t%s\n' % (grp, e.table, '|'.join(e.key), e.column, e.site_value, e.date)
         for p in plans for grp, e in p.entries))
@@ -372,8 +397,9 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     t = phase('writing files', t)
 
     if interrupted:
-        print('interrupted. %s Check the database for which groups committed.'
-              % ('The pending passwords file is kept (status pending, mode 600).' if args.apply else ''))
+        print('interrupted. %s'
+              % ('The passwords file says which new accounts exist now (committed / not committed / not confirmed).'
+                 if args.apply else 'Nothing was committed (dry run).'))
     elif error is not None:
         print('mysql failed: %s' % error.message)
         print('%d group(s) %s, %d not' % (len(done), 'committed' if args.apply else 'finished (rolled back)',
@@ -394,6 +420,7 @@ def _lock(args, settings) -> int:
     """--lock-users / --unlock-users: counts only on screen, nothing is written to files."""
     mysql = db.Mysql(args.mysql)
     database = mysql.run('SELECT DATABASE()')[0][0]
+    print('connected database: %s' % database)
     if args.confirm_db != database:
         print('--confirm-db does not match the connected database; nothing was changed.')
         return 2
@@ -414,8 +441,10 @@ def _verify(args, settings, groups, mysql, schema, problems, name, write_csv, wr
     """--verify: read-only checks of every selected row (a case 2 group not run yet shows 'case 2 not applied yet');
     writes fix-verify-<time>.csv; exit 1 if any check fails."""
     if not problems:
-        # case 2 needs the later sites' mappings and exports (as --apply's checks)
-        problems = problems + checks.later_site_problems(groups, settings, site=args.site)
+        # case 2 needs the later sites' mappings and exports, and refuses an X another merge reactivated (as
+        # --apply's checks)
+        problems = (problems + checks.later_site_problems(groups, settings, site=args.site)
+                    + checks.reactivated_problems(groups, settings, site=args.site))
     if problems:
         write_text(name('problems', 'txt'), '\n'.join(problems) + '\n')
         print('%d problem(s) found in the input; nothing was checked. See %s' % (len(problems), written[-1]))

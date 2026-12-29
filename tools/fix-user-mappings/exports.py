@@ -8,6 +8,7 @@ src/services/exporterService.js writes. No database access.
 import json
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
@@ -202,10 +203,24 @@ def collect_entries(export_dirs: List[Path], wanted_users: Set[str], wanted_prov
     return list(dict.fromkeys(out))  # drop repeats, keep order
 
 
+@lru_cache(maxsize=None)
+def mapped_index(export_dirs: Tuple[Path, ...]) -> Dict[str, Path]:
+    """File name -> path of every file under a mapped_to_existing/ directory of the export dirs (first dir wins),
+    built once per set of export dirs (one walk of the tree instead of one per row or group)."""
+    index: Dict[str, Path] = {}
+    for d in export_dirs:
+        for mapped in sorted(Path(d).rglob(MAPPED_DIR)):
+            if mapped.is_dir():
+                for path in sorted(mapped.iterdir()):
+                    index.setdefault(path.name, path)
+    return index
+
+
+def mapped_file(export_dirs: List[Path], name: str) -> Optional[Path]:
+    """The mapped_to_existing/<name> file (e.g. '<site user uuid>_user.json'), if any export dir has one."""
+    return mapped_index(tuple(Path(d) for d in export_dirs)).get(name)
+
+
 def site_user_file(export_dirs: List[Path], site_user_uuid: str) -> Optional[Path]:
     """The mapped_to_existing/<uuid>_user.json file for a site user, if any export dir has one."""
-    for d in export_dirs:
-        for path in sorted(Path(d).rglob('%s_user.json' % site_user_uuid)):
-            if MAPPED_DIR in path.parts:
-                return path
-    return None
+    return mapped_file(export_dirs, '%s_user.json' % site_user_uuid)

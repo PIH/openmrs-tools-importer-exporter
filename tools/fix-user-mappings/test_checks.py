@@ -86,6 +86,82 @@ class LaterSiteInputsTest(unittest.TestCase):
                          ['cange rjeanty: case 2 needs cange in [general] merges'])
 
 
+class ReactivatedTest(unittest.TestCase):
+    """A case 2 row whose ZL Central account another site's merge reactivated (copying that site person's
+    password onto it) is refused; the row's own site's log is fine (the swap retires X)."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.st = LaterSiteInputsTest.settings(self)
+
+    def log(self, site):
+        path = self.dir / ('retired-%s.csv' % site)
+        path.write_text('target_uuid,target_username,retire_reason\n%s,x,y\n' % X.upper())
+        self.st.sites[site].retired_log = path
+
+    def problems(self, rows, site=None):
+        return checks.reactivated_problems(inputs.build_groups(rows, self.st), self.st, site)
+
+    def test_own_site_log_is_fine(self):
+        self.log('cange')
+        self.assertEqual(self.problems([row('cange')]), [])
+
+    def test_other_site_log_refuses_case_2(self):
+        msg = ("cange rjeanty: case 2 but the ZL Central account was reactivated by the %s merge, which copied "
+               "that person's password; mark manual")
+        self.log('hsn')
+        self.assertEqual(self.problems([row('cange')]), [msg % 'hsn'])
+        self.log('sspe')
+        self.assertEqual(self.problems([row('cange')]), [msg % 'hsn', msg % 'sspe'])
+        # an earlier site's log too
+        self.assertEqual(self.problems([row('sspe')]),
+                         [msg.replace('cange rjeanty', 'sspe rjeanty') % 'hsn'])
+        self.assertEqual(self.problems([row('cange', case='1')]), [])
+        self.assertEqual(self.problems([row('cange')], site='hsn'), [])
+
+    def test_log_of_a_linked_site_is_fine(self):
+        # the Cange and HSN rows are one person: HSN copied that same person's password onto X
+        self.log('hsn')
+        hsn = Row('hsn', 'rjeanty', '2', '', '', 'cange', X, 'cp', '33333333-0000-0000-0000-000000000009', 'sp2',
+                  'spr2')
+        self.assertEqual(self.problems([row('cange'), hsn]), [])
+
+
+class MappedIndexTest(unittest.TestCase):
+    """db_problems finds each row's site user file through the cached export index: one walk per export dir,
+    not two per row."""
+
+    class FakeDb:
+        def run(self, script):
+            return [['m', '0']]
+
+    def test_one_walk_per_export_dir(self):
+        from unittest import mock
+        import exports
+        d = Path(tempfile.mkdtemp())
+        (d / 'mapped_to_existing').mkdir()
+        rows = []
+        for i in range(5):
+            su = '33333333-0000-0000-0000-00000000010%d' % i
+            sp = '33333333-0000-0000-0000-00000000020%d' % i
+            (d / 'mapped_to_existing' / ('%s_user.json' % su)).write_text('{"person": {"uuid": "%s"}}' % sp)
+            rows.append(Row('cange', 'u%d' % i, '1', 'n%d' % i, '', '', X, X, su, sp, X))
+        site = inputs.Site('cange', Path('c.csv'), [d], datetime(2026, 10, 1, tzinfo=timezone.utc), 'F', None)
+        st = inputs.Settings({'cange': site}, None, 'admin', ['cange'])
+        exports.mapped_index.cache_clear()
+        real = Path.rglob
+        calls = []
+        with mock.patch.object(Path, 'rglob', autospec=True,
+                               side_effect=lambda self_, pattern: calls.append(pattern) or real(self_, pattern)):
+            problems = checks.db_problems(inputs.build_groups(rows, st), st, self.FakeDb())
+        self.assertEqual(len(calls), 1, calls)
+        self.assertFalse([p for p in problems if 'export file' in p], problems)
+        rows[0].site_person_uuid = X
+        exports.mapped_index.cache_clear()
+        problems = checks.db_problems(inputs.build_groups(rows, st), st, self.FakeDb())
+        self.assertIn('cange u0: site user export file has another person than site_person_uuid', problems)
+
+
 class CaseTwoGroupsTest(unittest.TestCase):
     def test_two_case_2_groups_on_one_account(self):
         st = LaterSiteInputsTest.settings(type('T', (), {'dir': Path(tempfile.mkdtemp())})())

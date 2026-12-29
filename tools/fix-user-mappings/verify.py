@@ -65,8 +65,10 @@ def export_sql(label: str, schema: Schema, entries: List[Entry]) -> str:
     changed after the merge (found, neither), and SELECT 'EXPSKIP', label, entries for pairs apply does not move.
 
     Uses @v_x / @v_p (the row's Central user and provider), @v_user / @v_person (the new account and its person).
-    Still on X / P matches as export_moves_sql moves: a user column with its paired date equal to the entry's (within
-    a second), a provider column by record (encounter_provider also by date_created). Moved: the column holds the
+    Still on X / P matches as export_moves_sql moves: a user column by record and, where actions.match_date says so,
+    its paired date equal to the entry's (within a second; creator on a uuid-keyed table or patient is still on X
+    whatever its date, so a creator move apply missed is a failure, never 'changed after the merge'), a provider
+    column by record (encounter_provider also by date_created). Moved: the column holds the
     new account, or any provider of its person."""
     users, providers = set(schema.user_columns), set(schema.provider_columns)
     sql = ''
@@ -79,9 +81,10 @@ def export_sql(label: str, schema: Schema, entries: List[Entry]) -> str:
                 key += ' AND ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.dt)) <= %d' % TOLERANCE_S
             old, new, still_date = '@v_p', 'IN (SELECT provider_id FROM provider WHERE person_id = @v_person)', ''
         elif (table, column) in users and (table, column) in schema.date_pairs:
-            old, new = '@v_x', '= @v_user'
-            still_date = ' AND ABS(TIMESTAMPDIFF(SECOND, t.%s, e.dt)) <= %d' % (schema.date_pairs[(table, column)],
-                                                                                 TOLERANCE_S)
+            old, new, still_date = '@v_x', '= @v_user', ''
+            if actions.match_date(table, column):
+                still_date = ' AND ABS(TIMESTAMPDIFF(SECOND, t.%s, e.dt)) <= %d' % (schema.date_pairs[(table, column)],
+                                                                                     TOLERANCE_S)
         else:
             skipped += sum(1 for e in entries if (e.table, e.column) == (table, column))
             continue
@@ -195,8 +198,9 @@ def _retired_check(group: Group, state: Optional[checks.TargetState], x: Optiona
     it has swapped, then 'decided by case 2'. Otherwise required when X was retired before the merge (the
     group's own sites' logs): retired, password / salt / secret NULL, no second-factor properties (what
     retire_and_wipe_sql removes).
-    Case 2 (what swap_sql removes): retired and wiped when any configured site's log lists X, also without
-    forcePassword, loginAttempts, lockoutTimestamp; otherwise reset: password and salt set and not the new account's,
+    Case 2 (what swap_sql removes): retired and wiped when the log of one of the group's own sites lists X (X in
+    another site's log is refused by checks.reactivated_problems, as in --apply), also without forcePassword,
+    loginAttempts, lockoutTimestamp; otherwise reset: password and salt set and not the new account's,
     secret NULL, no second-factor or lockout properties, forcePassword=true. Before the swap: not ok, 'swap not
     done'."""
     o = group.owner

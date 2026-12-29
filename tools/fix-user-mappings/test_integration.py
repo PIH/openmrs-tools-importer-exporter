@@ -24,6 +24,8 @@ import inputs
 import passwords
 
 COMMAND = os.environ.get('FIX_TEST_MYSQL', '')
+REACTIVATED = ("%s rjeanty: case 2 but the ZL Central account was reactivated by the %s merge, which copied that "
+               "person's password; mark manual")
 
 
 def admin_command(command: str) -> str:
@@ -259,29 +261,41 @@ class ChecksTest(IntegrationBase):
         st, groups = self.load()
         self.assertTrue(checks.load_state(groups, st, self.db)[0][self.site.site_user_uuid].retired_before_merge)
 
-    def test_case2_retired_in_any_site_log(self):
-        """Case 2: X listed only in the retired log of a site with no row for it still counts as retired before
-        the merge (the swap retires X); a case 1 group keeps looking at its own sites' logs only."""
+    def test_case2_reactivated_by_another_site_is_refused(self):
+        """Case 2: X in the retired log of another site (here SSPE, with no row for it): that merge copied its own
+        site person's password onto X, so the row is refused (mark manual), and X does not count as retired before
+        the Cange merge. A case 1 group looks at its own sites' logs only and is not refused."""
         self.db.run(fake_site.add_sspe(self.site))
         ini = self.site.settings_path
         ini.write_text(ini.read_text().replace('[sspe]\n', '[sspe]\nretired_log = retired-sspe.csv\n'))
         (ini.parent / 'retired-sspe.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                      % self.site.central_user_uuid)
+        self.assertEqual(self.problems(), [REACTIVATED % ('cange', 'sspe')])
+        self.assertEqual(self.problems('sspe'), [])
         st, groups = self.load()
-        self.assertTrue(checks.load_state(groups, st, self.db)[0][self.site.site_user_uuid].retired_before_merge)
+        self.assertFalse(checks.load_state(groups, st, self.db)[0][self.site.site_user_uuid].retired_before_merge)
         self.site.csv_path.write_text(self.site.csv_path.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rj-c,,'))
+        self.assertEqual(self.problems(), [])
         st, groups = self.load()
         self.assertFalse(checks.load_state(groups, st, self.db)[0][self.site.site_user_uuid].retired_before_merge)
 
     def test_retired_in_later_site_log(self):
+        """X in HSN's log: fine for Cange and HSN rows of one person (HSN copied that same person's password; the
+        swap retires X), refused for a Cange row of another person (unlinked HSN row)."""
         fake_site.add_hsn(self.site)
         ini = self.site.settings_path
         ini.write_text(ini.read_text().replace('[hsn]\n', '[hsn]\nretired_log = retired-hsn.csv\n'))
         (ini.parent / 'retired-hsn.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                     % self.site.central_user_uuid)
+        self.assertEqual(self.problems(), [])
         st, groups = self.load()
         s = checks.load_state(groups, st, self.db)[0][self.site.site_user_uuid]
         self.assertTrue(s.retired_before_merge)
+        hsn_csv = self.site.settings_path.parent / 'hsn.csv'
+        hsn_csv.write_text(hsn_csv.read_text().replace('rjeanty,2,,,cange,', 'rjeanty,1,rjeanty-hsn,,,'))
+        self.assertEqual(self.problems(), [REACTIVATED % ('cange', 'hsn')])
+        st, groups = self.load()
+        self.assertFalse(checks.load_state(groups, st, self.db)[0][self.site.site_user_uuid].retired_before_merge)
 
 
 class CaseBase(IntegrationBase):
@@ -373,6 +387,19 @@ class Case1Test(CaseBase):
                                                       self.export_provider) + self.moves())
         self.assertEqual(set(self.counts(again).values()), {0})
         self.assertEqual(self.one("select count(*) from provider;"), '3')
+
+    def test_creator_moves_when_its_date_drifted(self):
+        """A creator entry moves by its record key even when the target's date_created is off by more than a
+        second (an import date bug); a changed_by whose date differs (a later change on Central) stays."""
+        S = fake_site.FakeSite
+        self.db.run("update obs set date_created = date_add(date_created, interval 1 hour) where uuid = '%s';"
+                    "update patient set date_created = date_add(date_created, interval 1 hour) where patient_id = 5;"
+                    % S.obs1_uuid)
+        self.db.run(self.create() + self.moves())
+        new_id = self.one("select user_id from users where uuid = '%s';" % S.site_user_uuid)
+        self.assertEqual(self.one("select creator from obs where uuid = '%s';" % S.obs1_uuid), new_id)
+        self.assertEqual(self.one("select creator from patient where patient_id = 5;"), new_id)
+        self.assertEqual(self.one("select changed_by from encounter where uuid = '%s';" % S.enc2_uuid), '3')
 
     def test_case1_locked(self):
         self.db.run(self.create(lock_reason='Temp - HAI-1349 user fix'))
@@ -546,6 +573,17 @@ class Case2Test(CaseBase):
         self.assertEqual(set(self.full_counts(again).values()), {0})
         self.assertEqual(col('creator', 'encounter', fake_site.uid('enc-after-swap')), 3)
 
+    def test_later_site_record_excluded_when_its_date_drifted(self):
+        """The SSPE import's encounter stays on X even when its date_created drifted (still after the merge): the
+        exclusion matches a creator by uuid alone."""
+        S = fake_site.FakeSite
+        self.db.run("update encounter set date_created = date_add(date_created, interval 1 hour) where uuid = '%s';"
+                    % S.sspe_enc_uuid)
+        self.apply(False)
+        self.assertEqual(self.one("select creator from encounter where uuid = '%s';" % S.sspe_enc_uuid), '3')
+        new_id = self.one("select user_id from users where uuid = '%s';" % S.site_user_uuid)
+        self.assertEqual(self.one("select creator from encounter where uuid = '%s';" % S.late_enc_uuid), new_id)
+
     def test_case2_central_active_gets_reset(self):
         self.db.run("insert into user_property values (3, 'loginAttempts', '4'), (3, 'lockoutTimestamp', '1');")
         self.apply(False)
@@ -637,7 +675,7 @@ class TransactionTest(IntegrationBase):
         counts, done = actions.parse_counts(out)
         self.assertEqual(done, [key])
         details = actions.parse_details(out)
-        self.assertEqual(details.later_sites, {key: ['hsn']})
+        self.assertEqual(details.later_sites, {key: [('hsn', 3)]})
         self.assertEqual(details.encounter_locations, {key: [('Test Clinic', 1)]})   # enc-late
         self.assertEqual([u for u, _ in plans[0].passwords], ['rjeanty-central'])
         # the Cange run: swap done, Cange records moved, the HSN records untouched
@@ -676,7 +714,7 @@ class TransactionTest(IntegrationBase):
         self.assertEqual(done, [key])
         self.assertGreater(sum(n for _, _, _, n in counts[key]), 10)
         details = actions.parse_details(out)
-        self.assertEqual(details.later_sites, {key: ['sspe']})
+        self.assertEqual(details.later_sites, {key: [('sspe', 3)]})
         self.assertEqual(details.encounter_locations, {key: [('Test Clinic', 1)]})   # not the SSPE encounter
         # the same plan applied gives the same counts
         rows = self.db.run(actions.run_script(plans, True))
@@ -754,16 +792,16 @@ class TransactionTest(IntegrationBase):
         self.assertEqual(moved[('encounter_provider', 'provider_id')], 1)
 
     def mixed(self, order):
-        """Cange case 2 and an unlinked HSN case 1 row on the same X (the HSN merge's retired log lists X), applied
+        """Cange case 2 and an unlinked HSN case 1 row on the same X (the Cange merge's retired log lists X), applied
         one site at a time in `order`."""
         S = fake_site.FakeSite
         self.db.run(fake_site.case2_seed_sql() + fake_site.add_hsn(self.site, same_person=False))
         hsn_csv = self.site.settings_path.parent / 'hsn.csv'
         hsn_csv.write_text(hsn_csv.read_text().replace('rjeanty,2,,', 'rjeanty,1,rjeanty-hsn,'))
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[hsn]\n', '[hsn]\nretired_log = retired-hsn.csv\n'))
-        (ini.parent / 'retired-hsn.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
-                                                    % S.central_user_uuid)
+        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                                % S.central_user_uuid)
         passwords = {}
         for site in order:
             plans, out = self.fix(site)
@@ -776,7 +814,7 @@ class TransactionTest(IntegrationBase):
         self.assertEqual(self.db.run("select username, password, salt, retired from users where user_id = %d;"
                                      % cange_id),
                          [['rjeanty', fake_site.SITE_PASSWORD_HASH, fake_site.SITE_PASSWORD_SALT, '0']])
-        # X's final state comes from the swap: renamed and retired (HSN's log lists X, as retired before a merge)
+        # X's final state comes from the swap: renamed and retired (Cange's log lists X, as retired before a merge)
         self.assertEqual(self.db.run("select username, password, salt, retired, retire_reason from users "
                                      "where user_id = 3;"),
                          [['rjeanty-central', None, None, '1', actions.REACTIVATED_REASON]])
@@ -904,7 +942,7 @@ class CliTest(CliBase):
         for r in rows:
             by_item.setdefault(r['item'], []).append((r['name'], r['count']))
         self.assertIn(by_item['end_state'][0][0], ('retired', 'reset'))
-        self.assertEqual(by_item['later_site'], [('sspe', '')])
+        self.assertEqual(by_item['later_site'], [('sspe', '3')])   # entries excluded from the since-merge moves
         self.assertEqual(by_item['encounter_location'], [('Test Clinic', '1')])
         self.assertEqual({r['site'] for r in rows}, {'cange'})
         self.assertNoSecrets()
@@ -1024,16 +1062,57 @@ class CliTest(CliBase):
             self.assertEqual(err[0].stat().st_mode & 0o777, 0o600)
             self.assertIn('Traceback', err[0].read_text())
 
-    def test_cli_pending_passwords_survive_interrupt(self):
+    def test_cli_interrupted_run_rechecks_accounts(self):
+        """Ctrl-C during the run: the passwords file is rewritten from what the database holds afterwards."""
         from unittest import mock
         with mock.patch.object(db.Mysql, 'run', autospec=True, side_effect=lambda self_, sql, real=db.Mysql.run:
                                (_ for _ in ()).throw(KeyboardInterrupt()) if 'START TRANSACTION' in sql
                                else real(self_, sql)):
             self.assertEqual(self.run_cli(apply=True, confirm=self.database, include_case2=True), 3, self.stdout)
         pw = self.read_csv(self.files('new-passwords-')[0])
-        self.assertEqual({r['status'] for r in pw}, {'pending'})
+        self.assertEqual({r['status'] for r in pw}, {'not committed'})
         self.assertEqual(self.files('fix-changes-'), [])
         self.assertNoSecrets(*[r['temporary_password'] for r in pw])
+
+    def test_cli_commit_without_done_line_is_committed(self):
+        """The connection drops after a COMMIT but before its DONE line arrives: the account exists, so its
+        password is 'committed', not 'not committed'."""
+        from unittest import mock
+        real = db.Mysql.run
+
+        def lost(self_, sql):
+            rows = real(self_, sql)
+            if 'START TRANSACTION' in sql:
+                raise db.MysqlError('Lost connection to MySQL server', [r for r in rows if r[0] != 'DONE'])
+            return rows
+
+        with mock.patch.object(db.Mysql, 'run', autospec=True, side_effect=lost):
+            self.assertEqual(self.run_cli(apply=True, confirm=self.database, include_case2=True), 3, self.stdout)
+        pw = self.read_csv(self.files('new-passwords-')[0])
+        self.assertEqual([r['status'] for r in pw], ['committed'])
+        self.assertNoSecrets(*[r['temporary_password'] for r in pw])
+
+    def test_cli_recheck_fails_not_confirmed(self):
+        """The run fails and the database cannot be asked afterwards either: 'not confirmed'."""
+        from unittest import mock
+        state = {'failed': False}
+        real = db.Mysql.run
+
+        def down(self_, sql):
+            if 'START TRANSACTION' in sql:
+                state['failed'] = True
+            if state['failed']:
+                raise db.MysqlError('Lost connection to MySQL server', [])
+            return real(self_, sql)
+
+        with mock.patch.object(db.Mysql, 'run', autospec=True, side_effect=down):
+            self.assertEqual(self.run_cli(apply=True, confirm=self.database, include_case2=True), 3, self.stdout)
+        pw = self.read_csv(self.files('new-passwords-')[0])
+        self.assertEqual({r['status'] for r in pw}, {'not confirmed'})
+
+    def test_cli_prints_database(self):
+        self.assertEqual(self.run_cli(), 0, self.stdout)
+        self.assertIn('connected database: %s' % self.database, self.stdout)
 
     def test_cli_existing_file_not_overwritten(self):
         import fix_user_mappings
@@ -1121,6 +1200,28 @@ class VerifyTest(CliBase):
         self.assertEqual(checks_[('cange', 'export_entries_moved')][0], 'no')
         self.assertEqual(checks_[('cange', 'account_exists')][0], 'yes')
 
+    def test_verify_creator_left_on_x_with_drifted_date_fails(self):
+        """A creator entry still on X is 'still on X' whatever its date: a move apply missed is never passed as
+        'changed after the merge'."""
+        self.apply()
+        self.db.run("update obs set creator = 3, date_created = date_add(date_created, interval 1 hour) "
+                    "where uuid = '%s';" % fake_site.FakeSite.obs1_uuid)
+        checks_ = self.verify_rows(code=1)
+        self.assertEqual(checks_[('cange', 'export_entries_moved')][0], 'no')
+        self.assertIn('still_x=1', checks_[('cange', 'export_entries_moved')][1])
+        self.assertEqual(checks_[('cange', 'nothing_left_on_x')], ('no', 'still_x=1'))
+
+    def test_verify_refuses_case2_reactivated_by_another_site(self):
+        """verify refuses the input --apply refuses: a case 2 row whose X another site's merge reactivated."""
+        self.db.run(fake_site.add_sspe(self.site))
+        ini = self.site.settings_path
+        ini.write_text(ini.read_text().replace('[sspe]\n', '[sspe]\nretired_log = retired-sspe.csv\n'))
+        (ini.parent / 'retired-sspe.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                                     % fake_site.FakeSite.central_user_uuid)
+        self.assertEqual(self.run_cli('--verify'), 1, self.stdout)
+        self.assertEqual(self.files('fix-verify-'), [])
+        self.assertIn(REACTIVATED % ('cange', 'sspe'), self.files('fix-problems-')[0].read_text())
+
     def test_verify_before_apply_fails(self):
         """Before any apply: the HSN case 1 row fails; the untouched Cange case 2 row is 'case 2 not applied yet'."""
         self.db.run(fake_site.add_hsn(self.site, same_person=False))
@@ -1190,9 +1291,9 @@ class VerifyTest(CliBase):
         hsn_csv = self.site.settings_path.parent / 'hsn.csv'
         hsn_csv.write_text(hsn_csv.read_text().replace('rjeanty,2,,', 'rjeanty,1,rjeanty-hsn,'))
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[hsn]\n', '[hsn]\nretired_log = retired-hsn.csv\n'))
-        (ini.parent / 'retired-hsn.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
-                                                    % S.central_user_uuid)
+        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                                % S.central_user_uuid)
         self.apply('--site', 'hsn', include_case2=False)
         checks_ = self.verify_rows('--site', 'hsn', include_case2=False)
         self.assertEqual(checks_[('hsn', 'retired_and_wiped')], ('yes', 'pending case 2'))
@@ -1262,9 +1363,9 @@ class VerifyTest(CliBase):
         S = fake_site.FakeSite
         self.db.run(fake_site.add_hsn(self.site))
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[hsn]\n', '[hsn]\nretired_log = retired-hsn.csv\n'))
-        (ini.parent / 'retired-hsn.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
-                                                    % S.central_user_uuid)
+        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                                % S.central_user_uuid)
         self.apply()
         self.assertEqual(self.verify_rows()[('cange', 'retired_and_wiped')], ('yes', 'retired and wiped'))
         for prop in ('loginAttempts', 'forcePassword'):
@@ -1369,6 +1470,7 @@ class LockTest(CliBase):
         self.assertEqual(u['rjeanty'], ['1', lock.LOCK_REASON, '1'])
         self.assertEqual(u['wdorvil'][1], 'Temp - migrating data')   # already retired: untouched
         self.assertIn('1 user(s) locked', self.stdout)
+        self.assertIn('connected database: %s' % self.database, self.stdout)
         self.assertIn('restart', self.stdout.lower())
         self.assertEqual(self.db.run("select count(*) from users where retire_reason = '%s' and "
                                      "date_retired is not null;" % lock.LOCK_REASON), [['1']])
