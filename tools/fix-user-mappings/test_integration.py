@@ -1343,3 +1343,109 @@ class VerifyTest(CliBase):
                               capture_output=True, text=True)
         self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
         self.assertNotIn('Traceback', proc.stdout + proc.stderr)
+
+
+class LockTest(CliBase):
+    """--lock-users / --unlock-users: retire everyone but the acting user, then bring back exactly those."""
+
+    def lock(self, *args):
+        return self.run_cli('--lock-users', *args, confirm=self.database)
+
+    def unlock(self):
+        return self.run_cli('--unlock-users', confirm=self.database)
+
+    def users(self):
+        return {r[0]: r[1:] for r in self.db.run(
+            "select username, retired, retire_reason, retired_by from users "
+            "order by user_id;")}
+
+    def test_lock_then_unlock(self):
+        import lock
+        self.db.run("update users set retired = 1, retire_reason = 'Temp - migrating data' where user_id = 4;")
+        self.assertEqual(self.lock(), 0, self.stdout)
+        u = self.users()
+        self.assertEqual(u['admin'], ['0', None, None])
+        self.assertEqual(u['ccIntegrationUser'], ['0', None, None])
+        self.assertEqual(u['rjeanty'], ['1', lock.LOCK_REASON, '1'])
+        self.assertEqual(u['wdorvil'][1], 'Temp - migrating data')   # already retired: untouched
+        self.assertIn('1 user(s) locked', self.stdout)
+        self.assertIn('restart', self.stdout.lower())
+        self.assertEqual(self.db.run("select count(*) from users where retire_reason = '%s' and "
+                                     "date_retired is not null;" % lock.LOCK_REASON), [['1']])
+        self.assertNoSecrets()
+        self.assertEqual(self.lock(), 0, self.stdout)   # safe to re-run
+        self.assertIn('0 user(s) locked', self.stdout)
+        self.assertEqual(self.unlock(), 0, self.stdout)
+        u = self.users()
+        self.assertEqual(u['rjeanty'], ['0', None, None])
+        self.assertEqual(u['wdorvil'][:2], ['1', 'Temp - migrating data'])
+        self.assertEqual(self.db.run("select count(*) from users where date_retired is not null and retired = 0;"),
+                         [['0']])
+        self.assertIn('1 user(s) unlocked', self.stdout)
+        self.assertNoSecrets()
+
+    def test_lock_keep(self):
+        self.assertEqual(self.lock('--keep', 'wdorvil'), 0, self.stdout)
+        u = self.users()
+        self.assertEqual((u['wdorvil'][0], u['rjeanty'][0]), ('0', '1'))
+        self.assertEqual(self.lock('--keep', "bad'name"), 1, self.stdout)
+        self.assertNotIn("bad'name", self.stdout)
+
+    def test_lock_unknown_acting_user(self):
+        ini = self.site.settings_path
+        ini.write_text(ini.read_text().replace('acting_user = admin', 'acting_user = nobody'))
+        self.assertEqual(self.lock(), 1, self.stdout)
+        self.assertEqual(self.db.run("select count(*) from users where retired = 1;"), [['0']])
+
+    def test_lock_requires_confirm_db(self):
+        for flag in ('--lock-users', '--unlock-users'):
+            self.assertEqual(self.run_cli(flag), 2)
+            self.assertEqual(self.run_cli(flag, confirm='wrongdb'), 2)
+            self.assertIn('does not match', self.stdout)
+        self.assertEqual(self.db.run("select count(*) from users where retired = 1;"), [['0']])
+        self.assertEqual(self.run_cli('--lock-users', '--apply', confirm=self.database), 2)
+        self.assertEqual(self.run_cli('--lock-users', '--verify', confirm=self.database), 2)
+        self.assertEqual(self.run_cli('--lock-users', '--unlock-users', confirm=self.database), 2)
+        self.assertEqual(self.run_cli('--keep', 'x', confirm=self.database), 2)
+
+    def test_lock_failure_rolls_back(self):
+        """A mysql failure part way leaves nothing locked."""
+        self.db.run("create trigger t_fail before update on users for each row "
+                    "set new.user_id = if(new.user_id = 4, 1, new.user_id);")
+        self.assertEqual(self.lock(), 4, self.stdout)
+        self.assertEqual(self.db.run("select count(*) from users where retired = 1;"), [['0']])
+
+    def test_fix_while_locked(self):
+        import lock
+        self.db.run(fake_site.add_hsn(self.site, same_person=False))
+        self.site.csv_path.write_text(self.site.csv_path.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        hsn_csv = self.site.settings_path.parent / 'hsn.csv'
+        hsn_csv.write_text(hsn_csv.read_text().replace('rjeanty,2,,', 'rjeanty,1,rjeanty-hsn,'))
+        ini = self.site.settings_path
+        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                                % fake_site.FakeSite.central_user_uuid)
+        self.assertEqual(self.lock(), 0, self.stdout)
+        self.assertEqual(self.run_cli(apply=True, confirm=self.database, include_case2=True), 0, self.stdout)
+        u = self.users()
+        self.assertEqual(u['rjeanty-cange'][:2], ['1', lock.LOCK_REASON])   # created locked
+        self.assertEqual(u['rjeanty-hsn'][:2], ['1', lock.LOCK_REASON])
+        self.assertEqual(u['rjeanty'][0], '1')
+        self.assertEqual(self.unlock(), 0, self.stdout)
+        u = self.users()
+        self.assertEqual(u['rjeanty-cange'][0], '0')
+        self.assertEqual(u['rjeanty-hsn'][0], '0')
+        self.assertEqual(u['wdorvil'][0], '0')
+        self.assertEqual(u['rjeanty'][:2], ['1', actions.REACTIVATED_REASON])   # the fix's retire survives unlock
+        self.assertFalse([k for k, v in u.items() if v[1] == lock.LOCK_REASON])
+
+    def test_fix_while_locked_case2(self):
+        import lock
+        self.assertEqual(self.lock(), 0, self.stdout)
+        self.assertEqual(self.run_cli(apply=True, confirm=self.database, include_case2=True), 0, self.stdout)
+        self.assertEqual(self.unlock(), 0, self.stdout)
+        u = self.users()
+        # the new Central account (created locked) and the old one are active again, none still locked
+        self.assertEqual({k: v[0] for k, v in u.items()}, {k: '0' for k in u})
+        self.assertEqual(len(u), 5)
+        self.assertFalse([k for k, v in u.items() if v[1] == lock.LOCK_REASON])

@@ -7,6 +7,9 @@ to files (mode 600) in --out; the screen shows counts only, never usernames or p
 
 --verify checks an applied run instead (read-only) and writes fix-verify-<time>.csv.
 
+--lock-users retires every active user except the acting user, ccIntegrationUser and the --keep names, before the
+fix; --unlock-users brings exactly those back afterwards (both need --confirm-db; counts only on screen).
+
 Exit codes: 0 done, 1 problems found (nothing changed) or a --verify check failed, 2 bad command line or wrong
 --confirm-db, 3 the mysql command failed part way (groups that finished are committed; see the problems file),
 4 database or unexpected error.
@@ -28,10 +31,10 @@ import actions
 import checks
 import db
 import inputs
+import lock
 import verify
+from lock import LOCK_REASON   # while users carry this retire_reason, new accounts are created with it too
 
-# Task 12's lock: while users carry this retire_reason, new accounts are created with it too.
-LOCK_REASON = 'Temp - HAI-1349 user fix'
 
 VERIFY_COLUMNS = ['site', 'username', 'check', 'ok', 'detail']
 PLAN_COLUMNS = ['site', 'username', 'case', 'group', 'table', 'column', 'source', 'rows']
@@ -193,6 +196,11 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument('--include-case2', action='store_true', help='with --apply, also run case 2 groups')
     ap.add_argument('--verify', action='store_true',
                     help='check an applied run (read-only; honours --site; checks case 2 groups too)')
+    ap.add_argument('--lock-users', action='store_true',
+                    help='retire all users but the acting user, ccIntegrationUser and --keep names (needs --confirm-db)')
+    ap.add_argument('--unlock-users', action='store_true',
+                    help='un-retire the users that --lock-users retired (needs --confirm-db)')
+    ap.add_argument('--keep', action='append', default=[], metavar='USER', help='with --lock-users: also stay active')
     ap.add_argument('--out', type=Path, help='directory for the output files (default: the settings file\'s)')
     return ap
 
@@ -206,6 +214,17 @@ def main(argv=None) -> int:
         ap.error('--apply needs --confirm-db <database name>')
     if args.verify and args.apply:
         ap.error('--verify and --apply do not go together')
+    if args.lock_users or args.unlock_users:
+        if args.lock_users and args.unlock_users:
+            ap.error('--lock-users and --unlock-users do not go together')
+        if not args.confirm_db:
+            ap.error('--lock-users and --unlock-users need --confirm-db <database name>')
+        if args.apply or args.verify or args.include_case2:
+            ap.error('--lock-users and --unlock-users do not go with --apply, --verify or --include-case2')
+        if args.unlock_users and args.keep:
+            ap.error('--keep only goes with --lock-users')
+    elif args.keep:
+        ap.error('--keep only goes with --lock-users')
     out_dir = args.out or args.settings.resolve().parent
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     state: Dict[str, bool] = {}
@@ -248,6 +267,8 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
         args.site = args.site.strip().lower()
         if args.site not in settings.sites:
             ap.error('--site must be one of: %s' % ', '.join(settings.sites))
+    if args.lock_users or args.unlock_users:
+        return _lock(args, settings)
     out_dir.mkdir(parents=True, exist_ok=True)
     mid = '-%s' % args.site if args.site else ''
 
@@ -367,6 +388,26 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     for label, secs in timings.items():
         print('%s: %.1f s' % (label, secs))
     return 3 if error is not None or interrupted else 0
+
+
+def _lock(args, settings) -> int:
+    """--lock-users / --unlock-users: counts only on screen, nothing is written to files."""
+    mysql = db.Mysql(args.mysql)
+    database = mysql.run('SELECT DATABASE()')[0][0]
+    if args.confirm_db != database:
+        print('--confirm-db does not match the connected database; nothing was changed.')
+        return 2
+    try:
+        if args.unlock_users:
+            print('%d user(s) unlocked' % lock.unlock_users(mysql))
+            return 0
+        retired, left = lock.lock_users(mysql, settings.acting_user, args.keep)
+    except lock.LockError as e:
+        print('nothing was changed: %s' % e)
+        return 1
+    print('%d user(s) locked; %d active user(s) left outside the keep list (expected 0)' % (retired, left))
+    print('Restart OpenMRS now: retiring users does not end sessions that are already open.')
+    return 0 if left == 0 else 1
 
 
 def _verify(args, settings, groups, mysql, schema, problems, name, write_csv, write_text, written) -> int:
