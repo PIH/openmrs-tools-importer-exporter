@@ -11,6 +11,7 @@ in its own transaction (COMMIT with --apply, ROLLBACK for a dry run), and parse_
 output back.
 """
 import json
+from functools import lru_cache
 from dataclasses import dataclass, field
 from datetime import datetime
 from itertools import count
@@ -20,7 +21,7 @@ from zoneinfo import ZoneInfo
 
 from checks import TargetState
 from db import Schema
-from exports import MAPPED_DIR, Entry, collect_entries, layout_columns, site_user_file
+from exports import MAPPED_DIR, Entry, collect_entries, layout_columns
 from inputs import Group, Row, Settings, Site, load_mapping_file
 from passwords import luhn_system_id, new_salt, openmrs_hash, random_password
 
@@ -142,7 +143,7 @@ def _join(table: str) -> str:
     return 'UPDATE fix_entry e STRAIGHT_JOIN %s t ON t.uuid = e.k1' % table
 
 
-def export_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, entries: Iterable[Entry]) -> str:
+def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterable[Entry]) -> str:
     """Move the group's site records off X / P exactly where the entries say, one UPDATE per (table, column).
 
     A user column moves from x_id to @new_user only where its paired date still equals the entry's date
@@ -150,6 +151,7 @@ def export_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, entri
     encounter providers (no uuid in the export) also need date_created to equal the entry's, so a later
     encounter provider with the same encounter and role stays. A (table, column) that is not a user column
     with a date or a provider column on the target is not moved and is reported with SELECT 'SKIP', ...
+    x_id / p_id: an id, or a SQL variable holding one (e.g. '@row_x' for a later same_person_as row).
     """
     users, providers = set(schema.user_columns), set(schema.provider_columns)
     sql = ''
@@ -164,7 +166,7 @@ def export_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, entri
             sql += ("SELECT 'SKIP', %s, %s, %s, COUNT(*) FROM fix_entry e WHERE %s;\n"
                     % (_s(group_key), _s(table), _s(column), on))
             continue
-        where = '%s AND t.%s = %d AND %s IS NOT NULL' % (on, column, old, new)
+        where = '%s AND t.%s = %s AND %s IS NOT NULL' % (on, column, old, new)
         if date_col:
             where += ' AND ABS(TIMESTAMPDIFF(SECOND, t.%s, e.dt)) <= %d' % (date_col, TOLERANCE_S)
         sql += '%s SET t.%s = %s WHERE %s;\n' % (_join(table), column, new, where)
@@ -499,13 +501,23 @@ def _row_entries(entries_by_site: Dict[str, List[Entry]], row: Row) -> List[Entr
     return _pick(entries_by_site[row.site], {row.site_user_uuid}, {row.site_provider_uuid})
 
 
-def _mapped_json(export_dirs: List[Path], uuid: str, suffix: str) -> Optional[dict]:
-    """The mapped_to_existing/<uuid><suffix> export file (e.g. the site's _provider.json), or None."""
+@lru_cache(maxsize=None)
+def _mapped_index(export_dirs: Tuple[Path, ...]) -> Dict[str, Path]:
+    """File name -> path of every file under a mapped_to_existing/ directory of the export dirs (first dir wins),
+    built once per set of export dirs (one walk of the tree instead of one per group)."""
+    index: Dict[str, Path] = {}
     for d in export_dirs:
-        for path in sorted(Path(d).rglob(uuid + suffix)):
-            if MAPPED_DIR in path.parts:
-                return json.loads(path.read_text(encoding='utf-8'))
-    return None
+        for mapped in sorted(Path(d).rglob(MAPPED_DIR)):
+            if mapped.is_dir():
+                for path in sorted(mapped.iterdir()):
+                    index.setdefault(path.name, path)
+    return index
+
+
+def _mapped_json(export_dirs: List[Path], uuid: str, suffix: str) -> Optional[dict]:
+    """The mapped_to_existing/<uuid><suffix> export file (the site's _user.json / _provider.json), or None."""
+    path = _mapped_index(tuple(Path(d) for d in export_dirs)).get(uuid + suffix)
+    return json.loads(path.read_text(encoding='utf-8')) if path else None
 
 
 def entry_sources(selected: List[Tuple[Group, List[Row]]], settings: Settings,
@@ -558,7 +570,8 @@ class GroupPlan:
 
 def plan_group(group: Group, state: TargetState, settings: Settings, schema: Schema,
                entries_by_site: Dict[str, List[Entry]], next_user_id: Iterator[int],
-               rows: Optional[List[Row]] = None, lock_reason: Optional[str] = None) -> GroupPlan:
+               rows: Optional[List[Row]] = None, lock_reason: Optional[str] = None,
+               x_has_case2: bool = False) -> GroupPlan:
     """The SQL of one group (key: the owner's site user uuid), for the rows select_site picked (`rows`, default
     all), skipping what an earlier run did.
 
@@ -567,9 +580,11 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
     no password, no system id. Then the export moves; case 2 then (unless the swap is done) loads the later
     sites' entries under exclude_key, reports 'LATER' per later site and the encounters by location, moves what
     X / P did since the merge and swaps the logins (X's reset password made here when X was not retired before
-    the merge). Later rows (same_person_as), in merge order, move their own site's entries onto the owner's
-    account, looked up by the owner's site user uuid (or reuse uuid) when the owner's row is not planned. Case 1
-    ends by retiring and wiping X again if a merge reactivated it.
+    the merge). Later rows (same_person_as), in merge order, move their own site's entries from their own row's
+    Central user and provider (@row_x / @row_p, looked up by uuid; the script fails if either is missing) onto
+    the owner's account, looked up by the owner's site user uuid (or reuse uuid) when the owner's row is not
+    planned. Case 1 ends by retiring and wiping X again if a merge reactivated it, unless x_has_case2 (another
+    group on X is case 2: its swap decides X's final state, and must still find X's password).
 
     entries_by_site needs each planned row's site and, for a case 2 owner whose swap is not done, every later
     site (see entry_sources). New system ids come from next_user_id (luhn_system_id). lock_reason: create new
@@ -598,7 +613,9 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
             username = state.x_username + TEMP_SUFFIX if o.case == '2' else o.new_username
             if o.case != '2':
                 plan.passwords.append((username, password))
-            export_user = json.loads(site_user_file(owner_site.exports, o.site_user_uuid).read_text(encoding='utf-8'))
+            export_user = _mapped_json(owner_site.exports, o.site_user_uuid, '_user.json')
+            if export_user is None:
+                raise ValueError('%s %s: site user export file not found' % (o.site, o.username))
             plan.sql += create_account_sql(o, owner_site, export_user, acting, username, password, salt,
                                            luhn_system_id(next(next_user_id)), lock_reason, export_provider, key)
         plan.sql += export_moves_sql(key, schema, x, p, own)
@@ -630,19 +647,26 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
         label = row_label(key, r)
         own = _row_entries(entries_by_site, r)
         plan.entries += [(label, e) for e in own]
-        plan.sql += export_moves_sql(label, schema, x, p, own)
-    if o.case == '1' and state.retired_before_merge:
+        plan.sql += ('SET @row_x = (SELECT user_id FROM users WHERE uuid = %s);\n' % _s(r.central_user_uuid)
+                     + 'SET @row_p = (SELECT provider_id FROM provider WHERE uuid = %s);\n'
+                     % _s(r.central_provider_uuid)
+                     + _guard('@row_x IS NULL OR @row_p IS NULL'))
+        plan.sql += export_moves_sql(label, schema, '@row_x', '@row_p', own)
+    if o.case == '1' and state.retired_before_merge and not x_has_case2:
         plan.sql += retire_and_wipe_sql(x, acting, REACTIVATED_REASON, key)
     return plan
 
 
 def build_plans(selected: List[Tuple[Group, List[Row]]], states: Dict[str, TargetState], settings: Settings,
                 schema: Schema, entries_by_site: Dict[str, List[Entry]], max_user_id: int,
-                lock_reason: Optional[str] = None) -> List[GroupPlan]:
-    """plan_group for each selected group (select_site), in order; new system ids from max_user_id + 1."""
+                lock_reason: Optional[str] = None, *, all_groups: List[Group]) -> List[GroupPlan]:
+    """plan_group for each selected group (select_site), in order; new system ids from max_user_id + 1.
+    all_groups: every group of the full CSVs (not only the selected site's), to find the ZL Central accounts
+    with a case 2 group (x_has_case2)."""
+    case2 = {g.central_user_uuid for g in all_groups if any(r.case == '2' for r in g.rows)}
     ids = count(max_user_id + 1)
     return [plan_group(g, states[g.owner.site_user_uuid], settings, schema, entries_by_site, ids, rows,
-                       lock_reason) for g, rows in selected]
+                       lock_reason, x_has_case2=g.central_user_uuid in case2) for g, rows in selected]
 
 
 def run_script(plans: List[GroupPlan], apply: bool, entries_note: Optional[str] = None) -> str:
@@ -672,14 +696,14 @@ def run_script(plans: List[GroupPlan], apply: bool, entries_note: Optional[str] 
 
 def parse_counts(rows: List[List[Optional[str]]]) -> Tuple[Dict[str, List[Tuple[str, str, str, int]]], List[str]]:
     """From run_script's output (or MysqlError.rows): COUNT lines per label (group key, or row_label for a later
-    row) as (table, column, source, rows), and the keys of the groups that got to DONE, in order."""
+    row) as (table, column, source, rows), and the keys of the groups that got to DONE, in order. Counts of a
+    group without a DONE line (the failed group, rolled back) are left out."""
+    done = [r[1] for r in rows if r and r[0] == 'DONE' and len(r) == 2]
+    finished = set(done)
     counts: Dict[str, List[Tuple[str, str, str, int]]] = {}
-    done = []
     for r in rows:
-        if r and r[0] == 'COUNT' and len(r) == 6:
+        if r and r[0] == 'COUNT' and len(r) == 6 and r[1].split(':', 1)[0] in finished:
             counts.setdefault(r[1], []).append((r[2], r[3], r[4], int(r[5])))
-        elif r and r[0] == 'DONE' and len(r) == 2:
-            done.append(r[1])
     return counts, done
 
 
@@ -700,7 +724,7 @@ def parse_details(rows: List[List[Optional[str]]]) -> Details:
         if not r:
             continue
         if r[0] == 'ENCLOC' and len(r) == 4:
-            d.encounter_locations.setdefault(r[1], []).append((r[2], int(r[3])))
+            d.encounter_locations.setdefault(r[1], []).append((r[2] if r[2] is not None else '(none)', int(r[3])))
         elif r[0] == 'LATER' and len(r) == 3:
             d.later_sites.setdefault(r[1], []).append(r[2])
         elif r[0] in ('SKIP', 'NODATE', 'NOFK') and len(r) == 5:

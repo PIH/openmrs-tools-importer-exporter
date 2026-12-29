@@ -164,7 +164,8 @@ class OfflineProblemsTest(unittest.TestCase):
         self.one([valid(case='2', new_username='', cp='nope')], 'not a uuid')
         self.one([valid(case='2', reuse=U[5])], 'reuse only for case 1')
         self.one([valid(same='hsn')], 'same_person_as')
-        self.one([valid(case='1'), valid(site='hsn', case='2', username='wdorvil')], 'same case')
+        self.one([valid(case='1'), valid(site='hsn', case='2', username='wdorvil', same='cange')],
+                 'rows linked by same_person_as must have the same case')
         self.one([valid(new_username='')], 'new_username')
 
     def test_offline_problems_empty_ids(self):
@@ -176,6 +177,11 @@ class OfflineProblemsTest(unittest.TestCase):
 
     def test_reuse_satisfies_new_username(self):
         self.assertEqual(self.problems([valid(new_username='', reuse=U[5])]), [])
+
+    def test_case_1_and_case_2_groups_on_one_account(self):
+        # unlinked: a case 2 group and case 1 groups may share the ZL Central account (checks refuse two case 2)
+        self.assertEqual(self.problems([valid(case='2', new_username=''), valid(site='hsn', su=U[6], sp=U[7]),
+                                        valid(site='sspe', su=U[8], sp=U[9])]), [])
 
     def test_same_person_as_with_row_is_fine(self):
         self.assertEqual(self.problems([valid(), valid(site='hsn', same='cange')]), [])

@@ -250,14 +250,15 @@ def later_site_problems(groups: List[Group], settings: Settings, site: Optional[
 
 
 def case2_group_problems(groups: List[Group], site: Optional[str] = None) -> List[str]:
-    """Case 2 rows whose ZL Central account another, unlinked group also maps: the swap gives X's login to one
-    person only, so such rows must be linked with same_person_as or marked manual. With `site`, only that
-    site's rows are reported."""
+    """Case 2 rows whose ZL Central account another, unlinked case 2 group also maps: the swap gives X's login to
+    one person only, so such rows must be linked with same_person_as or marked manual. Case 1 groups beside one
+    case 2 group are fine. With `site`, only that site's rows are reported."""
     groups_per_account: Dict[str, int] = {}
     for g in groups:
-        groups_per_account[g.central_user_uuid] = groups_per_account.get(g.central_user_uuid, 0) + 1
+        if any(r.case == '2' for r in g.rows):
+            groups_per_account[g.central_user_uuid] = groups_per_account.get(g.central_user_uuid, 0) + 1
     return ['%s %s: case 2 but another unlinked row maps the same ZL Central account' % (r.site, r.username)
-            for g, rows in select_site(groups, site) if groups_per_account[g.central_user_uuid] > 1
+            for g, rows in select_site(groups, site) if groups_per_account.get(g.central_user_uuid, 0) > 1
             for r in rows if r.case == '2']
 
 

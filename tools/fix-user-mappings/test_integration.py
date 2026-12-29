@@ -559,7 +559,8 @@ class TransactionTest(IntegrationBase):
         states, max_id = checks.load_state(groups, st, self.db)
         selected = inputs.select_site(groups, site)
         entries = actions.collect_by_site(st, actions.entry_sources(selected, st, states))
-        plans = actions.build_plans(selected, states, st, db.discover_schema(self.db), entries, max_id)
+        plans = actions.build_plans(selected, states, st, db.discover_schema(self.db), entries, max_id,
+                                    all_groups=groups)
         if fault is not None:
             plans[fault].sql += 'SELECT * FROM no_such_table;\n'
         return plans, self.db.run(actions.run_script(plans, apply))
@@ -694,6 +695,85 @@ class TransactionTest(IntegrationBase):
         self.assertEqual(self.col('provider_id', 'encounter_provider', S.hsn_ep_uuid), new_prov)
         self.assertEqual(self.col('orderer', 'orders', S.order_uuid), new_prov)
         self.assertEqual(self.one("select username from users where user_id = 3;"), 'rjeanty')
+
+    def test_same_person_two_sites_different_central_providers(self):
+        S = fake_site.FakeSite
+        prov2 = fake_site.uid('central-rjeanty-prov2')
+        self.db.run(fake_site.add_hsn(self.site)
+                    + "insert into provider (provider_id, person_id, identifier, creator, date_created, uuid) "
+                      "values (3, 3, 'rjeanty2', 1, '2020-01-01 00:00:00', '%s');"
+                      "update encounter_provider set provider_id = 3 where uuid = '%s';" % (prov2, S.hsn_ep_uuid))
+        self.as_case1(hsn='rjeanty-hsn')
+        hsn_csv = self.site.settings_path.parent / 'hsn.csv'
+        hsn_csv.write_text(hsn_csv.read_text().replace(',%s,%s,' % (S.central_user_uuid, S.central_provider_uuid),
+                                                       ',%s,%s,' % (S.central_user_uuid, prov2)))
+        plans, out = self.fix()
+        self.assertEqual(len(plans), 1)
+        new_id = self.user_id(S.site_user_uuid)
+        new_prov = self.provider_id(S.site_provider_uuid)
+        self.assertEqual(self.col('provider_id', 'encounter_provider', S.hsn_ep_uuid), new_prov)   # from provider 3
+        self.assertEqual(self.col('creator', 'encounter', S.hsn_enc_uuid), new_id)
+        self.assertEqual(self.col('orderer', 'orders', S.order_uuid), new_prov)                    # Cange, from P
+        moved = {(t, c): n for t, c, src, n in actions.parse_counts(out)[0][S.site_user_uuid + ':hsn']}
+        self.assertEqual(moved[('encounter_provider', 'provider_id')], 1)
+
+    def mixed(self, order):
+        """Cange case 2 and an unlinked HSN case 1 row on the same X (the HSN merge's retired log lists X), applied
+        one site at a time in `order`."""
+        S = fake_site.FakeSite
+        self.db.run(fake_site.case2_seed_sql() + fake_site.add_hsn(self.site, same_person=False))
+        hsn_csv = self.site.settings_path.parent / 'hsn.csv'
+        hsn_csv.write_text(hsn_csv.read_text().replace('rjeanty,2,,', 'rjeanty,1,rjeanty-hsn,'))
+        ini = self.site.settings_path
+        ini.write_text(ini.read_text().replace('[hsn]\n', '[hsn]\nretired_log = retired-hsn.csv\n'))
+        (ini.parent / 'retired-hsn.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                                    % S.central_user_uuid)
+        passwords = {}
+        for site in order:
+            plans, out = self.fix(site)
+            self.assertEqual(len(plans), 1)
+            passwords[site] = [u for u, _ in plans[0].passwords]
+            self.assertEqual(actions.parse_counts(out)[1], [plans[0].key])
+        self.assertEqual(passwords, {'cange': ['rjeanty-central'], 'hsn': ['rjeanty-hsn']})
+        cange_id, hsn_id = self.user_id(S.site_user_uuid), self.user_id(S.hsn_user_uuid)
+        # the site person logs in as before (X's hash copied, not wiped by the HSN case 1 group)
+        self.assertEqual(self.db.run("select username, password, salt, retired from users where user_id = %d;"
+                                     % cange_id),
+                         [['rjeanty', fake_site.SITE_PASSWORD_HASH, fake_site.SITE_PASSWORD_SALT, '0']])
+        # X's final state comes from the swap: renamed and reset (not retired: Cange's log does not list X)
+        x = self.db.run("select username, password, retired, retire_reason from users where user_id = 3;")[0]
+        self.assertEqual((x[0], x[2], x[3]), ('rjeanty-central', '0', None))
+        self.assertNotIn(x[1], (None, fake_site.SITE_PASSWORD_HASH))
+        self.assertEqual(self.one("select username from users where user_id = %d;" % hsn_id), 'rjeanty-hsn')
+        self.assertEqual(self.col('creator', 'encounter', S.enc1_uuid), cange_id)
+        self.assertEqual(self.col('creator', 'encounter', S.late_enc_uuid), cange_id)
+        self.assertEqual(self.col('creator', 'encounter', S.hsn_enc_uuid), hsn_id)
+        self.assertEqual(self.col('creator', 'encounter', S.central_enc_uuid), 3)
+
+    def test_case2_and_case1_on_one_account_cange_first(self):
+        self.mixed(['cange', 'hsn'])
+
+    def test_case2_and_case1_on_one_account_hsn_first(self):
+        self.mixed(['hsn', 'cange'])
+
+    def test_case2_rerun_through_plans(self):
+        S = fake_site.FakeSite
+        self.db.run(fake_site.case2_seed_sql() + fake_site.add_sspe(self.site))
+        first, _ = self.fix('cange')
+        self.assertEqual([u for u, _ in first[0].passwords], ['rjeanty-central'])
+        x_before = self.db.run("select * from users where user_id = 3;")
+        self.db.run("insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, "
+                    "date_created, uuid) values (9, 5, 1, now(), 3, now(), '%s');" % fake_site.uid('enc-after-run'))
+        plans, out = self.fix('cange')
+        self.assertEqual(plans[0].passwords, [])
+        counts, done = actions.parse_counts(out)
+        self.assertEqual(done, [S.site_user_uuid])
+        self.assertEqual({src for _, _, src, _ in counts[S.site_user_uuid]}, {'account', 'export'})
+        self.assertEqual({n for _, _, _, n in counts[S.site_user_uuid]}, {0})
+        details = actions.parse_details(out)
+        self.assertEqual((details.later_sites, details.encounter_locations), ({}, {}))
+        self.assertEqual(self.db.run("select * from users where user_id = 3;"), x_before)
+        self.assertEqual(self.col('creator', 'encounter', fake_site.uid('enc-after-run')), 3)
 
 
 if __name__ == '__main__':

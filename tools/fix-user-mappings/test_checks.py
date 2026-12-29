@@ -98,6 +98,12 @@ class CaseTwoGroupsTest(unittest.TestCase):
         self.assertEqual(checks.case2_group_problems(groups, 'hsn'),
                          ['hsn rjeanty: case 2 but another unlinked row maps the same ZL Central account'])
 
+    def test_case_1_group_beside_a_case_2_group_is_fine(self):
+        st = LaterSiteInputsTest.settings(type('T', (), {'dir': Path(tempfile.mkdtemp())})())
+        other = Row('hsn', 'rjeanty', '1', 'rjeanty-hsn', '', '', X, 'cp', '33333333-0000-0000-0000-000000000009',
+                    'sp2', 'spr2')
+        self.assertEqual(checks.case2_group_problems(inputs.build_groups([row('cange'), other], st)), [])
+
 
 if __name__ == '__main__':
     unittest.main()

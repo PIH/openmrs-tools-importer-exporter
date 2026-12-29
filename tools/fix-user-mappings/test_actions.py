@@ -339,6 +339,25 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan.passwords, [])
         self.assertEqual(next(self.ids), 7)   # no system id used
 
+    def test_case1_beside_a_case_2_group_does_not_retire(self):
+        g = self.load(csv=('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        s = checks.TargetState(**dict(STATE, retired_before_merge=True))
+        plan = actions.plan_group(g, s, self.st, schema(), self.entries, iter([7]), x_has_case2=True)
+        self.assertNotIn(actions.REACTIVATED_REASON, plan.sql)
+        self.assertIn("'export', ROW_COUNT()", plan.sql)
+
+    def test_build_plans_needs_all_groups(self):
+        g = self.load(csv=('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        s = {g.owner.site_user_uuid: checks.TargetState(**dict(STATE, retired_before_merge=True))}
+        case2 = inputs.Group(g.central_user_uuid, [], None)
+        case2.rows = [inputs.Row('hsn', 'x', '2', '', '', '', g.central_user_uuid, '', '', '', '')]
+        sel = inputs.select_site(self.groups, None)
+        self.assertIn(actions.REACTIVATED_REASON,
+                      actions.build_plans(sel, s, self.st, schema(), self.entries, 4, all_groups=self.groups)[0].sql)
+        self.assertNotIn(actions.REACTIVATED_REASON,
+                         actions.build_plans(sel, s, self.st, schema(), self.entries, 4,
+                                             all_groups=self.groups + [case2])[0].sql)
+
     def test_case1_create_and_retire(self):
         g = self.load(csv=('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
         plan = self.plan(g, retired_before_merge=True)
@@ -362,6 +381,16 @@ class PlanTest(unittest.TestCase):
         self.assertEqual({e.site_value for _, e in plan.entries}, {S.hsn_user_uuid, S.hsn_provider_uuid})
         self.assertIn("SELECT 'COUNT', '%s', 'encounter', 'creator', 'export', ROW_COUNT();" % label, plan.sql)
         self.assertNotIn('INSERT INTO users', plan.sql)
+        # moves FROM the HSN row's own Central user and provider (looked up, guarded), TO the owner's account
+        self.assertIn("SET @row_x = (SELECT user_id FROM users WHERE uuid = '%s');" % hsn[0].central_user_uuid,
+                      plan.sql)
+        self.assertIn("SET @row_p = (SELECT provider_id FROM provider WHERE uuid = '%s');"
+                      % hsn[0].central_provider_uuid, plan.sql)
+        self.assertIn('@row_x IS NULL OR @row_p IS NULL', plan.sql)
+        moves = plan.sql[plan.sql.index('SET @row_p'):]
+        self.assertIn('t.creator = @row_x AND', moves)
+        self.assertIn('t.provider_id = @row_p AND', moves)
+        self.assertNotIn('t.provider_id = 1 AND', moves)
 
     def test_both_rows_one_plan(self):
         g = self.load(add_hsn=True)
@@ -410,11 +439,13 @@ class RunScriptTest(unittest.TestCase):
                 ['ENCLOC', 'k1', 'Test Clinic', '4'], ['ENCLOC', 'k1', '(none)', '1'], ['LATER', 'k1', 'hsn'],
                 ['NODATE', 'k1', 'orders', 'orderer', '0'], ['DONE', 'k1'], ['COUNT', 'k2', 'obs', 'creator',
                                                                             'export', '0']]
+        rows += [['COUNT', 'k1:hsn', 'obs', 'creator', 'export', '1'], ['ENCLOC', 'k1', None, '2']]
         counts, done = actions.parse_counts(rows)
-        self.assertEqual(counts, {'k1': [('obs', 'creator', 'export', 3)], 'k2': [('obs', 'creator', 'export', 0)]})
+        # k2 has no DONE line (its transaction was rolled back): its counts are dropped
+        self.assertEqual(counts, {'k1': [('obs', 'creator', 'export', 3)], 'k1:hsn': [('obs', 'creator', 'export', 1)]})
         self.assertEqual(done, ['k1'])
         d = actions.parse_details(rows)
-        self.assertEqual(d.encounter_locations, {'k1': [('Test Clinic', 4), ('(none)', 1)]})
+        self.assertEqual(d.encounter_locations, {'k1': [('Test Clinic', 4), ('(none)', 1), ('(none)', 2)]})
         self.assertEqual(d.later_sites, {'k1': ['hsn']})
         self.assertEqual(d.reports, {'k1': [('SKIP', 'visit', 'creator', 2), ('NODATE', 'orders', 'orderer', 0)]})
 

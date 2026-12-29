@@ -190,14 +190,12 @@ def offline_problems(rows: List[Row], settings: Settings) -> List[str]:
             if not others:
                 add(r, 'same_person_as %s has no row for the same ZL Central account' % r.same_person_as)
 
-    by_account = defaultdict(list)
-    for r in rows:
-        if r.case in ('1', '2') and r.central_user_uuid:
-            by_account[r.central_user_uuid].append(r)
-    for same in by_account.values():
-        if len({r.case for r in same}) > 1:
-            add(same[0], 'rows for the same ZL Central account must have the same case (also in %s)'
-                % ', '.join(sorted({r.site for r in same[1:]})))
+    # one person (a same_person_as group) has one case; unlinked groups on one ZL Central account may differ
+    # (at most one case 2 group per account: checks.case2_group_problems)
+    for g in build_groups([r for r in rows if r.central_user_uuid], settings):
+        if len({r.case for r in g.rows}) > 1:
+            add(g.rows[0], 'rows linked by same_person_as must have the same case (also in %s)'
+                % ', '.join(sorted({r.site for r in g.rows[1:]})))
     return problems
 
 
