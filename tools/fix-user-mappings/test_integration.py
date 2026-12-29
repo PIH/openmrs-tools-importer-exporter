@@ -816,7 +816,7 @@ if __name__ == '__main__':
     unittest.main()
 
 
-class CliTest(IntegrationBase):
+class CliBase(IntegrationBase):
     """fix_user_mappings.main() against the fake site (the case 2 row rjeanty, optionally more)."""
 
     def setUp(self):
@@ -870,6 +870,8 @@ class CliTest(IntegrationBase):
         (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                 % S.central_user_uuid)
 
+
+class CliTest(CliBase):
     def test_cli_dry_run_files(self):
         before = self.db.run("select count(*) from users;")
         self.assertEqual(self.run_cli(), 0, self.stdout)
@@ -1076,3 +1078,146 @@ class CliTest(IntegrationBase):
         with mock.patch('fix_user_mappings.checks.db_problems', side_effect=KeyboardInterrupt):
             self.assertEqual(self.run_cli(), 130, self.stdout)
         self.assertNotIn('Traceback', self.stdout)
+
+
+class VerifyTest(CliBase):
+    """--verify after --apply: read-only checks per row, written to fix-verify-<time>.csv."""
+
+    def verify_rows(self, *args, code=0, include_case2=True):
+        """Run --verify; check the exit code and the file; return {(site, check): (ok, detail)}."""
+        for old in self.files('fix-verify-'):
+            old.unlink()
+        self.assertEqual(self.run_cli('--verify', *args, include_case2=include_case2), code, self.stdout)
+        files = self.files('fix-verify-')
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+        rows = self.read_csv(files[0])
+        self.assertTrue(rows)
+        self.assertEqual(list(rows[0]), ['site', 'username', 'check', 'ok', 'detail'])
+        self.assertNoSecrets()
+        return {(r['site'], r['check']): (r['ok'], r['detail']) for r in rows}
+
+    def apply(self, *args, include_case2=True):
+        self.assertEqual(self.run_cli(*args, apply=True, confirm=self.database, include_case2=include_case2), 0,
+                         self.stdout)
+
+    def test_verify_passes_after_apply(self):
+        self.db.run(fake_site.add_sspe(self.site))   # a later site's import under X / P stays on X
+        self.apply()
+        checks_ = self.verify_rows()
+        self.assertEqual({k: v for k, v in checks_.items() if v[0] != 'yes'}, {})
+        self.assertEqual({c for _, c in checks_},
+                         {'account_exists', 'provider_exists', 'usernames', 'force_password', 'export_entries_moved',
+                          'nothing_left_on_x', 'since_merge_moved', 'retired_and_wiped'})
+        self.assertIn('reset', checks_[('cange', 'retired_and_wiped')][1])
+        self.assertIn('passed', self.stdout)
+
+    def test_verify_fails_on_broken_state(self):
+        self.apply()
+        self.db.run("update obs set creator = 3 where uuid = '%s';" % fake_site.FakeSite.obs1_uuid)
+        checks_ = self.verify_rows(code=1)
+        self.assertEqual(checks_[('cange', 'nothing_left_on_x')][0], 'no')
+        self.assertIn('still_x=1', checks_[('cange', 'nothing_left_on_x')][1])
+        self.assertEqual(checks_[('cange', 'export_entries_moved')][0], 'no')
+        self.assertEqual(checks_[('cange', 'account_exists')][0], 'yes')
+
+    def test_verify_before_apply_fails(self):
+        self.db.run(fake_site.add_hsn(self.site))
+        checks_ = self.verify_rows(code=1)
+        self.assertEqual(checks_[('cange', 'account_exists')][0], 'no')
+        self.assertEqual(checks_[('hsn', 'account_exists')][0], 'no')
+        self.assertEqual(checks_[('cange', 'since_merge_moved')][0], 'no')
+
+    def test_verify_is_read_only(self):
+        self.db.run(fake_site.add_sspe(self.site))
+        self.apply()
+        snapshot = TransactionTest.snapshot
+        before = snapshot(self)
+        scripts = []
+        real = db.Mysql.run
+
+        def record(self_, sql):
+            scripts.append(sql)
+            return real(self_, sql)
+
+        from unittest import mock
+        with mock.patch.object(db.Mysql, 'run', autospec=True, side_effect=record):
+            self.verify_rows()
+        self.assertEqual(snapshot(self), before)
+        import re
+        allowed = ('SELECT', 'SET', 'PREPARE', 'EXECUTE', 'DEALLOCATE')
+        for script in scripts:
+            self.assertIsNone(re.search(r'\b(UPDATE|DELETE|REPLACE|DROP|ALTER|TRUNCATE|COMMIT|GRANT|RENAME)\b',
+                                        script, re.I))
+            for stmt in [s.strip() for s in script.split(';\n') if s.strip()]:
+                if stmt.upper().startswith('INSERT'):
+                    self.assertTrue(stmt.startswith('INSERT INTO fix_entry '), stmt[:60])
+                else:
+                    self.assertIn(stmt.split()[0].upper(), allowed, stmt[:60])
+            for m in re.finditer(r'\bCREATE\b', script, re.I):
+                self.assertEqual(script[m.start():m.start() + 37], 'CREATE TEMPORARY TABLE IF NOT EXISTS ')
+        self.assertTrue(any('fix_entry' in s for s in scripts))
+        self.assertTrue(any('READ ONLY' in s for s in scripts))
+
+    def test_verify_case2_later_central_work_is_not_a_failure(self):
+        """After the swap X is the ZL Central person's again: their new work stays on X and passes; something X
+        did between the merge and the swap that is still on X fails since_merge_moved."""
+        S = fake_site.FakeSite
+        self.apply()
+        self.db.run("insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, "
+                    "date_created, uuid) values (20, 5, 1, now(), 3, date_add(now(), interval 1 hour), '%s');"
+                    % fake_site.uid('enc-central-after-fix'))
+        checks_ = self.verify_rows()
+        self.assertEqual(checks_[('cange', 'since_merge_moved')][0], 'yes')
+        self.db.run("update encounter set creator = 3 where uuid = '%s';" % S.late_enc_uuid)
+        checks_ = self.verify_rows(code=1)
+        self.assertEqual(checks_[('cange', 'since_merge_moved')], ('no', 'left_on_x=1'))
+        self.assertEqual(checks_[('cange', 'nothing_left_on_x')][0], 'yes')
+
+    def test_verify_case1_pending_then_decided_by_case2(self):
+        """An HSN case 1 group on an X whose Cange case 2 group has not run: retired_and_wiped is 'pending case 2'
+        (ok); after the case 2 run, 'decided by case 2', and the case 2 row checks X retired."""
+        S = fake_site.FakeSite
+        self.db.run(fake_site.add_hsn(self.site, same_person=False))
+        hsn_csv = self.site.settings_path.parent / 'hsn.csv'
+        hsn_csv.write_text(hsn_csv.read_text().replace('rjeanty,2,,', 'rjeanty,1,rjeanty-hsn,'))
+        ini = self.site.settings_path
+        ini.write_text(ini.read_text().replace('[hsn]\n', '[hsn]\nretired_log = retired-hsn.csv\n'))
+        (ini.parent / 'retired-hsn.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                                    % S.central_user_uuid)
+        self.apply('--site', 'hsn', include_case2=False)
+        checks_ = self.verify_rows('--site', 'hsn', include_case2=False)
+        self.assertEqual(checks_[('hsn', 'retired_and_wiped')], ('yes', 'pending case 2'))
+        self.assertEqual({s for s, _ in checks_}, {'hsn'})
+        self.assertTrue(self.files('fix-verify-hsn-'))
+        self.apply('--site', 'cange')
+        checks_ = self.verify_rows()
+        self.assertEqual({k: v for k, v in checks_.items() if v[0] != 'yes'}, {})
+        self.assertEqual(checks_[('hsn', 'retired_and_wiped')], ('yes', 'decided by case 2'))
+        self.assertIn('retired', checks_[('cange', 'retired_and_wiped')][1])
+
+    def test_verify_case1_retired_and_wiped(self):
+        self.as_case1_with_hsn()
+        self.apply(include_case2=False)
+        checks_ = self.verify_rows(include_case2=False)
+        self.assertEqual({k: v for k, v in checks_.items() if v[0] != 'yes'}, {})
+        self.assertIn(('cange', 'retired_and_wiped'), checks_)
+        self.assertIn(('hsn', 'force_password'), checks_)
+        self.db.run("update users set password = 'x' where user_id = 3;")
+        checks_ = self.verify_rows(code=1, include_case2=False)
+        self.assertEqual(checks_[('cange', 'retired_and_wiped')][0], 'no')
+
+    def test_verify_case2_not_checked_without_flag(self):
+        self.assertEqual(self.run_cli('--verify'), 0, self.stdout)
+        self.assertIn('1 case 2 group(s) not checked', self.stdout)
+
+    def test_verify_with_apply_is_usage_error(self):
+        self.assertEqual(self.run_cli('--verify', apply=True, confirm=self.database), 2)
+
+    def test_verify_db_error_exit_4(self):
+        import subprocess
+        argv = ['--settings', str(self.site.settings_path), '--mysql', 'false', '--out', str(self.out), '--verify']
+        proc = subprocess.run([sys.executable, str(Path(__file__).parent / 'fix_user_mappings.py')] + argv,
+                              capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 4, proc.stdout + proc.stderr)
+        self.assertNotIn('Traceback', proc.stdout + proc.stderr)

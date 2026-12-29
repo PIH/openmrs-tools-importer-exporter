@@ -5,8 +5,11 @@ Reads the reviewed CSVs of each merge (settings file), checks them against the Z
 each group's fix in its own transaction: rolled back (dry run, the default) or committed (--apply). Output goes
 to files (mode 600) in --out; the screen shows counts only, never usernames or passwords.
 
-Exit codes: 0 done, 1 problems found (nothing changed), 2 bad command line or wrong --confirm-db,
-3 the mysql command failed part way (groups that finished are committed; see the problems file).
+--verify checks an applied run instead (read-only) and writes fix-verify-<time>.csv.
+
+Exit codes: 0 done, 1 problems found (nothing changed) or a --verify check failed, 2 bad command line or wrong
+--confirm-db, 3 the mysql command failed part way (groups that finished are committed; see the problems file),
+4 database or unexpected error.
 """
 import argparse
 import csv
@@ -25,10 +28,12 @@ import actions
 import checks
 import db
 import inputs
+import verify
 
 # Task 12's lock: while users carry this retire_reason, new accounts are created with it too.
 LOCK_REASON = 'Temp - HAI-1349 user fix'
 
+VERIFY_COLUMNS = ['site', 'username', 'check', 'ok', 'detail']
 PLAN_COLUMNS = ['site', 'username', 'case', 'group', 'table', 'column', 'source', 'rows']
 # summary kinds: (name, table, column); anything else that moved `creator` is 'other'
 KINDS = [('patients', 'patient', 'creator'), ('visits', 'visit', 'creator'),
@@ -186,7 +191,8 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument('--apply', action='store_true', help='commit the changes (default: dry run, rolled back)')
     ap.add_argument('--confirm-db', help='database name; must equal the connected database (needed with --apply)')
     ap.add_argument('--include-case2', action='store_true', help='with --apply, also run case 2 groups')
-    ap.add_argument('--verify', action='store_true', help='check an applied run (not built yet)')
+    ap.add_argument('--verify', action='store_true',
+                    help='check an applied run (read-only; honours --site and --include-case2)')
     ap.add_argument('--out', type=Path, help='directory for the output files (default: the settings file\'s)')
     return ap
 
@@ -198,8 +204,8 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
     if args.apply and not args.confirm_db:
         ap.error('--apply needs --confirm-db <database name>')
-    if args.verify:
-        ap.error('--verify is not built yet')
+    if args.verify and args.apply:
+        ap.error('--verify and --apply do not go together')
     out_dir = args.out or args.settings.resolve().parent
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     state: Dict[str, bool] = {}
@@ -252,9 +258,11 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
 
     plan_stem = name('plan', 'csv').stem
     entries_name = '%s-entries.tsv' % plan_stem
-    for existing in [name(k, e) for k, e in (('plan', 'csv'), ('plan', 'sql'), ('summary', 'csv'), ('case2', 'csv'),
-                                             ('changes', 'csv'), ('passwords', 'csv'), ('problems', 'txt'))] \
-            + [out_dir / entries_name]:
+    outputs = ([name('verify'), name('problems', 'txt')] if args.verify else
+               [name(k, e) for k, e in (('plan', 'csv'), ('plan', 'sql'), ('summary', 'csv'), ('case2', 'csv'),
+                                        ('changes', 'csv'), ('passwords', 'csv'), ('problems', 'txt'))]
+               + [out_dir / entries_name])
+    for existing in outputs:
         if existing.exists():
             raise OutputExists(existing.name)
     written: List[str] = []
@@ -276,6 +284,8 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     if args.confirm_db and args.confirm_db != schema.database:
         print('--confirm-db does not match the connected database; nothing was changed.')
         return 2
+    if args.verify:
+        return _verify(args, settings, groups, mysql, schema, problems, name, write_csv, write_text, written)
     if not problems:
         problems += checks.db_problems(groups, settings, mysql, site=args.site)
     t = phase('checks', t)
@@ -357,6 +367,31 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     for label, secs in timings.items():
         print('%s: %.1f s' % (label, secs))
     return 3 if error is not None or interrupted else 0
+
+
+def _verify(args, settings, groups, mysql, schema, problems, name, write_csv, write_text, written) -> int:
+    """--verify: read-only checks of the selected rows (case 2 groups only with --include-case2, as --apply runs
+    them); writes fix-verify-<time>.csv; exit 1 if any check fails."""
+    if problems:
+        write_text(name('problems', 'txt'), '\n'.join(problems) + '\n')
+        print('%d problem(s) found in the input; nothing was checked. See %s' % (len(problems), written[-1]))
+        return 1
+    selected = inputs.select_site(groups, args.site)
+    skipped = [] if args.include_case2 else [g for g, _ in selected if _is_case2(g)]
+    selected = [(g, r) for g, r in selected if args.include_case2 or not _is_case2(g)]
+    entries = actions.collect_by_site(settings, actions.entry_sources(selected, settings))
+    results = verify.verify(selected, settings, schema, entries, mysql, all_groups=groups)
+    write_csv(name('verify'), VERIFY_COLUMNS,
+              [[c.site, c.username, c.name, 'yes' if c.ok else 'no', c.detail] for c in results])
+    failed = [c for c in results if not c.ok]
+    print('verify: %d check(s) passed, %d failed (%d row(s))'
+          % (len(results) - len(failed), len(failed), sum(len(r) for _, r in selected)))
+    for check, n in sorted(Counter(c.name for c in failed).items()):
+        print('  failed %s: %d' % (check, n))
+    if skipped:
+        print('%d case 2 group(s) not checked (use --include-case2 to check them)' % len(skipped))
+    print('files: %s' % ', '.join(written))
+    return 1 if failed else 0
 
 
 if __name__ == '__main__':

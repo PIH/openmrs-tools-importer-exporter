@@ -1,0 +1,278 @@
+"""Verify of fix-user-mappings (HAI-1349): read-only checks that an --apply run left each row as planned.
+
+One mysql session: the export entries loaded into the session's TEMPORARY fix_entry table (as
+actions.load_entries_sql does; MySQL 5.6 refuses that in a read-only transaction), then SET SESSION TRANSACTION
+READ ONLY and SELECTs only. Nothing on a real table changes, and
+nothing is committed. Details hold counts and states only, never usernames or other values.
+
+Checks per row (names used in the CSV):
+  account_exists       the account the row's records go to (the owner's site user uuid, or reuse_account_uuid)
+  provider_exists      the site provider on that account's person (reuse: any provider of the person)
+  usernames            owner row: case 1 the account is new_username; case 2 the account has the original name
+                       and X '<name>-central'
+  force_password       a new case 1 account; X when case 2 reset it
+  export_entries_moved the row's export entries: moved / changed after the merge / still on X / not found
+  nothing_left_on_x    no export entry still holds X or P with the export's date
+  since_merge_moved    case 2 owner: nothing X / P did between the merge and the swap is still on X / P
+  retired_and_wiped    where the apply rules require it (see _retired_check)
+"""
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import actions
+import checks
+from actions import _s, TOLERANCE_S
+from db import Mysql, Schema
+from exports import Entry
+from inputs import Group, Row, Settings
+
+
+@dataclass
+class Check:
+    site: str
+    username: str
+    name: str
+    ok: bool
+    detail: str
+
+
+def _match(table: str) -> Tuple[str, str]:
+    """(FROM, WHERE) finding the target rows (alias t) of a fix_entry row (alias e): the record keys of
+    actions._join (uuid; person uuid for patient and person_address, with the address's date_created; encounter
+    uuid and role for encounter_provider)."""
+    if table == 'patient':
+        return 'person k JOIN patient t ON t.patient_id = k.person_id', 'k.uuid = e.k1'
+    if table == 'person_address':
+        return ('person k JOIN person_address t ON t.person_id = k.person_id',
+                'k.uuid = e.k1 AND ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.k2)) <= %d' % TOLERANCE_S)
+    if table == 'encounter_provider':
+        return ('encounter k JOIN encounter_provider t ON t.encounter_id = k.encounter_id '
+                'JOIN encounter_role r ON r.encounter_role_id = t.encounter_role_id', 'k.uuid = e.k1 AND r.uuid = e.k3')
+    return '%s t' % table, 't.uuid = e.k1'
+
+
+def export_sql(label: str, schema: Schema, entries: List[Entry]) -> str:
+    """Per (table, column) of the entries: SELECT 'EXP', label, table, column, entries, moved, still on X,
+    changed after the merge (found, neither), and SELECT 'EXPSKIP', label, entries for pairs apply does not move.
+
+    Uses @v_x / @v_p (the row's Central user and provider), @v_user / @v_person (the new account and its person).
+    Still on X / P matches as export_moves_sql moves: a user column with its paired date equal to the entry's (within
+    a second), a provider column by record (encounter_provider also by date_created). Moved: the column holds the
+    new account, or any provider of its person."""
+    users, providers = set(schema.user_columns), set(schema.provider_columns)
+    sql = ''
+    skipped = 0
+    for table, column in dict.fromkeys((e.table, e.column) for e in entries):
+        on = 'e.grp = %s AND e.tbl = %s AND e.col = %s' % (_s(label), _s(table), _s(column))
+        frm, key = _match(table)
+        if (table, column) in providers:
+            if table == 'encounter_provider':
+                key += ' AND ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.dt)) <= %d' % TOLERANCE_S
+            old, new, still_date = '@v_p', 'IN (SELECT provider_id FROM provider WHERE person_id = @v_person)', ''
+        elif (table, column) in users and (table, column) in schema.date_pairs:
+            old, new = '@v_x', '= @v_user'
+            still_date = ' AND ABS(TIMESTAMPDIFF(SECOND, t.%s, e.dt)) <= %d' % (schema.date_pairs[(table, column)],
+                                                                                 TOLERANCE_S)
+        else:
+            skipped += sum(1 for e in entries if (e.table, e.column) == (table, column))
+            continue
+        exists = lambda cond: 'EXISTS (SELECT 1 FROM %s WHERE %s%s)' % (frm, key, cond)
+        still = exists(' AND t.%s = %s%s' % (column, old, still_date))
+        moved = exists(' AND t.%s %s' % (column, new))
+        found = exists('')
+        sql += ("SELECT 'EXP', %s, %s, %s, COUNT(*), "
+                "IFNULL(SUM(CASE WHEN %s THEN 0 WHEN %s THEN 1 ELSE 0 END), 0), IFNULL(SUM(%s), 0), "
+                "IFNULL(SUM(CASE WHEN %s OR %s THEN 0 WHEN %s THEN 1 ELSE 0 END), 0) FROM fix_entry e WHERE %s;\n"
+                % (_s(label), _s(table), _s(column), still, moved, still, still, moved, found, on))
+    sql += "SELECT 'EXPSKIP', %s, %d;\n" % (_s(label), skipped)
+    return sql
+
+
+def since_sql(key: str, schema: Schema, x_id: int, p_id: int, merge_at: str, exclude: str) -> str:
+    """Case 2: SELECT 'SINCE', key, table, column, COUNT(*) of the rows the since-merge moves would move that are
+    still on X / P, up to the swap (@v_swap): actions._since_condition with the same columns (user columns with a
+    paired date, PROVIDER_ACT_COLUMNS with date_created, account tables left out) and the same later-site
+    exclusion (fix_entry group `exclude`)."""
+    sql = ''
+    for table, column in schema.user_columns:
+        date_col = schema.date_pairs.get((table, column))
+        if table in actions.ACCOUNT_TABLES or not date_col:
+            continue
+        sql += ("SELECT 'SINCE', %s, %s, %s, COUNT(*) FROM %s t WHERE %s;\n"
+                % (_s(key), _s(table), _s(column), table,
+                   actions._since_condition(table, column, x_id, date_col, merge_at, exclude, True,
+                                            ' AND t.%s <= @v_swap' % date_col)))
+    for table, column in schema.provider_columns:
+        if (table in actions.ACCOUNT_TABLES or (table, column) not in actions.PROVIDER_ACT_COLUMNS
+                or table not in schema.has_date_created):
+            continue
+        sql += ("SELECT 'SINCE', %s, %s, %s, COUNT(*) FROM %s t WHERE %s;\n"
+                % (_s(key), _s(table), _s(column), table,
+                   actions._since_condition(table, column, p_id, 'date_created', merge_at, exclude,
+                                            table == 'encounter_provider', ' AND t.date_created <= @v_swap')))
+    return sql
+
+
+def _account_uuid(group: Group) -> str:
+    return group.owner.reuse_account_uuid or group.owner.site_user_uuid
+
+
+def _label(group: Group, row: Row) -> str:
+    return group.owner.site_user_uuid if row is group.owner else actions.row_label(group.owner.site_user_uuid, row)
+
+
+def _group_sql(group: Group, rows: List[Row], state: Optional[checks.TargetState], settings: Settings,
+               schema: Schema, entries_by_site: Dict[str, List[Entry]]) -> Tuple[str, str]:
+    """(entry loads into fix_entry, the read-only queries) of one group."""
+    o = group.owner
+    load = ''
+    key = o.site_user_uuid
+    acct = _s(_account_uuid(group))
+    sql = ('SET @v_user = (SELECT user_id FROM users WHERE uuid = %s);\n' % acct
+           + 'SET @v_person = (SELECT person_id FROM users WHERE uuid = %s);\n' % acct
+           # ACC: account, its person uuid, forcePassword, its person's providers, the owner's site provider on it
+           + "SELECT 'ACC', %s, u.user_id, p.uuid, u.username, "
+             "(SELECT COUNT(*) FROM user_property WHERE user_id = u.user_id AND property = 'forcePassword' "
+             "AND property_value = 'true'), (SELECT COUNT(*) FROM provider WHERE person_id = u.person_id), "
+             "(SELECT COUNT(*) FROM provider WHERE uuid = %s AND person_id = u.person_id) "
+             "FROM users u LEFT JOIN person p ON p.person_id = u.person_id WHERE u.uuid = %s;\n"
+           % (_s(key), _s(o.site_provider_uuid), acct)
+           # X: username, retired, login wiped (password, salt, secret), 2FA properties, forcePassword
+           + "SELECT 'X', %s, x.username, x.retired, x.password IS NOT NULL, x.salt IS NOT NULL, "
+             "(x.secret_question IS NOT NULL OR x.secret_answer IS NOT NULL), "
+             "(SELECT COUNT(*) FROM user_property WHERE user_id = x.user_id AND property IN (%s)), "
+             "(SELECT COUNT(*) FROM user_property WHERE user_id = x.user_id AND property = 'forcePassword' "
+             "AND property_value = 'true') FROM users x WHERE x.uuid = %s;\n"
+           % (_s(key), ', '.join(_s(p) for p in actions.SECOND_FACTOR_PROPERTIES), _s(o.central_user_uuid)))
+    for r in rows:
+        label = _label(group, r)
+        entries = actions._row_entries(entries_by_site, r)
+        sql += ('SET @v_x = (SELECT user_id FROM users WHERE uuid = %s);\n' % _s(r.central_user_uuid)
+                + 'SET @v_p = (SELECT provider_id FROM provider WHERE uuid = %s);\n' % _s(r.central_provider_uuid)
+                + export_sql(label, schema, entries))
+        load += actions.load_entries_sql(entries, label)
+    if (o.case == '2' and any(r is o for r in rows) and state is not None and state.swap_done
+            and state.central_provider_id is not None):
+        exclude = actions.exclude_key(key)
+        later: List[Entry] = []
+        for name, users, providers in actions.later_sources(settings, o.site, o.central_user_uuid,
+                                                            o.central_provider_uuid):
+            if name not in entries_by_site:
+                raise ValueError('%s: no entries collected for later site %s' % (o.site, name))
+            later += actions._pick(entries_by_site[name], users, providers)
+        # the swap time: X's date_changed (the rename sets it), or the new account's if earlier (the swap
+        # sets both; either may change later, so the earlier one is the closer bound)
+        sql += ('SET @v_swap = (SELECT LEAST(x.date_changed, IFNULL(n.date_changed, x.date_changed)) FROM users x '
+                'LEFT JOIN users n ON n.user_id = @v_user WHERE x.user_id = %d);\n' % state.central_user_id)
+        load += actions.load_entries_sql(later, exclude)
+        sql += since_sql(key, schema, state.central_user_id, state.central_provider_id,
+                         actions.merge_local(settings.sites[o.site].merge_time, settings.server_timezone), exclude)
+    return load, sql
+
+
+def _retired_check(group: Group, state: Optional[checks.TargetState], x: Optional[list],
+                   case2_groups: Dict[str, Group], states: Dict[str, checks.TargetState]) -> Optional[Tuple[bool, str]]:
+    """retired_and_wiped as the apply rules decide X's end state, or None when nothing is required.
+
+    Case 1: when X has a case 2 group (in the full CSVs), that group's swap decides X: ok, 'pending case 2' until
+    it has swapped, then 'decided by case 2'. Otherwise required when X was retired before the merge (the
+    group's own sites' logs): retired, password / salt / secret NULL, no second-factor properties.
+    Case 2: retired and wiped when any configured site's log lists X; otherwise reset: password and salt set,
+    secret NULL, no second-factor properties, forcePassword=true. Before the swap: not ok, 'swap not done'."""
+    o = group.owner
+    if state is None or x is None:
+        return False, 'central account not found'
+    _, retired, has_pw, has_salt, has_secret, factors, force = x
+    wiped = retired == '1' and has_pw == '0' and has_salt == '0' and has_secret == '0' and factors == '0'
+    if o.case == '1':
+        c2 = case2_groups.get(group.central_user_uuid)
+        if c2 is not None:
+            s2 = states.get(c2.owner.site_user_uuid)
+            return True, 'decided by case 2' if s2 is not None and s2.swap_done else 'pending case 2'
+        if not state.retired_before_merge:
+            return None
+        return wiped, 'retired and wiped' if wiped else 'not retired and wiped'
+    if not state.swap_done:
+        return False, 'swap not done'
+    if state.retired_before_merge:
+        return wiped, 'retired and wiped' if wiped else 'not retired and wiped'
+    reset = (has_pw == '1' and has_salt == '1' and has_secret == '0' and factors == '0' and force != '0')
+    return reset, 'reset' if reset else 'not reset'
+
+
+def verify(groups: List[Tuple[Group, List[Row]]], settings: Settings, schema: Schema,
+           entries_by_site: Dict[str, List[Entry]], db: Mysql, *, all_groups: List[Group]) -> List[Check]:
+    """The checks of the selected groups (select_site output), in order. entries_by_site: each row's site and, for a
+    case 2 owner, the later sites (actions.entry_sources without states). all_groups: every group of the full CSVs
+    (to find X's case 2 group). One read-only mysql run (plus checks.load_state's SELECTs)."""
+    states, _ = checks.load_state(all_groups, settings, db)
+    case2_groups = {g.central_user_uuid: g for g in all_groups if any(r.case == '2' for r in g.rows)}
+    loads, queries = '', ''
+    for g, rows in groups:
+        load, query = _group_sql(g, rows, states.get(g.owner.site_user_uuid), settings, schema, entries_by_site)
+        loads, queries = loads + load, queries + query
+    out = db.run(loads + 'SET SESSION TRANSACTION READ ONLY;\n' + queries)
+    acc = {r[1]: r[2:] for r in out if r and r[0] == 'ACC'}
+    xs = {r[1]: r[2:] for r in out if r and r[0] == 'X'}
+    exp: Dict[str, List[Tuple[int, int, int, int]]] = {}
+    skipped: Dict[str, int] = {}
+    since: Dict[str, List[int]] = {}
+    for r in out:
+        if r and r[0] == 'EXP':
+            exp.setdefault(r[1], []).append(tuple(int(v) for v in r[4:8]))
+        elif r and r[0] == 'EXPSKIP':
+            skipped[r[1]] = int(r[2])
+        elif r and r[0] == 'SINCE':
+            since.setdefault(r[1], []).append(int(r[4]))
+
+    result: List[Check] = []
+    for g, rows in groups:
+        o = g.owner
+        key = o.site_user_uuid
+        state = states.get(key)
+        a, x = acc.get(key), xs.get(key)
+        for r in rows:
+            add = lambda name, ok, detail: result.append(Check(r.site, r.username, name, ok, detail))
+            if a is None:
+                add('account_exists', False, 'not found')
+            elif not o.reuse_account_uuid and (a[1] or '').lower() != o.site_person_uuid:
+                add('account_exists', False, 'person differs')
+            else:
+                add('account_exists', True, 'found')
+            n_providers, site_provider = (int(a[4]), int(a[5])) if a else (0, 0)
+            ok = n_providers > 0 if o.reuse_account_uuid else site_provider > 0
+            add('provider_exists', ok, 'providers=%d' % (n_providers if o.reuse_account_uuid else site_provider))
+            if r is o:
+                if o.case == '1' and not o.reuse_account_uuid:
+                    ok = a is not None and a[2] == o.new_username
+                    add('usernames', ok, 'new account named' if ok else 'new account not named')
+                    add('force_password', a is not None and a[3] != '0', 'forcePassword=%s' % (a[3] if a else 0))
+                elif o.case == '2':
+                    new_ok = a is not None and (a[2] or '').lower() == o.username.lower()
+                    x_ok = (x is not None and a is not None
+                            and (x[0] or '').lower() == (a[2] or '').lower() + actions.CENTRAL_SUFFIX)
+                    add('usernames', new_ok and x_ok, 'new account %s, central %s'
+                        % ('ok' if new_ok else 'wrong', 'ok' if x_ok else 'wrong'))
+                    if state is not None and not state.retired_before_merge:
+                        add('force_password', x is not None and x[6] != '0',
+                            'central forcePassword=%s' % (x[6] if x else 0))
+            counts = exp.get(_label(g, r), [])
+            total, moved, still, changed = (sum(c[i] for c in counts) for i in range(4))
+            missing = total - moved - still - changed
+            add('export_entries_moved', still == 0 and missing == 0,
+                'moved=%d changed_after_merge=%d still_x=%d not_found=%d skipped=%d'
+                % (moved, changed, still, missing, skipped.get(_label(g, r), 0)))
+            add('nothing_left_on_x', still == 0, 'still_x=%d' % still)
+            if r is o and o.case == '2':
+                if state is None or not state.swap_done:
+                    add('since_merge_moved', False, 'swap not done')
+                elif state.central_provider_id is None:
+                    add('since_merge_moved', False, 'central provider not found')
+                else:
+                    left = sum(since.get(key, []))
+                    add('since_merge_moved', left == 0, 'left_on_x=%d' % left)
+            if r is rows[0]:
+                ret = _retired_check(g, state, x, case2_groups, states)
+                if ret is not None:
+                    add('retired_and_wiped', *ret)
+    return result
