@@ -128,15 +128,6 @@ def _local_date(rec, field, tz) -> Optional[str]:
     return to_server_local(value, tz) if isinstance(value, str) else None
 
 
-def _patient_created_date(patient, date, tz) -> Optional[str]:
-    """The patient's date_created on the target: when the export's patient is dated before its person, the importer
-    sends the person's dateCreated with the patient (importerService.js, coreSaveDefaults.js), so that is stored."""
-    person_created = _local_date(patient.get('person') or {}, 'dateCreated', tz)
-    if date is not None and person_created is not None and date < person_created:
-        return person_created
-    return date
-
-
 def _walk(node, rec, ctx, users, providers, tz, out):
     if not isinstance(rec, dict):
         return
@@ -149,13 +140,14 @@ def _walk(node, rec, ctx, users, providers, tz, out):
     if node['table']:
         key = _key(node, rec, ctx, tz)
         if key is not None:
+            # The importer sends the person's creator/dates on the patient too (importerService.js), so the
+            # patient row may carry either pair; both are candidates (the later SQL matches value and date)
+            sources = [rec, rec.get('person') or {}] if node['table'] == 'patient' else [rec]
             for column, field, date_field in node['users']:
-                u = _uuid_of(rec.get(field))
-                if u in users:
-                    date = _local_date(rec, date_field, tz)
-                    if node['table'] == 'patient' and column == 'creator':
-                        date = _patient_created_date(rec, date, tz)
-                    out.append(Entry(node['table'], key, column, u, date))
+                for src in sources:
+                    u = _uuid_of(src.get(field))
+                    if u in users:
+                        out.append(Entry(node['table'], key, column, u, _local_date(src, date_field, tz)))
             for column, field in node['providers']:
                 u = _uuid_of(rec.get(field))
                 if u in providers:

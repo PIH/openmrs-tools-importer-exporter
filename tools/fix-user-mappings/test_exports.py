@@ -63,11 +63,22 @@ class ExportsTest(unittest.TestCase):
         self.assertEqual(f('2026-03-01T00:00:00', OFFSET), '2026-03-01 00:00:00')
         self.assertEqual(f('2026-03-01T23:59:59', OFFSET), '2026-03-01 23:59:59')
 
-    def test_patient_dated_before_person_uses_person_date(self):
-        early, late = '2026-03-01T15:00:00.000+0000', '2026-03-02T15:00:00.000+0000'
-        self.write('p_patient.json', {'patient': {'uuid': PERSON, **audit(date=early), 'person': {
-            'uuid': PERSON, 'dateCreated': late, 'creator': ref(OTHER)}}})
-        self.assertEqual(self.collect(), [Entry('patient', ('person', PERSON), 'creator', SU, '2026-03-02 10:00:00')])
+    def test_patient_candidates_from_patient_and_person(self):
+        d1, d2 = '2026-03-01T15:00:00.000+0000', '2026-03-02T15:00:00.000+0000'
+        # patient by another user, person by the site user: one entry with the person's date
+        self.write('a_patient.json', {'patient': {'uuid': PERSON, **audit(OTHER, date=d1), 'person': {
+            'uuid': PERSON, **audit(SU, date=d2)}}})
+        got = [e for e in self.collect() if e.table == 'patient']
+        self.assertEqual(got, [Entry('patient', ('person', PERSON), 'creator', SU, '2026-03-02 10:00:00')])
+
+    def test_patient_both_pairs_and_changed_by(self):
+        d1, d2 = '2026-03-01T15:00:00.000+0000', '2026-03-02T15:00:00.000+0000'
+        self.write('a_patient.json', {'patient': {'uuid': PERSON, **audit(SU, SU, d1), 'person': {
+            'uuid': PERSON, **audit(SU, SU, d2)}}})
+        got = [e for e in self.collect() if e.table == 'patient']
+        self.assertEqual(sorted((e.column, e.date) for e in got), [
+            ('changed_by', '2026-03-01 10:00:00'), ('changed_by', '2026-03-02 10:00:00'),
+            ('creator', '2026-03-01 10:00:00'), ('creator', '2026-03-02 10:00:00')])
 
     def test_encounter_and_obs(self):
         enc, grp, m1, m2 = uid('enc'), uid('grp'), uid('m1'), uid('m2')
