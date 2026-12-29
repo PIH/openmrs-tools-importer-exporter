@@ -2,9 +2,11 @@
 
 One batched query per kind of fact (`WHERE ... IN (...)`), never one per row. Problems are
 '<site> <username>: <reason>' with the row's own CSV username and no other values.
+Values from the CSVs are checked for shape (uuid, username characters) before they reach SQL.
 """
 import csv
 import json
+import re
 from dataclasses import dataclass
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
@@ -12,14 +14,20 @@ from db import Mysql, tagged
 from exports import site_user_file
 from inputs import Group, Row, Settings, select_site
 
+UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
+NAME_RE = re.compile(r'[A-Za-z0-9._@-]+')
+
 
 @dataclass
 class TargetState:
     """What the target database holds for one group.
 
-    swap_done (case 2): the Central account's username is already `<username>-central`, i.e. an earlier
-    --apply renamed it. existing_new_account_id: the account carrying the owner's site user uuid (case 1 and 2
-    create the new account with the site uuids), set when an earlier run already created it.
+    existing_new_account_id: the owner's new account from an earlier run (cases 1 and 2 create it with the
+    site uuids), accepted only if its person uuid is site_person_uuid, the site provider (if any) belongs to
+    that person and the row is not a reuse row.
+    swap_done (case 2): X (the Central account) is already renamed to '<name>-central' (X's username ends
+    with '-central') and the new account exists. x_username is X's current username.
+    reuse_user_id / reuse_provider_id: the reuse account and the provider of its person, if any.
     """
     central_user_id: int
     central_person_id: int
@@ -28,54 +36,78 @@ class TargetState:
     logged_in_since_merge: bool
     existing_new_account_id: Optional[int]
     swap_done: bool
+    x_username: str = ''
+    reuse_user_id: Optional[int] = None
+    reuse_provider_id: Optional[int] = None
 
 
 def _q(value: str) -> str:
-    """A SQL string literal (backslashes and single quotes escaped)."""
-    return "'" + value.replace('\\', '\\\\').replace("'", "\\'") + "'"
+    """A SQL string literal (single quotes doubled; callers only pass validated values)."""
+    return "'" + value.replace("'", "''") + "'"
 
 
-def _in(values: Iterable[str]) -> str:
-    vals = sorted({v for v in values if v})
-    return ', '.join(_q(v) for v in vals) if vals else "''"
+def _valid_uuids(values: Iterable[str]) -> List[str]:
+    return sorted({v for v in values if v and UUID_RE.fullmatch(v)})
+
+
+def _in(values: List[str]) -> str:
+    return ', '.join(_q(v) for v in values) if values else "''"
+
+
+@dataclass
+class _User:
+    user_id: int
+    person_id: int
+    username: str
+    person_uuid: str
 
 
 @dataclass
 class _Facts:
-    users: Dict[str, Tuple[int, int, str]]       # uuid -> (user_id, person_id, username)
-    providers: Dict[str, Tuple[int, int]]        # uuid -> (provider_id, person_id)
+    users: Dict[str, _User]                      # uuid (lower) -> account
+    providers: Dict[str, Tuple[int, int]]        # uuid (lower) -> (provider_id, person_id)
     persons: Set[str]                            # person uuids found
     names: Dict[str, List[str]]                  # lower(username) -> user uuids holding it
     acting_found: bool
     logins: Dict[int, int]                       # user_id -> lastLoginTimestamp (epoch ms)
+    person_provider: Dict[int, int]              # person_id -> a provider_id (reuse accounts)
     max_user_id: int
+
+
+def _name_ok(v: str) -> bool:
+    return bool(NAME_RE.fullmatch(v))
 
 
 def _fetch(groups: List[Group], settings: Settings, db: Mysql) -> _Facts:
     rows = [r for g in groups for r in g.rows]
-    user_uuids = ({r.central_user_uuid for r in rows} | {r.site_user_uuid for r in rows}
-                  | {r.reuse_account_uuid for r in rows})
-    provider_uuids = {r.central_provider_uuid for r in rows} | {r.site_provider_uuid for r in rows}
+    user_uuids = _valid_uuids({r.central_user_uuid for r in rows} | {r.site_user_uuid for r in rows}
+                              | {r.reuse_account_uuid for r in rows})
+    provider_uuids = _valid_uuids({r.central_provider_uuid for r in rows} | {r.site_provider_uuid for r in rows})
     names = set()
     for r in rows:
-        if r.new_username:
+        if r.new_username and _name_ok(r.new_username):
             names.add(r.new_username.lower())
-        if r.case == '2':
+        if r.case == '2' and _name_ok(r.username):
             names.add(('%s-central' % r.username).lower())
+    acting = settings.acting_user if _name_ok(settings.acting_user) else ''
+    reuse = _valid_uuids({r.reuse_account_uuid for r in rows})
     out = db.run(
-        "select 'u', uuid, user_id, person_id, username from users where uuid in (%s);"
+        "select 'u', u.uuid, u.user_id, u.person_id, u.username, p.uuid from users u "
+        "left join person p on p.person_id = u.person_id where u.uuid in (%s);"
         "select 'p', uuid, provider_id, person_id from provider where uuid in (%s);"
         "select 'pe', uuid from person where uuid in (%s);"
         "select 'n', lower(username), uuid from users where lower(username) in (%s);"
         "select 'a', user_id from users where username = %s;"
         "select 'l', user_id, property_value from user_property where property = 'lastLoginTimestamp' "
         "and user_id in (select user_id from users where uuid in (%s));"
+        "select 'rp', person_id, min(provider_id) from provider where person_id in "
+        "(select person_id from users where uuid in (%s)) group by person_id;"
         "select 'm', ifnull(max(user_id), 0) from users;"
-        % (_in(user_uuids), _in(provider_uuids), _in(r.site_person_uuid for r in rows),
-           _in(names), _q(settings.acting_user), _in(r.central_user_uuid for r in rows)))
+        % (_in(user_uuids), _in(provider_uuids), _in(_valid_uuids(r.site_person_uuid for r in rows)),
+           _in(sorted(names)), _q(acting), _in(_valid_uuids(r.central_user_uuid for r in rows)), _in(reuse)))
     by_name: Dict[str, List[str]] = {}
     for name, uuid in tagged(out, 'n'):
-        by_name.setdefault(name, []).append(uuid)
+        by_name.setdefault(name.lower(), []).append(uuid.lower())
     logins = {}
     for uid, val in tagged(out, 'l'):
         try:
@@ -83,51 +115,85 @@ def _fetch(groups: List[Group], settings: Settings, db: Mysql) -> _Facts:
         except (TypeError, ValueError):
             pass
     return _Facts(
-        users={u: (int(i), int(p) if p is not None else 0, n) for u, i, p, n in tagged(out, 'u')},
-        providers={u: (int(i), int(p) if p is not None else 0) for u, i, p in tagged(out, 'p')},
-        persons={u for (u,) in tagged(out, 'pe')},
+        users={u.lower(): _User(int(i), int(p) if p is not None else 0, n, (pu or '').lower())
+               for u, i, p, n, pu in tagged(out, 'u')},
+        providers={u.lower(): (int(i), int(p) if p is not None else 0) for u, i, p in tagged(out, 'p')},
+        persons={u.lower() for (u,) in tagged(out, 'pe')},
         names=by_name,
-        acting_found=bool(tagged(out, 'a')),
+        acting_found=bool(acting) and bool(tagged(out, 'a')),
         logins=logins,
+        person_provider={int(p): int(i) for p, i in tagged(out, 'rp')},
         max_user_id=int(tagged(out, 'm')[0][0]))
 
 
-def _retired_uuids(settings: Settings, site: str) -> Set[str]:
-    """target_uuid column of the site's retired-on-target log (empty when there is none)."""
-    path = settings.sites[site].retired_log
-    if path is None or not path.is_file():
-        return set()
-    with open(path, encoding='utf-8-sig', newline='') as f:
-        return {(rec.get('target_uuid') or '').strip().lower() for rec in csv.DictReader(f)}
+def _retired_logs(settings: Settings, sites: Iterable[str]) -> Tuple[Dict[str, Set[str]], List[str]]:
+    """target_uuid values of each site's retired-on-target log, and problems for a configured log that
+    is missing or lacks the target_uuid column. A site without retired_log has an empty set."""
+    found, problems = {}, []
+    for name in sorted(set(sites)):
+        path = settings.sites[name].retired_log
+        found[name] = set()
+        if path is None:
+            continue
+        if not path.is_file():
+            problems.append('%s: retired_log not found' % name)
+            continue
+        with open(path, encoding='utf-8-sig', newline='') as f:
+            reader = csv.DictReader(f)
+            if 'target_uuid' not in (reader.fieldnames or []):
+                problems.append('%s: retired_log has no target_uuid column' % name)
+                continue
+            found[name] = {(rec.get('target_uuid') or '').strip().lower() for rec in reader}
+    return found, problems
 
 
-def _swap_done(g: Group, f: _Facts) -> bool:
-    """Case 2 only: the Central account is already named `<username>-central`."""
-    cu = f.users.get(g.owner.central_user_uuid)
-    return g.owner.case == '2' and cu is not None and cu[2].lower() == ('%s-central' % g.owner.username).lower()
+def _own_account(o: Row, f: _Facts) -> Optional[_User]:
+    """The owner's new account from an earlier run, or None. It must carry the site user uuid on the
+    site person, the site provider (if any) must belong to that person, and the row must not be a reuse row."""
+    acc = f.users.get(o.site_user_uuid)
+    if acc is None or o.reuse_account_uuid or acc.person_uuid != o.site_person_uuid:
+        return None
+    if o.site_provider_uuid:
+        prov = f.providers.get(o.site_provider_uuid)
+        if prov is not None and prov[1] != acc.person_id:
+            return None
+    return acc
+
+
+def _swap_done(o: Row, f: _Facts) -> bool:
+    """Case 2: X's username already ends with '-central' and the new account exists."""
+    x = f.users.get(o.central_user_uuid)
+    return (o.case == '2' and x is not None and x.username.lower().endswith('-central')
+            and _own_account(o, f) is not None)
 
 
 def load_state(groups: List[Group], settings: Settings, db: Mysql) -> Tuple[Dict[str, TargetState], int]:
-    """TargetState per group (keyed by central_user_uuid; groups whose Central user is missing are left out)
-    and the current MAX(user_id): new accounts get luhn_system_id(max + 1), max + 2, ... in plan order."""
+    """TargetState per group, keyed by the owner row's site_user_uuid (lowercase); groups whose Central
+    user is missing are left out. Also the current MAX(user_id): new accounts get luhn_system_id(max + 1),
+    max + 2, ... in plan order."""
     f = _fetch(groups, settings, db)
+    retired, _ = _retired_logs(settings, (r.site for g in groups for r in g.rows))
     states = {}
     for g in groups:
         o = g.owner
-        cu = f.users.get(o.central_user_uuid)
-        if cu is None:
+        x = f.users.get(o.central_user_uuid)
+        if x is None:
             continue
         prov = f.providers.get(o.central_provider_uuid)
-        new = f.users.get(o.site_user_uuid)
+        new = _own_account(o, f)
         merge_ms = int(settings.sites[o.site].merge_time.timestamp() * 1000)
-        login = f.logins.get(cu[0])
-        states[o.central_user_uuid] = TargetState(
-            central_user_id=cu[0], central_person_id=cu[1],
+        login = f.logins.get(x.user_id)
+        reuse = f.users.get(o.reuse_account_uuid) if o.reuse_account_uuid else None
+        states[o.site_user_uuid] = TargetState(
+            central_user_id=x.user_id, central_person_id=x.person_id,
             central_provider_id=prov[0] if prov else None,
-            retired_before_merge=o.central_user_uuid in _retired_uuids(settings, o.site),
+            retired_before_merge=any(o.central_user_uuid in retired.get(r.site, ()) for r in g.rows),
             logged_in_since_merge=login is not None and login > merge_ms,
-            existing_new_account_id=new[0] if new else None,
-            swap_done=_swap_done(g, f))
+            existing_new_account_id=new.user_id if new else None,
+            swap_done=_swap_done(o, f),
+            x_username=x.username,
+            reuse_user_id=reuse.user_id if reuse else None,
+            reuse_provider_id=f.person_provider.get(reuse.person_id) if reuse else None)
     return states, f.max_user_id
 
 
@@ -159,49 +225,66 @@ def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Option
         if p not in problems:
             problems.append(p)
 
-    if not f.acting_found:
+    if not settings.acting_user or not _name_ok(settings.acting_user):
+        problems.append('acting user has unexpected characters')
+    elif not f.acting_found:
         problems.append('acting user not found on the target')
-    for g, rows in select_site(groups, site):
+    selected = select_site(groups, site)
+    _, log_problems = _retired_logs(settings, (r.site for g, _ in selected for r in g.rows))
+    problems.extend(log_problems)
+    for g, rows in selected:
         o = g.owner
-        own = f.users.get(o.site_user_uuid)          # the owner's new (or swapped-in) account, if it exists
-        swap_done = _swap_done(g, f)
-        own_account = own is not None or swap_done
+        own = _own_account(o, f)
+        swap_done = _swap_done(o, f)
+        x = f.users.get(o.central_user_uuid)
         for r in rows:
+            for col in ('central_user_uuid', 'central_provider_uuid', 'site_user_uuid', 'site_person_uuid',
+                        'site_provider_uuid', 'reuse_account_uuid'):
+                v = getattr(r, col)
+                if v and not UUID_RE.fullmatch(v):
+                    add(r, '%s is not a uuid' % col)
+            for col in ('username', 'new_username'):
+                v = getattr(r, col)
+                if v and not _name_ok(v):
+                    add(r, '%s has unexpected characters' % col)
             cu = f.users.get(r.central_user_uuid)
             if cu is None:
                 add(r, 'ZL Central user not found on the target')
             prov = f.providers.get(r.central_provider_uuid)
             if prov is None:
                 add(r, 'ZL Central provider not found on the target')
-            elif cu is not None and prov[1] != cu[1]:
+            elif cu is not None and prov[1] != cu.person_id:
                 add(r, 'ZL Central provider belongs to another person than the user')
             if site_user_file(settings.sites[r.site].exports, r.site_user_uuid) is None:
                 add(r, 'site user export file not found')
             elif _export_person(settings, r) != r.site_person_uuid:
                 add(r, 'site user export file has another person than site_person_uuid')
-            # the site's own ids must not be on the target, except this owner's account from an earlier run
-            exempt = r is o and own_account
-            if not exempt:
+            # the site's own ids must not be on the target, except the owner's account from an earlier run
+            if not (r is o and own is not None):
                 if r.site_user_uuid in f.users:
                     add(r, 'site_user_uuid already exists on the target')
                 if r.site_person_uuid in f.persons:
                     add(r, 'site_person_uuid already exists on the target')
                 if r.site_provider_uuid in f.providers:
                     add(r, 'site_provider_uuid already exists on the target')
-            for name in ([r.new_username] if r.new_username else []) + (
-                    ['%s-central' % r.username] if r.case == '2' and r is o and not swap_done else []):
-                holders = [u for u in f.names.get(name.lower(), []) if u != o.site_user_uuid]
-                if holders:
-                    add(r, '%s is already taken on the target' %
-                        ('new_username' if name == r.new_username else 'the -central username'))
+            own_uuid = o.site_user_uuid if own is not None else None
+            if r.case == '1' and r.new_username and _name_ok(r.new_username):
+                if [u for u in f.names.get(r.new_username.lower(), []) if u != own_uuid]:
+                    add(r, 'new_username is already taken on the target')
+            if r.case == '2' and r is o and not swap_done and x is not None and _name_ok(r.username):
+                # X is renamed to '<x_username>-central'; nobody may hold that name yet
+                name = ('%s-central' % x.username).lower()
+                if [u for u in f.names.get(name, []) if u != own_uuid]:
+                    add(r, 'the -central username is already taken on the target')
             if r.reuse_account_uuid and r.reuse_account_uuid not in f.users:
                 add(r, 'reuse_account_uuid not found on the target')
-            if r.case == '2' and r is o and cu is not None and not own_account:
-                login = f.logins.get(cu[0])
+            if r.case == '2' and r is o and cu is not None and own is None:
+                login = f.logins.get(cu.user_id)
                 if login is None or login <= int(settings.sites[o.site].merge_time.timestamp() * 1000):
                     add(r, 'case 2 but the ZL Central account has not logged in since the merge')
             if site is not None and r is not o:
-                owner_exists = (own is not None or (o.reuse_account_uuid and o.reuse_account_uuid in f.users))
+                owner_exists = (o.site_user_uuid in f.users
+                                or (o.reuse_account_uuid and o.reuse_account_uuid in f.users))
                 if not owner_exists:
                     add(r, 'run %s first' % o.site)
     return problems

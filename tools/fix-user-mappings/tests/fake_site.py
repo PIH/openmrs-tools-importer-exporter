@@ -1,6 +1,6 @@
 """A made-up site for the integration tests: export files, settings, reviewed CSV and the target seed SQL.
 
-Story: at the site, user `rosaline` (Rosemie Jean) did the work. In the merge she was wrongly mapped
+Story: at the site, user `rjeanty` (Rosemie Jean; the username matches Central by chance, the person differs) did the work. In the merge she was wrongly mapped
 to Central `rjeanty`, so on the target her records say creator = rjeanty. The seed holds that state,
 plus things that must NOT move (a concept made by the real Central rjeanty, post-merge changes).
 Server local time is UTC-5 in March, so export 15:00Z is 10:00 local.
@@ -116,7 +116,7 @@ def build(tmp: Path) -> FakeSite:
     (tmp / 'cange.csv').write_text(
         'username,case,new_username,reuse_account_uuid,same_person_as,central_user_uuid,central_provider_uuid,'
         'site_user_uuid,site_person_uuid,site_provider_uuid\n'
-        'rosaline,2,,,,%s,%s,%s,%s,%s\n' % (S.central_user_uuid, S.central_provider_uuid, S.site_user_uuid,
+        'rjeanty,2,,,,%s,%s,%s,%s,%s\n' % (S.central_user_uuid, S.central_provider_uuid, S.site_user_uuid,
                                            S.site_person_uuid, S.site_provider_uuid))
     (tmp / 'settings.ini').write_text(
         '[general]\nserver_timezone = America/Port-au-Prince\nacting_user = admin\n\n'
@@ -187,7 +187,7 @@ set foreign_key_checks = 1;
     return FakeSite(tmp / 'settings.ini', tmp / 'cange.csv', exp, seed)
 
 
-def add_hsn(site: FakeSite):
+def add_hsn(site: FakeSite, same_person: bool = True):
     """Add a second site, HSN: the same person (same_person_as cange), case 2, its own site ids and export."""
     S = FakeSite
     tmp = site.settings_path.parent
@@ -196,7 +196,7 @@ def add_hsn(site: FakeSite):
     (tmp / 'hsn.csv').write_text(
         'username,case,new_username,reuse_account_uuid,same_person_as,central_user_uuid,central_provider_uuid,'
         'site_user_uuid,site_person_uuid,site_provider_uuid\n'
-        'rosaline,2,,,cange,%s,%s,%s,%s,%s\n' % (S.central_user_uuid, S.central_provider_uuid, S.hsn_user_uuid,
+        'rjeanty,2,,,%s,%s,%s,%s,%s,%s\n' % ('cange' if same_person else '', S.central_user_uuid, S.central_provider_uuid, S.hsn_user_uuid,
                                                  S.hsn_person_uuid, S.hsn_provider_uuid))
     with open(site.settings_path, 'a') as f:
         f.write('\n[hsn]\ncsv = hsn.csv\nexports = export-hsn\nmerge_time = 2026-12-10T02:18Z\nfacility = Test Clinic\n')
