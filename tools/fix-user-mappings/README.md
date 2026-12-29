@@ -1,0 +1,254 @@
+# fix-user-mappings
+
+Fixes users that the site merges mapped onto the wrong ZL Central account, on ZL Central itself.
+[HAI-1349](https://pihemr.atlassian.net/browse/HAI-1349). The finder is [`../check-user-mappings`](../check-user-mappings/README.md)
+([HAI-1348](https://pihemr.atlassian.net/browse/HAI-1348)); the design is in
+[`docs/superpowers/specs/2026-12-28-fix-user-mappings-design.md`](../../docs/superpowers/specs/2026-12-28-fix-user-mappings-design.md).
+
+Before HAI-1347, step 08 of a merge mapped a source user onto an existing ZL Central user with the same username,
+even when they were two different people. The site person's records (`creator`, `changed_by`, providers) then
+pointed at the other person's account. After the team reviewed the finder's lists, each row has a decision. This
+tool carries the decisions out. It runs on a copy of ZL Central first, then on production during downtime.
+The person running it reads the plan before applying it.
+
+**The reviewed CSVs, the exports, the plan files and the new-passwords file hold staff data, patient-derived ids
+and password material.** Keep them on your own machine (never in this repo, Jira, Confluence, shared drives or AI
+tools) and delete them when done. The screen shows counts only: no usernames, passwords or hashes.
+
+Python 3.9 or later (for `zoneinfo`), standard library only. MySQL 5.6 SQL only.
+
+## What it does
+
+`X` below is the ZL Central account the merge mapped the site person onto, `P` its provider.
+
+| `case` | Meaning | What the tool does |
+| --- | --- | --- |
+| `1` | The site person did not use X afterwards. | Creates the site person's own account (username `new_username`, the site's user, person and provider uuids, a random password, forced to change at first login), or reuses one (below). Moves the site's records from X / P to it, **only where the site's export says the record held the site user / provider** and the record's date still equals the export's (1 second tolerance). Anything else on X, such as a later edit by the ZL Central person, stays. If the merge had reactivated X (it is in the site's `retired_log`), X is retired again and its password, salt, secret question and second factor are wiped (they were copied from the site person). |
+| `2` | The site person has been logging in as X since the merge. | Does case 1's work, then **swaps the logins**: the new account gets the original username and X's current password, salt and second factor (the site person logs in as before); X is renamed `<username>-central` and loses them (retired again if it was retired before, otherwise given a random password with a forced change). Also moves what X / P did after the merge (see Case 2 safety). |
+| `manual` | Not decided by the rules. | Listed and skipped. Fix by hand. |
+| empty or anything else | Not reviewed. | A problem: nothing runs until every row has a case. |
+
+Other columns:
+
+- `new_username`: the new account's username (case 1 without `reuse_account_uuid`). Case 2 does not use it: the
+  new account gets the original username and X becomes `<username>-central`.
+- `reuse_account_uuid`: case 1 only. An account someone already made by hand for the site person; records move to
+  it and its provider (one is created on its person if it has none). Nothing new is created. Note that
+  `check_user_mappings.py` still reports such rows (it reads the merge's mapping file); `--verify` is the check.
+- `same_person_as`: the site (lowercase, e.g. `hsn`) where the same person has a row for the same ZL Central
+  account. The rows form one group: the earliest merge's run creates (or reuses) the account and the later site's
+  run moves its own records to it. Linked rows must have the same `case`. Running the later site first is refused
+  ("run <site> first").
+- The five uuid columns, all required on every case 1 and 2 row: `central_user_uuid`, `central_provider_uuid`
+  (X and P on ZL Central), `site_user_uuid`, `site_person_uuid`, `site_provider_uuid` (the site's own, from the
+  export). The site's uuids must not exist on ZL Central yet (except on an account this tool made on an earlier run).
+- `username` is the label in messages. Any other column is ignored. The columns come from the name tables the
+  finder's review produced; Excel "CSV UTF-8" (BOM, CRLF) is fine.
+
+Records move only where the site's export files say so. Nothing moves by name, and nothing moves by date except
+what a case 2 account did after the merge.
+
+## Settings file
+
+One INI file for all three merges, since `same_person_as` and case 2 need to see every site. Relative paths
+resolve against the settings file's folder. Use your own paths for `<archive>` and `<cleanup>`.
+
+```ini
+[general]
+; the server's time zone: database dates are server-local wall clock, and Haiti observes daylight saving
+; time (UTC-4 in summer), so this is a zone name, never a fixed offset
+server_timezone = America/Port-au-Prince
+; the account recorded as creator / changed_by / retired_by of everything the tool writes (default admin)
+acting_user = admin
+; every merge into ZL Central, in order, including merges with no section. Required when any case 2 row is
+; selected; every later merge also needs a section below, so its records can be left alone.
+merges = cange,hsn,sspe
+
+[cange]
+csv = <cleanup>/cange-user-mapping-review.csv
+exports = <archive>/cange/exports
+merge_time = 2026-10-22T21:47Z
+facility = 328f68e4-0370-102d-b0e3-001ec94a0cc1
+; step 08's mapping files (Cange's were rebuilt with ../check-user-mappings/rebuild_mappings.py)
+user_mappings = <archive>/cange/mappings/user_mappings.csv
+provider_mappings = <archive>/cange/mappings/provider_mappings.csv
+
+[hsn]
+csv = <cleanup>/hsn-user-mapping-review.csv
+exports = <archive>/hsn/exports
+merge_time = 2026-12-10T02:18Z
+facility = 97c241a0-eaec-11e5-a837-0800200c9a66
+retired_log = <archive>/hsn/logs/mapped-users-retired-on-target-HSN.csv
+user_mappings = <archive>/hsn/mappings/user_mappings.csv
+provider_mappings = <archive>/hsn/mappings/provider_mappings.csv
+
+[sspe]
+csv = <cleanup>/sspe-user-mapping-review.csv
+exports = <archive>/sspe/exports
+merge_time = 2026-12-21T23:54Z
+facility = 209c84cf-4cd7-4908-a946-030499c1ff75
+retired_log = <archive>/sspe/logs/mapped-users-retired-on-target-SSPE.csv
+user_mappings = <archive>/sspe/mappings/user_mappings.csv
+provider_mappings = <archive>/sspe/mappings/provider_mappings.csv
+```
+
+- Per site, required: `csv`, `exports` (several directories separated by commas), `merge_time` (UTC,
+  `YYYY-MM-DDTHH:MMZ`), `facility` (the site's facility location uuid; the new account gets it as its allowed visit
+  location). Optional: `retired_log`, `user_mappings`, `provider_mappings`. An unknown key stops the run.
+- `retired_log`: the merge's `logs/mapped-users-retired-on-target-<Site>.csv` (needs a `target_uuid` column). It
+  says which accounts the merge reactivated. Cange has none (it ran before HAI-1321).
+- `user_mappings` and `provider_mappings`: step 08's files with the `*.manual.csv` lines merged in. They are needed
+  for **every site merged after a case 2 row's site**, as are that site's `exports`: case 2 must not move the
+  records a later site imported under X / P.
+- `[general] merges` must list every site section, in merge order.
+
+## Running it
+
+`--mysql` is the command that runs `mysql` on the ZL Central database. The tool adds `-N -B` and the character
+set, and splits the command like a shell would without running a shell. Examples:
+
+```
+--mysql "docker exec -i mysql56 mysql -u root openmrs"                       # local copy in Docker
+--mysql "ssh <prod-host> mysql -u <user> openmrs"                            # production (run by you)
+```
+
+**Never put the password on the command line** (`-p<password>` shows in `ps` and your shell history). Export
+`MYSQL_PWD` before running (for Docker: `docker exec -i -e MYSQL_PWD mysql56 mysql ...`), or use
+`--defaults-extra-file=<file, mode 600>` as the first option of `mysql`. The database user needs SELECT, INSERT,
+UPDATE and DELETE on the OpenMRS tables and **CREATE TEMPORARY TABLES** (the export entries go into a session
+temporary table; verify needs it too).
+
+### One site at a time
+
+Order: Cange, then HSN, then SSPE. `--site <name>` limits the dry run, apply and verify to that site's rows. The
+other sites' CSVs are still read for the cross-site checks.
+
+1. **Dry run** (default; every group runs in a transaction that is rolled back):
+
+   ```
+   ./fix_user_mappings.py --settings settings.ini --mysql "..." --site cange
+   ```
+
+   Read the files it writes (below): the problems file if it stops with exit 1, otherwise the summary, the plan
+   CSV and, for case 2, the case2 file. Fix the CSV or settings and rerun until it reports no problems.
+2. **Apply**, naming the database you mean (it must equal the connected database, or nothing is changed):
+
+   ```
+   ./fix_user_mappings.py --settings settings.ini --mysql "..." --site cange --apply --confirm-db openmrs
+   ```
+
+   Each group is its own transaction, so a failure part way leaves the finished groups committed (exit 3).
+   A rerun finds what is done. Case 2 groups are skipped unless you add `--include-case2`.
+3. **Verify right away**, with the same `--site` (and the same settings):
+
+   ```
+   ./fix_user_mappings.py --settings settings.ini --mysql "..." --site cange --verify
+   ```
+
+   Read-only. Run it soon after the apply: once the person changes their password (`forcePassword` goes away) or
+   either account is edited again, some checks fail for good reasons. A case 2 row that has not run shows `case 2
+   not applied yet` in every check.
+4. Rerun `check_user_mappings.py` for the site: it should no longer list the fixed rows (except `reuse` rows,
+   see above).
+5. Next site.
+
+### Production
+
+Do the same on production in a downtime, after a trial on a copy. Steps:
+
+1. Back up the database.
+2. Lock the users, then **restart OpenMRS** (retiring users does not end sessions that are already open):
+
+   ```
+   ./fix_user_mappings.py --settings settings.ini --mysql "..." --lock-users --confirm-db openmrs [--keep <username> ...]
+   ```
+
+   It retires every active user except `acting_user`, `ccIntegrationUser` and the `--keep` names, with the reason
+   `Temp - HAI-1349 user fix`. New accounts made while users are locked are created locked too.
+3. For each site: dry run, apply, verify (as above).
+4. `--unlock-users --confirm-db openmrs`. It un-retires only the users the lock retired; accounts the fix retired
+   and the migration's `Temp - migrating data` users stay retired. No restart is needed for this.
+5. Afterwards: restart OpenMRS and rebuild the search index, run a full PETL refresh, and tell each person their
+   username and temporary password (from the new-passwords file; they must change it at first login).
+
+Lock and unlock print counts only and write no files.
+
+### Test a login first
+
+On the local copy, log in with a new account (case 1) and with a swapped one (case 2) before going to production:
+newer OpenMRS core versions may re-encode the legacy SHA-512 hash on login, and the swapped account's password was
+copied from X.
+
+## Case 2 safety
+
+A case 2 swap changes who owns an account that people use today, so it is slow to undo. Be careful with every row.
+
+- `--apply` skips case 2 groups unless `--include-case2` is given. They show in the dry run, and a skipped group is
+  noted in the case2 file.
+- Until a case 2 group runs, X stays reactivated (not retired), even when a case 1 row on the same account would
+  retire it; the swap decides X's end state. X is retired again if any site's `retired_log` lists it, otherwise it is
+  reset (random password, forced change, renamed `-central`).
+- A case 2 row needs X to have logged in since the merge, a password still on X, and `-central` free as a name.
+- What case 2 moves, besides the export-driven records: user columns equal to X (`creator`, `changed_by`,
+  `voided_by`, `retired_by`) on rows whose matching date is after the merge, and provider
+  columns equal to P on rows created after the merge, in any table. It **excludes the records that later sites
+  imported** (that is why later sites' mappings and exports are required).
+- Provider columns move only where they mean "who did it": `encounter_provider.provider_id`, `orders.orderer`,
+  `medication_dispense.dispenser`, `fhir_diagnostic_report_performers.provider_id` and
+  `appointmentscheduling_appointment_request.requested_by`. Provider columns that say whom a row is for or
+  belongs to (provider attributes, schedules, appointments, queue entries, room maps) are never moved and show as
+  `skipped_column` in the case2 file.
+- The case2 file (`fix-case2-<time>.csv`: `site, username, item, name, count`) lists per case 2 group:
+  `end_state` (`reset`, `retired` or `already_swapped`), `later_site` (each later site whose records are
+  excluded), `encounter_location` (the encounters X created since the merge, counted by location name: check that
+  these are the site's locations), `skipped_column` / `nodate_column` / `nofk_column` (columns that were not
+  moved, with counts) and `note`. With `--site`, a group's lines carry the group owner's site and username, so a
+  later site's file can show the owner's site.
+- **One ZL Central account mapped from several sites**: at most one case 2 row (group) per account; other rows
+  must be linked with `same_person_as` or marked `manual`. The swap decides the account's end state, and case 1
+  rows on the same account then keep X untouched.
+
+## Output files
+
+All written to `--out` (default: the settings file's folder), mode 600, never overwritten (a name that exists
+stops the run with exit 4: wait a second or use `--out`). `<time>` is `YYYYMMDD-HHMMSS`; with `--site` the site
+is in the name (`fix-plan-cange-<time>.csv`).
+
+| File | Holds | Share? |
+| --- | --- | --- |
+| `fix-problems-<time>.txt` | What stopped the run, as `<site> <username>: <reason>` (names, no passwords) | staff names: keep local |
+| `fix-plan-<time>.csv` | Per account and table: columns `site, username, case, group, table, column, source, rows` (counts, no uuids) | staff names: keep local |
+| `fix-changes-<time>.csv` | The same, for what an `--apply` committed | staff names: keep local |
+| `fix-summary-<time>.csv` | Per row: records moved per kind (patients, visits, encounters, obs, ...), from the export and since the merge | staff names: keep local |
+| `fix-case2-<time>.csv` | Case 2 details (above) | staff names: keep local |
+| `fix-plan-<time>.sql` | The exact SQL, **with password hashes and salts** | **do not share** |
+| `fix-plan-<time>-entries.tsv` | The export entries the SQL loads (uuids and dates from patient exports) | **do not share** |
+| `new-passwords-<time>.csv` | `username, temporary_password, status`, **plain-text passwords** | **do not share** |
+| `fix-verify-<time>.csv` | `site, username, check, ok, detail` (counts and states) | staff names: keep local |
+| `fix-error-<time>.txt` | A Python traceback after an unexpected error | keep local |
+
+The new-passwords file is written (status `pending`) before the script runs, then replaced atomically with
+`committed` or `not committed` per account. `pending` after a crash or Ctrl-C means: check the database for which
+groups committed. Passwords exist only for `--apply`. Deliver them to the person by a private channel and delete
+the file afterwards.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Done (dry run, apply, verify with every check passed, lock, unlock) |
+| 1 | Problems found, nothing changed (see the problems file), or a `--verify` check failed, or a lock problem (bad name, unknown acting user, users left unlocked) |
+| 2 | Bad command line, or `--confirm-db` is not the connected database |
+| 3 | The mysql command failed part way or the run was interrupted after the passwords file existed: groups that finished are committed (see the problems file and the passwords file) |
+| 4 | Database or unexpected error, or an output file exists already (`fix-error-<time>.txt` has the details) |
+| 130 | Interrupted before anything was written |
+
+## Tests
+
+```
+python3 -m unittest discover -s tools/fix-user-mappings       # unit tests, no database
+tools/fix-user-mappings/tests/run-integration.sh             # MySQL 5.6 in Docker
+```
+
+The integration script starts the throwaway container `hai1309-test-mysql` (made-up people only) and removes it
+when it ends. The migration tests use the same container, so do not run both at once: it tears that container down.

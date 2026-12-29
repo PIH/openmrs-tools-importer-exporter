@@ -12,6 +12,8 @@ the ones that look like different people.
 **The review CSV and the target dump hold staff names and emails.** Keep them on your own machine (not in this repo,
 Jira, Confluence, shared drives or AI tools) and delete them when done. The script prints only counts.
 
+To fix the rows the review marks, see [`../fix-user-mappings`](../fix-user-mappings/README.md).
+
 ## Inputs
 
 For each merge:
