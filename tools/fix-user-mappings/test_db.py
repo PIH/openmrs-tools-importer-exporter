@@ -1,0 +1,23 @@
+"""Unit tests for db.py that need no database."""
+import unittest
+from unittest import mock
+
+import db
+
+
+class DbUnitTest(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(db._parse("a\\tb\\\\c\tNULL\t\n\n"), [['a\tb\\c', None, ''], ['']])
+        self.assertEqual(db._parse(''), [])
+
+    def test_error_line_is_redacted(self):
+        proc = mock.Mock(returncode=1, stdout='', stderr="ERROR 1062 (23000): Duplicate entry 'rjeanty' for key 'users_username'\n")
+        with mock.patch('subprocess.run', return_value=proc):
+            with self.assertRaises(db.MysqlError) as cm:
+                db.Mysql('mysql x').run('select 1;')
+        self.assertIn('1062', cm.exception.message)
+        self.assertNotIn('rjeanty', cm.exception.message)
+
+
+if __name__ == '__main__':
+    unittest.main()
