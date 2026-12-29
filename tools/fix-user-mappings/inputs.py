@@ -1,0 +1,206 @@
+"""Input layer of fix-user-mappings (HAI-1349): settings file, reviewed CSVs, offline checks, grouping.
+
+No database access. Only the columns listed in ROW_COLUMNS are read from the reviewed CSVs.
+"""
+import configparser
+import csv
+import re
+import sys
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+ROW_COLUMNS = ['username', 'case', 'new_username', 'reuse_account_uuid', 'same_person_as',
+               'central_user_uuid', 'central_provider_uuid', 'site_user_uuid',
+               'site_person_uuid', 'site_provider_uuid']
+ID_COLUMNS = ['reuse_account_uuid', 'central_user_uuid', 'central_provider_uuid',
+              'site_user_uuid', 'site_person_uuid', 'site_provider_uuid']
+SITE_KEYS = {'csv', 'exports', 'merge_time', 'facility', 'retired_log'}
+REQUIRED_SITE_KEYS = ['csv', 'exports', 'merge_time', 'facility']
+
+
+@dataclass
+class Site:
+    name: str
+    csv: Path
+    exports: List[Path]
+    merge_time: datetime  # UTC, aware
+    facility: str
+    retired_log: Optional[Path]
+
+
+@dataclass
+class Settings:
+    sites: Dict[str, Site]  # ordered by merge_time
+    utc_offset: float
+    acting_user: str
+
+
+@dataclass
+class Row:
+    site: str
+    username: str
+    case: str  # '1', '2' or 'manual' (anything else is reported by offline_problems)
+    new_username: str
+    reuse_account_uuid: str
+    same_person_as: str
+    central_user_uuid: str
+    central_provider_uuid: str
+    site_user_uuid: str
+    site_person_uuid: str
+    site_provider_uuid: str
+
+
+@dataclass
+class Group:
+    central_user_uuid: str
+    rows: List[Row]  # merge order
+    owner: Row  # earliest-merge row: its account is the one created or reused
+
+
+def load_settings(path: Path) -> Settings:
+    """Read the INI settings file; relative paths resolve against its directory."""
+    path = Path(path)
+    cp = configparser.ConfigParser(interpolation=None)
+    if not cp.read(path, encoding='utf-8'):
+        sys.exit('cannot read settings file %s' % path)
+    base = path.parent
+    general = cp['general'] if cp.has_section('general') else {}
+    utc_offset = float(general.get('server_utc_offset', '-5'))
+    acting_user = general.get('acting_user', 'admin').strip()
+    sites = []
+    for name in cp.sections():
+        if name == 'general':
+            continue
+        sec = cp[name]
+        unknown = set(sec) - SITE_KEYS
+        if unknown:
+            sys.exit('%s: section [%s] has unknown key(s): %s' % (path, name, ', '.join(sorted(unknown))))
+        for key in REQUIRED_SITE_KEYS:
+            if not sec.get(key, '').strip():
+                sys.exit('%s: section [%s] is missing %s' % (path, name, key))
+        merge_time = datetime.strptime(sec['merge_time'].strip(), '%Y-%m-%dT%H:%MZ').replace(tzinfo=timezone.utc)
+        retired = sec.get('retired_log', '').strip()
+        sites.append(Site(
+            name=name.strip().lower(),
+            csv=base / sec['csv'].strip(),
+            exports=[base / e.strip() for e in sec['exports'].split(',') if e.strip()],
+            merge_time=merge_time,
+            facility=sec['facility'].strip(),
+            retired_log=base / retired if retired else None))
+    sites.sort(key=lambda s: s.merge_time)
+    return Settings({s.name: s for s in sites}, utc_offset, acting_user)
+
+
+def _norm_case(value: str) -> str:
+    v = value.strip().lower()
+    return {'1.0': '1', '2.0': '2'}.get(v, v)
+
+
+def load_rows(site: Site) -> List[Row]:
+    """Read a site's reviewed CSV (Excel CSV UTF-8 is fine); blank rows are skipped."""
+    with open(site.csv, encoding='utf-8-sig', newline='') as f:
+        reader = csv.DictReader(f)
+        headers = {(h or '').strip(): h for h in (reader.fieldnames or [])}
+        for col in ROW_COLUMNS:
+            if col not in headers:
+                sys.exit('%s: missing column %s' % (site.csv, col))
+        rows = []
+        for raw in reader:
+            if not any((v or '').strip() for v in raw.values() if not isinstance(v, list)):
+                continue
+            get = lambda col: (raw.get(headers[col]) or '').strip()
+            rows.append(Row(
+                site=site.name,
+                username=get('username'),
+                case=_norm_case(get('case')),
+                new_username=get('new_username'),
+                reuse_account_uuid=get('reuse_account_uuid').lower(),
+                same_person_as=get('same_person_as').lower(),
+                central_user_uuid=get('central_user_uuid').lower(),
+                central_provider_uuid=get('central_provider_uuid').lower(),
+                site_user_uuid=get('site_user_uuid').lower(),
+                site_person_uuid=get('site_person_uuid').lower(),
+                site_provider_uuid=get('site_provider_uuid').lower()))
+    return rows
+
+
+def offline_problems(rows: List[Row], settings: Settings) -> List[str]:
+    """Problems found without a database, as '<site> <username>: <reason>'."""
+    problems = []
+
+    def add(r, reason):
+        problems.append('%s %s: %s' % (r.site, r.username, reason))
+
+    for r in rows:
+        if not r.case:
+            add(r, 'case is empty')
+        elif r.case not in ('1', '2', 'manual'):
+            add(r, 'case must be 1, 2 or manual')
+        for col in ID_COLUMNS:
+            v = getattr(r, col)
+            if v and not re.fullmatch(r'[0-9a-fA-F-]{36}', v):
+                add(r, '%s is not a uuid' % col)
+        if r.reuse_account_uuid and r.case != '1':
+            add(r, 'reuse only for case 1')
+        if r.case == '1' and not r.new_username and not r.reuse_account_uuid:
+            add(r, 'new_username is empty (case 1 without reuse_account_uuid)')
+        if r.same_person_as:
+            others = [o for o in rows if o.site == r.same_person_as and o is not r
+                      and o.central_user_uuid == r.central_user_uuid]
+            if not others:
+                add(r, 'same_person_as %s has no row for the same ZL Central account' % r.same_person_as)
+
+    by_account = defaultdict(list)
+    for r in rows:
+        if r.case in ('1', '2') and r.central_user_uuid:
+            by_account[r.central_user_uuid].append(r)
+    for same in by_account.values():
+        if len({r.case for r in same}) > 1:
+            add(same[0], 'rows for the same ZL Central account must have the same case (also in %s)'
+                % ', '.join(sorted({r.site for r in same[1:]})))
+    return problems
+
+
+def build_groups(rows: List[Row], settings: Settings) -> List[Group]:
+    """Group case 1/2 rows by ZL Central account, joined by same_person_as; manual rows are left out.
+
+    Rows of one account that are not linked stay in separate groups (different people), applied in
+    merge order.
+    """
+    order = {name: i for i, name in enumerate(settings.sites)}
+    usable = sorted((r for r in rows if r.case in ('1', '2')), key=lambda r: order.get(r.site, len(order)))
+    parent = list(range(len(usable)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i, r in enumerate(usable):
+        if not r.same_person_as:
+            continue
+        for j, o in enumerate(usable):
+            if o.site == r.same_person_as and o.central_user_uuid == r.central_user_uuid:
+                parent[find(i)] = find(j)
+    members = defaultdict(list)
+    for i, r in enumerate(usable):
+        members[find(i)].append(r)
+    groups = [Group(rs[0].central_user_uuid, rs, rs[0]) for rs in members.values()]
+    groups.sort(key=lambda g: order.get(g.owner.site, len(order)))
+    return groups
+
+
+def select_site(groups: List[Group], site: Optional[str]) -> List[Tuple[Group, List[Row]]]:
+    """The groups with a row of `site`, each with only that site's rows (all rows if site is None)."""
+    if site is None:
+        return [(g, list(g.rows)) for g in groups]
+    result = []
+    for g in groups:
+        mine = [r for r in g.rows if r.site == site]
+        if mine:
+            result.append((g, mine))
+    return result
