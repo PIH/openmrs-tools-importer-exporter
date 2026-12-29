@@ -25,7 +25,9 @@ def row(site='cange', username='rjeanty', case='1', new_username='rjeanty2', reu
 def valid(**kw):
     """A row whose ids are all valid uuids."""
     kw.setdefault('central', U[0])
-    return row(cp=U[1], su=U[2], sp=U[3], spr=U[4], **kw)
+    for k, v in (('cp', U[1]), ('su', U[2]), ('sp', U[3]), ('spr', U[4])):
+        kw.setdefault(k, v)
+    return row(**kw)
 
 
 class SettingsTest(unittest.TestCase):
