@@ -209,7 +209,7 @@ Checks (each a problem string when it fails): Central user exists; Central provi
 - Consumes: `Entry` (Task 3), `Schema` (Task 4), `TargetState` (Task 5), `passwords` (Task 2).
 - Produces (each returns SQL text; statements that change rows are followed by `SELECT 'COUNT', '<group>', '<table>', '<column>', '<source>', ROW_COUNT();` where `<source>` is `export` or `since-merge`):
   - `load_entries_sql(entries: List[Entry], group_key: str) -> str`: `CREATE TEMPORARY TABLE IF NOT EXISTS fix_entry (grp VARCHAR(40), tbl VARCHAR(64), k1 CHAR(38), k2 CHAR(38), k3 VARCHAR(38), col VARCHAR(64), site_value CHAR(38), dt DATETIME, KEY(grp, tbl, col))` + batched INSERTs of 500 rows
-  - `create_account_sql(row: Row, site: Site, export_user: dict, acting_user: str, username: str, password: str, salt: str, system_id: str) -> str`: person (site person uuid, gender), names and phone attributes (export uuids, attribute types that exist on the target), users (site user uuid, the given `system_id`; `password = openmrs_hash(password, salt)`), `user_role` for export role uuids that exist, `user_property` `forcePassword=true`, `allowedVisitLocations=<site facility>`, `defaultLocale` from export, provider (site provider uuid, site provider role if it exists, identifier only if free). Sets `@new_user`, `@new_provider`.
+  - `create_account_sql(row: Row, site: Site, export_user: dict, acting_user: str, username: str, password: str, salt: str, system_id: str, lock_reason: Optional[str] = None) -> str` — when `lock_reason` is given (users are locked, Task 12), the new account is created retired with that reason, so unlocking enables it with everyone else: person (site person uuid, gender), names and phone attributes (export uuids, attribute types that exist on the target), users (site user uuid, the given `system_id`; `password = openmrs_hash(password, salt)`), `user_role` for export role uuids that exist, `user_property` `forcePassword=true`, `allowedVisitLocations=<site facility>`, `defaultLocale` from export, provider (site provider uuid, site provider role if it exists, identifier only if free). Sets `@new_user`, `@new_provider`.
   - `reuse_account_sql(row, reuse_uuid, site, acting_user) -> str`: sets `@new_user`; `@new_provider` to its provider, creating one with the site provider uuid if none.
   - `export_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int) -> str`: per (table, column) present in `fix_entry` for the group, an `UPDATE … JOIN fix_entry` that sets the column to `@new_user` / `@new_provider` where the column equals `x_id` / `p_id` and, for user columns, `ABS(TIMESTAMPDIFF(SECOND, t.<date col>, e.dt)) <= 1`. Joins: uuid tables on `t.uuid = e.k1`; `patient` via `person.uuid`; `person_address` via `person.uuid = e.k2` and date; `encounter_provider` via `encounter.uuid`, `provider.uuid`, `encounter_role.uuid`.
   - `retire_and_wipe_sql(x_id: int, acting_user: str, reason: str) -> str`: `retired=1`, `retired_by`, `date_retired=NOW()`, `retire_reason`, `password=NULL`, `salt=NULL`, `secret_question=NULL`, `secret_answer=NULL`; delete `user_property` `authentication.secondaryType`, `authentication.totp.secret`. Reason text: `'HAI-1349: reactivated by the merge for another person; retired again'`.
@@ -271,7 +271,8 @@ Checks (each a problem string when it fails): Central user exists; Central provi
   - `fix-plan-<time>.sql`: the script with entry INSERTs replaced by `-- entries: see fix-plan-<time>-entries.tsv`, and that TSV
   - `fix-summary-<time>.csv`: one line per row: `site, username, case`, then per kind `patients, visits, encounters, encounter_providers, obs, orders, medication_dispenses, program_enrollments, other`, each as `<kind>_export` and (case 2) `<kind>_since_merge`. Kind counts = rows whose `creator` moved in that table, except `encounter_providers` = `provider_id` moves; `patients` = `patient` table.
   - `--apply` only: `fix-changes-<time>.csv` (same columns as the plan) and `new-passwords-<time>.csv` (`username, temporary_password`).
-- Screen: problems count, or per site and case: groups, and totals per kind; `manual` rows count; file names. No usernames.
+- Screen: problems count, or per site and case: groups, and totals per kind; `manual` rows count; file names; elapsed time per phase (reading exports, checks, running the script). No usernames.
+- If any user has `retire_reason = 'Temp - HAI-1349 user fix'` (Task 12's lock), new accounts are created with that lock (pass `lock_reason`); the screen says users are locked.
 
 - [ ] **Step 1: Write the failing integration tests:** `test_cli_dry_run_files` (files exist, mode `0o600`, summary row for the case 2 fake row has `encounters_since_merge > 0`; stdout contains no username or password from the fixtures); `test_cli_apply_requires_confirm_db` (`--apply` without/with wrong `--confirm-db` → exit 2, nothing changed); `test_cli_problems_stop_everything` (one bad row → exit 1, nothing changed, problems file names the row).
 - [ ] **Step 2: Run.** Expected: FAIL.
@@ -297,13 +298,30 @@ Checks (each a problem string when it fails): Central user exists; Central provi
 - [ ] **Step 4: Run.** Expected: PASS.
 - [ ] **Step 5: Commit** (`HAI-1349: fix-user-mappings verify`).
 
+### Task 12: Lock and unlock users during the fix (`lock.py`)
+
+**Files:**
+- Create: `tools/fix-user-mappings/lock.py`
+- Modify: `tools/fix-user-mappings/fix_user_mappings.py`
+- Test: `tools/fix-user-mappings/test_integration.py`
+
+**Interfaces:**
+- Produces: `LOCK_REASON = 'Temp - HAI-1349 user fix'`; `lock_users(db: Mysql, acting_user: str, keep: List[str]) -> Tuple[int, int]` (retired now, left active outside `keep`); `unlock_users(db: Mysql) -> int` (un-retired). Same model as `migration/lib.sh` `lock_users` (step 05) and step 20's un-retire: retire every active user except the acting user, `ccIntegrationUser` and `--keep` names (`retired=1, retire_reason=LOCK_REASON, retired_by=<acting user id>, date_retired=NOW()`); unlock un-retires only users with `retire_reason = LOCK_REASON` (and clears `retired_by`, `date_retired`, `retire_reason`). Users retired for any other reason (including the fix's own `HAI-1349: … retired again`) stay retired.
+- CLI: `--lock-users` and `--unlock-users` (each requires `--confirm-db`, exclusive with `--apply`/`--verify`; `--keep USER` repeatable). Prints counts only, and reminds to restart OpenMRS after locking (retiring does not end open sessions).
+
+- [ ] **Step 1: Write the failing integration tests:** `test_lock_then_unlock` (all but acting user and `ccIntegrationUser` retired with `LOCK_REASON`; a user already retired for another reason keeps its reason; unlock restores exactly the locked ones); `test_fix_while_locked` (lock, apply case 1 and case 2: the fix's re-retired account keeps the fix's reason after unlock; new accounts are created locked and become active on unlock; the case 2 Central account reset during the lock is active after unlock); `test_lock_requires_confirm_db`.
+- [ ] **Step 2: Run.** Expected: FAIL.
+- [ ] **Step 3: Implement.**
+- [ ] **Step 4: Run.** Expected: PASS.
+- [ ] **Step 5: Commit** (`HAI-1349: fix-user-mappings lock and unlock users`).
+
 ### Task 11: README and a real-data dry run
 
 **Files:**
 - Create: `tools/fix-user-mappings/README.md`
 - Modify: `tools/check-user-mappings/README.md` (one line pointing to fix-user-mappings)
 
-- [ ] **Step 1: Write `README.md`:** what it does (cases, swap, reuse, one person two sites, export-driven moves), the settings file with the three sites' merge times and facility uuids (HSN `97c241a0-eaec-11e5-a837-0800200c9a66`, SSPE `209c84cf-4cd7-4908-a946-030499c1ff75`, Cange `328f68e4-0370-102d-b0e3-001ec94a0cc1`), running, one site at a time (Cange, HSN, SSPE): `--site cange` dry run on a local copy → read plan and summary → `--apply --confirm-db` → `--verify --site cange` → rerun `check_user_mappings.py` for Cange → next site; then the same on production during downtime (backup first); outputs and which hold passwords; after-steps (restart OpenMRS, rebuild search index, full PETL refresh, tell each person their username and temporary password); tests (unit command, `tests/run-integration.sh`).
+- [ ] **Step 1: Write `README.md`:** what it does (cases, swap, reuse, one person two sites, export-driven moves), the settings file with the three sites' merge times and facility uuids (HSN `97c241a0-eaec-11e5-a837-0800200c9a66`, SSPE `209c84cf-4cd7-4908-a946-030499c1ff75`, Cange `328f68e4-0370-102d-b0e3-001ec94a0cc1`), running, one site at a time (Cange, HSN, SSPE): `--site cange` dry run on a local copy → read plan and summary → `--apply --confirm-db` → `--verify --site cange` → rerun `check_user_mappings.py` for Cange → next site; then the same on production during downtime: backup → `--lock-users` → restart OpenMRS (drops sessions) → per site dry run, apply, verify → `--unlock-users` → restart and rebuild the search index; outputs and which hold passwords; after-steps (restart OpenMRS, rebuild search index, full PETL refresh, tell each person their username and temporary password); tests (unit command, `tests/run-integration.sh`).
 - [ ] **Step 2: Run all unit tests and the integration suite.** `python3 -m unittest discover -s tools/fix-user-mappings` and `tools/fix-user-mappings/tests/run-integration.sh`. Expected: all PASS.
 - [ ] **Step 3: Dry run on the local ZL Central copy** (human-run or with the user's go-ahead; it reads patient exports and staff data): the user's copy in `mysql56`, settings pointing at `~/exports/migrations/cleanup`. Expected: problems file or plan + summary; report counts only.
 - [ ] **Step 4: Commit** (`HAI-1349: fix-user-mappings README`).
