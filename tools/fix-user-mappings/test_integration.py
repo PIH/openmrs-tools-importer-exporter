@@ -148,6 +148,15 @@ class ChecksTest(IntegrationBase):
                                 self.site.site_provider_uuid, 'rjeanty-new')
         self.assertEqual(self.problems('hsn'), [])
 
+    def test_case2_central_also_mapped_from_later_site(self):
+        fake_site.add_hsn(self.site, same_person=False)
+        # (the HSN row's own problem, no login since the HSN merge, is not this test's)
+        self.assertEqual(self.problems('cange'), ['cange rjeanty: case 2 but the Central account was also mapped '
+                                                  'from later site hsn; mark manual'])
+        ini = self.site.settings_path
+        ini.write_text(ini.read_text().replace('user_mappings = hsn_user_mappings.csv\n', ''))
+        self.assertEqual(self.problems('cange'), ['cange rjeanty: case 2 needs user_mappings for later site hsn'])
+
     def test_two_unlinked_groups_same_central_account(self):
         fake_site.add_hsn(self.site, same_person=False)
         self.create_new_account(self.site.hsn_user_uuid, self.site.hsn_person_uuid,
@@ -484,15 +493,21 @@ class Case2Test(CaseBase):
         self.assertEqual(c[('encounter', 'creator', 'export')], 2)
         self.assertEqual(c[('encounter', 'creator', 'since-merge')], 1)   # enc-late only: no double counting
         self.assertEqual(c[('encounter_provider', 'provider_id', 'since-merge')], 2)
-        self.assertEqual(c[('users', 'username', 'swap')], 1)
+        self.assertEqual(c[('users', 'username_x', 'swap')], 1)
+        self.assertEqual(c[('users', 'username_new', 'swap')], 1)
         self.assertNotIn(('users', 'creator', 'since-merge'), c)
-        # a rerun (swap done, so no swap) finds the account and moves nothing
-        again = self.db.run(actions.reuse_account_sql(self.row, S.site_user_uuid, self.cange, 'admin',
-                                                      self.export_provider) + self.moves() + self.since())
-        self.assertEqual(set(self.full_counts(again).values()), {0})
+        # a rerun: swap done, so (as Task 8 plans it) no since-merge moves and no swap; the export moves find
+        # the account and move nothing, and X's work after the swap stays on X
         self.assertTrue(self.state(False).swap_done)
+        self.db.run("insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, "
+                    "date_created, uuid) values (6, 5, 1, now(), 3, now(), '%s');" % fake_site.uid('enc-after-swap'))
+        again = self.db.run(actions.reuse_account_sql(self.row, S.site_user_uuid, self.cange, 'admin',
+                                                      self.export_provider) + self.moves())
+        self.assertEqual(set(self.full_counts(again).values()), {0})
+        self.assertEqual(col('creator', 'encounter', fake_site.uid('enc-after-swap')), 3)
 
     def test_case2_central_active_gets_reset(self):
+        self.db.run("insert into user_property values (3, 'loginAttempts', '4'), (3, 'lockoutTimestamp', '1');")
         self.apply(False)
         x = self.db.run("select username, password, salt, secret_question, secret_answer, retired from users "
                         "where user_id = 3;")[0]
@@ -502,6 +517,8 @@ class Case2Test(CaseBase):
         self.assertEqual(props['forcePassword'], 'true')
         self.assertNotIn('authentication.totp.secret', props)
         self.assertNotIn('authentication.secondaryType', props)
+        self.assertNotIn('loginAttempts', props)
+        self.assertNotIn('lockoutTimestamp', props)
         self.assertEqual(self.one("select password from users where uuid = '%s';" % self.site.site_user_uuid),
                          fake_site.SITE_PASSWORD_HASH)
 

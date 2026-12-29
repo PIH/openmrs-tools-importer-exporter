@@ -24,6 +24,15 @@ SECOND_FACTOR_PROPERTIES = ('authentication.secondaryType', 'authentication.totp
 SWAP_PROPERTIES = SECOND_FACTOR_PROPERTIES + ('allowedVisitLocations', 'defaultLocale', 'forcePassword')
 # Account tables the since-merge moves leave alone (the swap handles the accounts themselves)
 ACCOUNT_TABLES = {'users', 'user_property', 'user_role', 'provider'}
+# Tables whose provider column says whom the row belongs to (not who did something): a provider's attributes,
+# schedules and room. From the provider foreign keys of openmrs-core 2.7 and the appointmentscheduling,
+# appointments, queue and fhir2 modules; the others (encounter_provider, orders.orderer,
+# medication_dispense.dispenser, patient_appointment(_provider), appointmentscheduling_appointment_request,
+# queue_entry.provider_waiting_for, fhir_diagnostic_report_performers) record work and do move.
+PROVIDER_OWNERSHIP_TABLES = {'provider', 'provider_attribute', 'appointmentscheduling_appointment_block',
+                             'appointmentscheduling_provider_schedule', 'room_provider_map'}
+# Login state wiped from X by the swap, besides the second factor
+X_WIPED_PROPERTIES = ('forcePassword', 'loginAttempts', 'lockoutTimestamp')
 
 # Entry keys of these tables start with a kind tag ('person' / 'encounter') that fix_entry leaves out
 _TAGGED_KEYS = {'patient', 'person_address', 'encounter_provider'}
@@ -261,30 +270,49 @@ def merge_local(merge_time_utc: datetime, tz: ZoneInfo) -> str:
     return merge_time_utc.astimezone(tz).strftime('%Y-%m-%d %H:%M:%S')
 
 
-def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, merge_local: str) -> str:
-    """Case 2: move to @new_user / @new_provider everything X / P did after the merge (server-local time).
+def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, merge_at: str) -> str:
+    """Case 2: move to @new_user / @new_provider everything X / P did after the merge (merge_at: server-local
+    'YYYY-MM-DD HH:MM:SS', see merge_local).
 
     A user column (not on an account table) moves where it is x_id and its paired date is after the merge; a
     provider column moves where it is p_id and the row's date_created is after the merge. Run after
-    export_moves_sql, so it only counts what those left. A column without such a date is not moved and is
-    reported with SELECT 'NODATE', '<group>', '<table>', '<column>', COUNT(*). Safe to run again.
+    export_moves_sql, so it only counts what those left. Not moved, only reported with a
+    (tag, '<group>', '<table>', '<column>', COUNT(*)) line:
+    'NODATE' a column without such a date; 'SKIP' a provider column on a PROVIDER_OWNERSHIP_TABLES table
+    (rows after the merge); 'NOFK' an audit column without a foreign key (schema.unkeyed_audit_columns; X's
+    rows, after the merge where the column is creator and the table has date_created).
+    Safe to run again, but must NOT run once the swap is done (TargetState.swap_done): by then X may be the
+    ZL Central person's again, and their new work would move.
     """
+    q = lambda v: _s(v)
+    report = lambda tag, table, column, where: ("SELECT '%s', %s, %s, %s, COUNT(*) FROM %s WHERE %s;\n"
+                                                % (tag, q(group_key), q(table), q(column), table, where))
+    after = lambda date_col: ' AND %s > %s' % (date_col, q(merge_at))
     sql = ''
-    for columns, new, old, date_of in (
-            (schema.user_columns, '@new_user', x_id, lambda t, c: schema.date_pairs.get((t, c))),
-            (schema.provider_columns, '@new_provider', p_id,
-             lambda t, c: 'date_created' if t in schema.has_date_created else None)):
-        for table, column in columns:
-            if table in ACCOUNT_TABLES:
-                continue
-            date_col = date_of(table, column)
-            if not date_col:
-                sql += ("SELECT 'NODATE', %s, %s, %s, COUNT(*) FROM %s WHERE %s = %d;\n"
-                        % (_s(group_key), _s(table), _s(column), table, column, old))
-                continue
-            sql += ('UPDATE %s SET %s = %s WHERE %s = %d AND %s > %s AND %s IS NOT NULL;\n'
-                    % (table, column, new, column, old, date_col, _s(merge_local), new))
-            sql += _count(group_key, table, column, 'since-merge')
+    for table, column in schema.user_columns:
+        if table in ACCOUNT_TABLES:
+            continue
+        date_col = schema.date_pairs.get((table, column))
+        if not date_col:
+            sql += report('NODATE', table, column, '%s = %d' % (column, x_id))
+            continue
+        sql += ('UPDATE %s SET %s = @new_user WHERE %s = %d%s AND @new_user IS NOT NULL;\n'
+                % (table, column, column, x_id, after(date_col))) + _count(group_key, table, column, 'since-merge')
+    for table, column in schema.provider_columns:
+        if table in ACCOUNT_TABLES:
+            continue
+        dated = table in schema.has_date_created
+        if table in PROVIDER_OWNERSHIP_TABLES:
+            sql += report('SKIP', table, column, '%s = %d%s' % (column, p_id, after('date_created') if dated else ''))
+        elif not dated:
+            sql += report('NODATE', table, column, '%s = %d' % (column, p_id))
+        else:
+            sql += ('UPDATE %s SET %s = @new_provider WHERE %s = %d%s AND @new_provider IS NOT NULL;\n'
+                    % (table, column, column, p_id, after('date_created'))
+                    + _count(group_key, table, column, 'since-merge'))
+    for table, column in schema.unkeyed_audit_columns:
+        dated = column == 'creator' and table in schema.has_date_created
+        sql += report('NOFK', table, column, '%s = %d%s' % (column, x_id, after('date_created') if dated else ''))
     return sql
 
 
@@ -296,9 +324,10 @@ def swap_sql(x_id: int, original_username: str, central_username: str, acting_us
     SWAP_PROPERTIES (each replacing the new account's; one X lacks keeps the new account's, apart from
     forcePassword, which is dropped) and X's roles. X is renamed to central_username first (usernames are
     unique), then the new account to original_username. X loses its password, salt, secret question and
-    answer and second-factor properties; then it is retired again (x_retired_before) or gets reset_password
-    (hash, salt) with forcePassword=true. group_key labels the COUNT lines (source 'swap'). Fails the script,
-    before any change, if @new_user is NULL.
+    answer, second-factor properties, forcePassword, loginAttempts and lockoutTimestamp; then it is retired
+    again (x_retired_before) or gets reset_password (hash, salt) with forcePassword=true. group_key labels the
+    COUNT lines (source 'swap'; the renames are columns username_x / username_new). Fails the script, before
+    any change, if @new_user is NULL.
     """
     if not x_retired_before and not reset_password:
         raise ValueError('X needs retiring or a reset password')
@@ -317,9 +346,9 @@ def swap_sql(x_id: int, original_username: str, central_username: str, acting_us
     sql += ('INSERT IGNORE INTO user_role (user_id, role) SELECT @new_user, role FROM user_role WHERE user_id = %d;\n'
             % x_id) + count('user_role', 'role')
     sql += ('UPDATE users SET username = %s, changed_by = @acting, date_changed = NOW() WHERE user_id = %d;\n'
-            % (_s(central_username), x_id)) + count('users', 'username')
+            % (_s(central_username), x_id)) + count('users', 'username_x')
     sql += ('UPDATE users SET username = %s WHERE user_id = @new_user;\n' % _s(original_username)
-            + count('users', 'username'))
+            + count('users', 'username_new'))
     if x_retired_before:
         login = ('password = NULL, salt = NULL, retired = 1, retired_by = @acting, date_retired = NOW(), '
                  'retire_reason = %s' % _s(REACTIVATED_REASON))
@@ -328,7 +357,7 @@ def swap_sql(x_id: int, original_username: str, central_username: str, acting_us
     sql += ('UPDATE users SET %s, secret_question = NULL, secret_answer = NULL, changed_by = @acting, '
             'date_changed = NOW() WHERE user_id = %d;\n' % (login, x_id)) + count('users', 'x_login')
     sql += ('DELETE FROM user_property WHERE user_id = %d AND property IN (%s);\n'
-            % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES + ('forcePassword',))))
+            % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES + X_WIPED_PROPERTIES)))
     sql += count('user_property', 'x_wiped')
     if not x_retired_before:
         sql += ("INSERT INTO user_property (user_id, property, property_value) VALUES (%d, 'forcePassword', 'true');\n"

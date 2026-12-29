@@ -158,6 +158,29 @@ class SinceMergeTest(unittest.TestCase):
         self.assertIn("SELECT 'NODATE', '%s', 'orders', 'orderer', COUNT(*) FROM orders WHERE orderer = 7;" % GRP,
                       sql)
 
+    def test_since_merge_skips_provider_ownership_tables(self):
+        s = account_schema()
+        s.provider_columns += [('provider_attribute', 'provider_id'),
+                               ('appointmentscheduling_appointment_block', 'provider_id')]
+        s.has_date_created |= {'provider_attribute', 'appointmentscheduling_appointment_block'}
+        sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE)
+        self.assertNotIn('UPDATE provider_attribute', sql)
+        self.assertNotIn('UPDATE appointmentscheduling_appointment_block', sql)
+        self.assertIn("SELECT 'SKIP', '%s', 'provider_attribute', 'provider_id', COUNT(*) FROM provider_attribute "
+                      "WHERE provider_id = 7 AND date_created > '%s';" % (GRP, MERGE), sql)
+        self.assertIn('UPDATE encounter_provider SET provider_id = @new_provider', sql)
+
+    def test_since_merge_reports_unkeyed_audit_columns(self):
+        s = account_schema()
+        s.unkeyed_audit_columns = [('mod_thing', 'creator'), ('mod_thing', 'changed_by')]
+        s.has_date_created.add('mod_thing')
+        sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE)
+        self.assertNotIn('UPDATE mod_thing', sql)
+        self.assertIn("SELECT 'NOFK', '%s', 'mod_thing', 'creator', COUNT(*) FROM mod_thing WHERE creator = 3 "
+                      "AND date_created > '%s';" % (GRP, MERGE), sql)
+        self.assertIn("SELECT 'NOFK', '%s', 'mod_thing', 'changed_by', COUNT(*) FROM mod_thing "
+                      "WHERE changed_by = 3;" % GRP, sql)
+
 
 class SwapTest(unittest.TestCase):
     def test_swap_order_and_guard(self):
@@ -181,6 +204,11 @@ class SwapTest(unittest.TestCase):
         self.assertNotIn('retired = 1', sql)
         self.assertIn("password = 'HASH', salt = 'SALT'", sql)
         self.assertIn("(3, 'forcePassword', 'true')", sql)
+        wipe = [l for l in sql.split('\n') if l.startswith('DELETE FROM user_property WHERE user_id = 3')][0]
+        for prop in ('loginAttempts', 'lockoutTimestamp', 'authentication.totp.secret', 'forcePassword'):
+            self.assertIn("'%s'" % prop, wipe)
+        self.assertIn("'users', 'username_x', 'swap'", sql)
+        self.assertIn("'users', 'username_new', 'swap'", sql)
 
     def test_swap_needs_retire_or_reset(self):
         with self.assertRaises(ValueError):

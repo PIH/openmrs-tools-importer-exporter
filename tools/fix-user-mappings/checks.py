@@ -12,7 +12,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from db import Mysql, tagged
 from exports import site_user_file
-from inputs import Group, Row, Settings, select_site
+from inputs import Group, Row, Settings, load_mapping_file, select_site
 
 UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 NAME_RE = re.compile(r'[A-Za-z0-9._@-]+')
@@ -212,6 +212,54 @@ def _export_person(settings: Settings, r: Row) -> Optional[str]:
     return str(person.get('uuid') or '').lower() or None
 
 
+def later_mapping_problems(groups: List[Group], settings: Settings, site: Optional[str] = None) -> List[str]:
+    """Case 2 rows whose since-merge window could catch another site's records.
+
+    Case 2 moves everything X did after the row's merge, so a site merged later must not have mapped anyone
+    else onto X: '<site> <username>: case 2 but the Central account was also mapped from later site <s>; mark
+    manual'. The group's own rows (same_person_as) don't count. A later site without user_mappings in the
+    settings: '<site> <username>: case 2 needs user_mappings for later site <s>'; a configured file that is
+    missing: '<s>: user_mappings not found'. With `site`, only that site's rows are checked.
+    """
+    problems: List[str] = []
+    loaded: Dict[str, Optional[Dict[str, Set[str]]]] = {}
+
+    def sources_by_target(name: str) -> Optional[Dict[str, Set[str]]]:
+        if name not in loaded:
+            path = settings.sites[name].user_mappings
+            loaded[name] = None
+            if path is not None and not path.is_file():
+                problems.append('%s: user_mappings not found' % name)
+            elif path is not None:
+                found: Dict[str, Set[str]] = {}
+                for src, tgt in load_mapping_file(path):
+                    found.setdefault(tgt, set()).add(src)
+                loaded[name] = found
+        return loaded[name]
+
+    def add(r, reason):
+        p = '%s %s: %s' % (r.site, r.username, reason)
+        if p not in problems:
+            problems.append(p)
+
+    for g, rows in select_site(groups, site):
+        own = {r.site_user_uuid for r in g.rows}
+        for r in rows:
+            if r.case != '2':
+                continue
+            for later in settings.sites.values():
+                if later.merge_time <= settings.sites[r.site].merge_time:
+                    continue
+                if later.user_mappings is None:
+                    add(r, 'case 2 needs user_mappings for later site %s' % later.name)
+                    continue
+                found = sources_by_target(later.name)
+                if found is not None and found.get(r.central_user_uuid, set()) - own:
+                    add(r, 'case 2 but the Central account was also mapped from later site %s; mark manual'
+                        % later.name)
+    return problems
+
+
 def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Optional[str] = None) -> List[str]:
     """Reasons the target does not look the way the rows expect, as '<site> <username>: <reason>'.
 
@@ -233,6 +281,7 @@ def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Option
     selected = select_site(groups, site)
     _, log_problems = _retired_logs(settings, (r.site for g, _ in selected for r in g.rows))
     problems.extend(log_problems)
+    problems.extend(later_mapping_problems(groups, settings, site))
     for g, rows in selected:
         o = g.owner
         own = _own_account(o, f)

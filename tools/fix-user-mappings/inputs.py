@@ -20,7 +20,7 @@ ID_COLUMNS = ['reuse_account_uuid', 'central_user_uuid', 'central_provider_uuid'
               'site_user_uuid', 'site_person_uuid', 'site_provider_uuid']
 REQUIRED_IDS = {'central_user_uuid', 'central_provider_uuid', 'site_user_uuid',
                 'site_person_uuid', 'site_provider_uuid'}  # needed on every case 1 and 2 row
-SITE_KEYS = {'csv', 'exports', 'merge_time', 'facility', 'retired_log'}
+SITE_KEYS = {'csv', 'exports', 'merge_time', 'facility', 'retired_log', 'user_mappings'}
 REQUIRED_SITE_KEYS = ['csv', 'exports', 'merge_time', 'facility']
 
 
@@ -32,6 +32,7 @@ class Site:
     merge_time: datetime  # UTC, aware
     facility: str
     retired_log: Optional[Path]
+    user_mappings: Optional[Path] = None  # the merge's user_mappings.csv (migration step 08)
 
 
 @dataclass
@@ -90,15 +91,33 @@ def load_settings(path: Path) -> Settings:
                 sys.exit('%s: section [%s] is missing %s' % (path, name, key))
         merge_time = datetime.strptime(sec['merge_time'].strip(), '%Y-%m-%dT%H:%MZ').replace(tzinfo=timezone.utc)
         retired = sec.get('retired_log', '').strip()
+        mappings = sec.get('user_mappings', '').strip()
         sites.append(Site(
             name=name.strip().lower(),
             csv=base / sec['csv'].strip(),
             exports=[base / e.strip() for e in sec['exports'].split(',') if e.strip()],
             merge_time=merge_time,
             facility=sec['facility'].strip(),
-            retired_log=base / retired if retired else None))
+            retired_log=base / retired if retired else None,
+            user_mappings=base / mappings if mappings else None))
     sites.sort(key=lambda s: s.merge_time)
     return Settings({s.name: s for s in sites}, server_timezone, acting_user)
+
+
+def load_mapping_file(path: Path) -> List[Tuple[str, str]]:
+    """(source uuid, target uuid), lowercase, from an importer mapping file ('<source-uuid> <label>,<target-uuid>'),
+    read as tools/check-user-mappings and the importer's loadMappingFile do: the first word before and after
+    the first comma; blank, '#' and comma-less lines are skipped."""
+    pairs = []
+    with open(path, encoding='utf-8-sig') as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#') or ',' not in line:
+                continue
+            key, value = [part.strip() for part in line.split(',', 2)[:2]]
+            if key and value:
+                pairs.append((key.split(' ', 1)[0].lower(), value.split(' ')[0].lower()))
+    return pairs
 
 
 def _norm_case(value: str) -> str:

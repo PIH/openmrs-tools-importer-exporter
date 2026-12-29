@@ -224,7 +224,8 @@ set foreign_key_checks = 1;
 
 
 def add_hsn(site: FakeSite, same_person: bool = True):
-    """Add a second site, HSN: the same person (same_person_as cange), case 2, its own site ids and export."""
+    """Add a second site, HSN: the same person (same_person_as cange), case 2, its own site ids and export, and
+    its user_mappings file (the HSN site user onto Central rjeanty)."""
     S = FakeSite
     tmp = site.settings_path.parent
     _write(site.export_dir.parent / 'export-hsn' / 'mapped_to_existing' / (S.hsn_user_uuid + '_user.json'),
@@ -234,8 +235,10 @@ def add_hsn(site: FakeSite, same_person: bool = True):
         'site_user_uuid,site_person_uuid,site_provider_uuid\n'
         'rjeanty,2,,,%s,%s,%s,%s,%s,%s\n' % ('cange' if same_person else '', S.central_user_uuid, S.central_provider_uuid, S.hsn_user_uuid,
                                                  S.hsn_person_uuid, S.hsn_provider_uuid))
+    (tmp / 'hsn_user_mappings.csv').write_text('%s rjeanty,%s\n' % (S.hsn_user_uuid, S.central_user_uuid))
     with open(site.settings_path, 'a') as f:
-        f.write('\n[hsn]\ncsv = hsn.csv\nexports = export-hsn\nmerge_time = 2026-12-10T02:18Z\nfacility = Test Clinic\n')
+        f.write('\n[hsn]\ncsv = hsn.csv\nexports = export-hsn\nmerge_time = 2026-12-10T02:18Z\nfacility = Test Clinic\n'
+                'user_mappings = hsn_user_mappings.csv\n')
 
 
 CENTRAL_ENC_T = '2025-05-01 08:00:00'   # before the merge: the real Central rjeanty's own work
