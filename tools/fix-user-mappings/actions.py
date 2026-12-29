@@ -22,10 +22,16 @@ _TAGGED_KEYS = {'patient', 'person_address', 'encounter_provider'}
 
 
 def _s(value) -> str:
-    """A SQL literal: NULL, or a quoted string (backslash and single quote escaped)."""
+    """A SQL literal: NULL, or a quoted string with single quotes doubled.
+
+    A value with a backslash is refused (ValueError): its meaning depends on the server's sql_mode.
+    """
     if value is None:
         return 'NULL'
-    return "'" + str(value).replace('\\', '\\\\').replace("'", "''") + "'"
+    text = str(value)
+    if '\\' in text:
+        raise ValueError('value with a backslash')
+    return "'" + text.replace("'", "''") + "'"
 
 
 def _acting(acting_user: str) -> str:
@@ -34,6 +40,16 @@ def _acting(acting_user: str) -> str:
 
 def _count(group_key: str, table: str, column: str, source: str) -> str:
     return "SELECT 'COUNT', %s, %s, %s, %s, ROW_COUNT();\n" % (_s(group_key), _s(table), _s(column), _s(source))
+
+
+def _account(group_key: str, table: str) -> str:
+    """COUNT line for a statement of the account SQL (create, reuse, retire): column '*', source 'account'."""
+    return _count(group_key, table, '*', 'account')
+
+
+def _guard(condition: str) -> str:
+    """Fails the script (error 1242, subquery returns more than 1 row) when the condition is true."""
+    return ('SET @fix_guard = (SELECT 1 FROM DUAL UNION ALL SELECT 2 FROM DUAL WHERE %s);\n' % condition)
 
 
 def _keys(entry: Entry) -> Tuple[Optional[str], Optional[str], Optional[str]]:
@@ -49,8 +65,15 @@ def load_entries_sql(entries: List[Entry], group_key: str) -> str:
     (encounter_provider). k3 is the encounter role uuid (encounter_provider). dt is the entry's server-local
     date: the audit date paired with a user column, the record's date_created for a provider column.
     """
-    sql = ('CREATE TEMPORARY TABLE IF NOT EXISTS fix_entry (grp VARCHAR(40), tbl VARCHAR(64), k1 CHAR(38), '
-           'k2 CHAR(38), k3 VARCHAR(38), col VARCHAR(64), site_value CHAR(38), dt DATETIME, KEY(grp, tbl, col));\n')
+    # Same character set and collation as users.uuid, read at run time, so the uuid joins can use the
+    # target's unique keys (a mismatch would convert t.uuid and scan, or fail with error 1267)
+    sql = ("SET @fix_charset = (SELECT CONCAT(' CHARACTER SET ', character_set_name, ' COLLATE ', collation_name) "
+           "FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'users' "
+           "AND column_name = 'uuid');\n"
+           "SET @fix_ddl = CONCAT('CREATE TEMPORARY TABLE IF NOT EXISTS fix_entry (grp VARCHAR(40), tbl VARCHAR(64), "
+           "k1 CHAR(38), k2 CHAR(38), k3 VARCHAR(38), col VARCHAR(64), site_value CHAR(38), dt DATETIME, "
+           "KEY(grp, tbl, col, k1))', IFNULL(@fix_charset, ''));\n"
+           "PREPARE fix_ddl FROM @fix_ddl;\nEXECUTE fix_ddl;\nDEALLOCATE PREPARE fix_ddl;\n")
     rows = []
     for e in entries:
         k1, k2, k3 = _keys(e)
@@ -62,21 +85,24 @@ def load_entries_sql(entries: List[Entry], group_key: str) -> str:
     return sql
 
 
-def _join(table: str, on: str) -> str:
-    """UPDATE ... JOIN fix_entry e for a table, by its record key (see load_entries_sql)."""
+def _join(table: str) -> str:
+    """UPDATE fix_entry e STRAIGHT_JOIN <table> t, by its record key (see load_entries_sql).
+
+    STRAIGHT_JOIN keeps fix_entry first, so the target table is reached through its uuid (or parent) key.
+    """
     if table == 'patient':
-        return ('UPDATE patient t JOIN person k ON k.person_id = t.patient_id '
-                'JOIN fix_entry e ON %s AND k.uuid = e.k1' % on)
+        return ('UPDATE fix_entry e STRAIGHT_JOIN person k ON k.uuid = e.k1 '
+                'STRAIGHT_JOIN patient t ON t.patient_id = k.person_id')
     if table == 'person_address':
-        return ('UPDATE person_address t JOIN person k ON k.person_id = t.person_id '
-                'JOIN fix_entry e ON %s AND k.uuid = e.k1 AND ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.k2)) <= %d'
-                % (on, TOLERANCE_S))
+        return ('UPDATE fix_entry e STRAIGHT_JOIN person k ON k.uuid = e.k1 '
+                'STRAIGHT_JOIN person_address t ON t.person_id = k.person_id '
+                'AND ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.k2)) <= %d' % TOLERANCE_S)
     if table == 'encounter_provider':
         # k2 (the site provider uuid) is not used: on the target that provider is P or the new provider
-        return ('UPDATE encounter_provider t JOIN encounter k ON k.encounter_id = t.encounter_id '
-                'JOIN encounter_role r ON r.encounter_role_id = t.encounter_role_id '
-                'JOIN fix_entry e ON %s AND k.uuid = e.k1 AND r.uuid = e.k3' % on)
-    return 'UPDATE %s t JOIN fix_entry e ON %s AND t.uuid = e.k1' % (table, on)
+        return ('UPDATE fix_entry e STRAIGHT_JOIN encounter k ON k.uuid = e.k1 '
+                'STRAIGHT_JOIN encounter_provider t ON t.encounter_id = k.encounter_id '
+                'STRAIGHT_JOIN encounter_role r ON r.encounter_role_id = t.encounter_role_id AND r.uuid = e.k3')
+    return 'UPDATE fix_entry e STRAIGHT_JOIN %s t ON t.uuid = e.k1' % table
 
 
 def export_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, entries: Iterable[Entry]) -> str:
@@ -101,15 +127,16 @@ def export_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, entri
             sql += ("SELECT 'SKIP', %s, %s, %s, COUNT(*) FROM fix_entry e WHERE %s;\n"
                     % (_s(group_key), _s(table), _s(column), on))
             continue
-        where = 't.%s = %d' % (column, old)
+        where = '%s AND t.%s = %d AND %s IS NOT NULL' % (on, column, old, new)
         if date_col:
             where += ' AND ABS(TIMESTAMPDIFF(SECOND, t.%s, e.dt)) <= %d' % (date_col, TOLERANCE_S)
-        sql += '%s SET t.%s = %s WHERE %s;\n' % (_join(table, on), column, new, where)
+        sql += '%s SET t.%s = %s WHERE %s;\n' % (_join(table), column, new, where)
         sql += _count(group_key, table, column, 'export')
     return sql
 
 
-def _provider_sql(person_var: str, provider_uuid: str, export_provider: Optional[dict], only_if_none: bool) -> str:
+def _provider_sql(person_var: str, provider_uuid: str, export_provider: Optional[dict], only_if_none: bool,
+                  group_key: str) -> str:
     """Insert a provider on a person: the site provider uuid, the site provider role if it exists on the
     target, the site identifier only if no provider has it. Sets @new_provider."""
     export_provider = export_provider or {}
@@ -128,6 +155,7 @@ def _provider_sql(person_var: str, provider_uuid: str, export_provider: Optional
     vals += ['@acting', 'NOW()', _s(provider_uuid)]
     sql += 'INSERT INTO provider (%s) SELECT %s FROM DUAL%s;\n' % (
         ', '.join(cols), ', '.join(vals), ' WHERE @new_provider IS NULL' if only_if_none else '')
+    sql += _account(group_key, 'provider')
     if only_if_none:
         sql += ('SET @new_provider = IFNULL(@new_provider, (SELECT provider_id FROM provider WHERE uuid = %s));\n'
                 % _s(provider_uuid))
@@ -138,24 +166,28 @@ def _provider_sql(person_var: str, provider_uuid: str, export_provider: Optional
 
 def create_account_sql(row: Row, site: Site, export_user: dict, acting_user: str, username: str, password: str,
                        salt: str, system_id: str, lock_reason: Optional[str] = None,
-                       export_provider: Optional[dict] = None) -> str:
+                       export_provider: Optional[dict] = None, group_key: Optional[str] = None) -> str:
     """Create the site person's account with the site uuids; sets @new_user and @new_provider.
 
     Person (gender), names, and phone attributes whose type exists on the target (type name contains
     'phone'), from the site user's export; the user with the hashed password, the export's roles that exist
     on the target and the properties forcePassword=true, allowedVisitLocations=<site facility> and the
     export's defaultLocale; the provider from export_provider (the site's _provider.json). With lock_reason
-    the user is created retired with that reason (users are locked, Task 12).
+    the user is created retired with that reason (users are locked, Task 12). group_key (default: the row's
+    site user uuid) labels the COUNT lines. Fails the script if @new_user or @new_provider ends up NULL.
     """
+    grp = group_key or row.site_user_uuid
     person = export_user.get('person') or {}
-    sql = _acting(acting_user)
+    sql = 'SET @new_user = NULL, @new_person = NULL, @new_provider = NULL;\n' + _acting(acting_user)
     sql += ('INSERT INTO person (gender, creator, date_created, uuid) VALUES (%s, @acting, NOW(), %s);\n'
-            'SET @new_person = LAST_INSERT_ID();\n' % (_s(person.get('gender') or ''), _s(row.site_person_uuid)))
+            % (_s(person.get('gender') or ''), _s(row.site_person_uuid))
+            + _account(grp, 'person') + 'SET @new_person = LAST_INSERT_ID();\n')
     for n in person.get('names') or []:
         sql += ('INSERT INTO person_name (person_id, preferred, given_name, middle_name, family_name, creator, '
                 'date_created, uuid) VALUES (@new_person, %d, %s, %s, %s, @acting, NOW(), %s);\n'
                 % (1 if n.get('preferred') else 0, _s(n.get('givenName')), _s(n.get('middleName')),
                    _s(n.get('familyName')), _s(n['uuid']) if n.get('uuid') else 'UUID()'))
+        sql += _account(grp, 'person_name')
     for a in person.get('attributes') or []:
         type_uuid = (a.get('attributeType') or {}).get('uuid')
         if not type_uuid or a.get('value') is None:
@@ -164,42 +196,53 @@ def create_account_sql(row: Row, site: Site, export_user: dict, acting_user: str
                 "uuid) SELECT @new_person, %s, person_attribute_type_id, @acting, NOW(), %s "
                 "FROM person_attribute_type WHERE uuid = %s AND name LIKE '%%phone%%';\n"
                 % (_s(a['value']), _s(a['uuid']) if a.get('uuid') else 'UUID()', _s(type_uuid)))
+        sql += _account(grp, 'person_attribute')
     retired = ('1, @acting, NOW(), %s' % _s(lock_reason)) if lock_reason else '0, NULL, NULL, NULL'
     sql += ('INSERT INTO users (system_id, username, password, salt, creator, date_created, person_id, retired, '
             'retired_by, date_retired, retire_reason, uuid) VALUES (%s, %s, %s, %s, @acting, NOW(), @new_person, '
-            '%s, %s);\nSET @new_user = LAST_INSERT_ID();\n'
+            '%s, %s);\n'
             % (_s(system_id), _s(username), _s(openmrs_hash(password, salt)), _s(salt), retired,
-               _s(row.site_user_uuid)))
+               _s(row.site_user_uuid))
+            + _account(grp, 'users') + 'SET @new_user = LAST_INSERT_ID();\n')
     roles = [r.get('uuid') for r in export_user.get('roles') or [] if isinstance(r, dict) and r.get('uuid')]
     if roles:
         sql += ('INSERT INTO user_role (user_id, role) SELECT @new_user, role FROM role WHERE uuid IN (%s);\n'
-                % ', '.join(_s(r) for r in roles))
+                % ', '.join(_s(r) for r in roles)) + _account(grp, 'user_role')
     props = [('forcePassword', 'true'), ('allowedVisitLocations', site.facility)]
     locale = (export_user.get('userProperties') or {}).get('defaultLocale')
     if locale:
         props.append(('defaultLocale', locale))
     sql += ('INSERT INTO user_property (user_id, property, property_value) VALUES %s;\n'
-            % ', '.join('(@new_user, %s, %s)' % (_s(k), _s(v)) for k, v in props))
-    sql += _provider_sql('@new_person', row.site_provider_uuid, export_provider, only_if_none=False)
-    return sql
+            % ', '.join('(@new_user, %s, %s)' % (_s(k), _s(v)) for k, v in props)) + _account(grp, 'user_property')
+    sql += _provider_sql('@new_person', row.site_provider_uuid, export_provider, False, grp)
+    return sql + _guard('@new_user IS NULL OR @new_provider IS NULL')
 
 
 def reuse_account_sql(row: Row, reuse_uuid: str, site: Site, acting_user: str,
-                      export_provider: Optional[dict] = None) -> str:
-    """Use an existing account: @new_user is it, @new_provider the first provider of its person; if the
-    person has none, one is created with the site provider uuid (see _provider_sql). Safe to run again."""
-    return (_acting(acting_user)
-            + 'SELECT user_id, person_id INTO @new_user, @new_person FROM users WHERE uuid = %s;\n' % _s(reuse_uuid)
-            + 'SET @new_provider = (SELECT MIN(provider_id) FROM provider WHERE person_id = @new_person);\n'
-            + _provider_sql('@new_person', row.site_provider_uuid, export_provider, only_if_none=True))
+                      export_provider: Optional[dict] = None, group_key: Optional[str] = None) -> str:
+    """Use an existing account: @new_user is it, @new_provider its person's provider (non-retired first, then
+    the lowest id); if the person has none, one is created with the site provider uuid (see _provider_sql).
+    Fails the script, before any change, if the account is not found. Safe to run again."""
+    grp = group_key or row.site_user_uuid
+    q = _s(reuse_uuid)
+    return ('SET @new_user = NULL, @new_person = NULL, @new_provider = NULL;\n' + _acting(acting_user)
+            + 'SET @new_user = (SELECT user_id FROM users WHERE uuid = %s);\n' % q
+            + 'SET @new_person = (SELECT person_id FROM users WHERE uuid = %s);\n' % q
+            + _guard('@new_user IS NULL OR @new_person IS NULL')
+            + 'SET @new_provider = (SELECT provider_id FROM provider WHERE person_id = @new_person '
+              'ORDER BY retired, provider_id LIMIT 1);\n'
+            + _provider_sql('@new_person', row.site_provider_uuid, export_provider, True, grp)
+            + _guard('@new_user IS NULL OR @new_provider IS NULL'))
 
 
-def retire_and_wipe_sql(x_id: int, acting_user: str, reason: str) -> str:
+def retire_and_wipe_sql(x_id: int, acting_user: str, reason: str, group_key: str = '') -> str:
     """Retire X again and wipe the login state the merge copied onto it (password, salt, secret question and
-    answer, second-factor properties). allowedVisitLocations stays."""
+    answer, second-factor properties), recording the acting user as changed_by. allowedVisitLocations stays."""
     return (_acting(acting_user)
             + 'UPDATE users SET retired = 1, retired_by = @acting, date_retired = NOW(), retire_reason = %s, '
-              'password = NULL, salt = NULL, secret_question = NULL, secret_answer = NULL WHERE user_id = %d;\n'
-            % (_s(reason), x_id)
+              'password = NULL, salt = NULL, secret_question = NULL, secret_answer = NULL, changed_by = @acting, '
+              'date_changed = NOW() WHERE user_id = %d;\n' % (_s(reason), x_id)
+            + _account(group_key, 'users')
             + 'DELETE FROM user_property WHERE user_id = %d AND property IN (%s);\n'
-            % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES)))
+            % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES))
+            + _account(group_key, 'user_property'))

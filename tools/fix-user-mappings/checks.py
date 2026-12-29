@@ -100,8 +100,8 @@ def _fetch(groups: List[Group], settings: Settings, db: Mysql) -> _Facts:
         "select 'a', user_id from users where username = %s;"
         "select 'l', user_id, property_value from user_property where property = 'lastLoginTimestamp' "
         "and user_id in (select user_id from users where uuid in (%s));"
-        "select 'rp', person_id, min(provider_id) from provider where person_id in "
-        "(select person_id from users where uuid in (%s)) group by person_id;"
+        "select 'rp', person_id, provider_id from provider where person_id in "
+        "(select person_id from users where uuid in (%s)) order by retired desc, provider_id desc;"
         "select 'm', ifnull(max(user_id), 0) from users;"
         % (_in(user_uuids), _in(provider_uuids), _in(_valid_uuids(r.site_person_uuid for r in rows)),
            _in(sorted(names)), _q(acting), _in(_valid_uuids(r.central_user_uuid for r in rows)), _in(reuse)))
@@ -122,6 +122,7 @@ def _fetch(groups: List[Group], settings: Settings, db: Mysql) -> _Facts:
         names=by_name,
         acting_found=bool(acting) and bool(tagged(out, 'a')),
         logins=logins,
+        # the last row per person wins: its non-retired provider with the lowest id, as reuse_account_sql picks
         person_provider={int(p): int(i) for p, i in tagged(out, 'rp')},
         max_user_id=int(tagged(out, 'm')[0][0]))
 

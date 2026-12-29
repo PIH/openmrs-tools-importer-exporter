@@ -309,7 +309,7 @@ class Case1Test(IntegrationBase):
                             ('person', S.patient_uuid), ('visit', S.visit_uuid), ('visit', S.visit2_uuid),
                             ('orders', S.order_uuid), ('medication_dispense', S.dispense_uuid),
                             ('users', S.wilner_uuid), ('encounter_provider', fake_site.uid('ep-1')),
-                            ('encounter_provider', S.other_ep_uuid)]:
+                            ('encounter_provider', S.other_ep_uuid), ('person_address', S.address_uuid)]:
             self.assertEqual(creator(table, uuid), new_id, (table, uuid))
         self.assertEqual(int(self.one("select creator from patient where patient_id = 5;")), new_id)
         self.assertEqual(creator('obs', S.obs2_uuid), 4)                     # Wilner's
@@ -317,6 +317,7 @@ class Case1Test(IntegrationBase):
         self.assertEqual(self.one("select voided_by from obs where uuid = '%s';" % S.obs3_uuid), '3')
         self.assertEqual(creator('concept', S.concept_uuid), 3)
         self.assertEqual(creator('encounter', S.other_site_enc_uuid), 3)
+        self.assertEqual(creator('person_address', S.late_address_uuid), 3)
         ep = dict(self.db.run("select uuid, concat(provider_id, '/', creator) from encounter_provider;"))
         self.assertEqual(ep[fake_site.uid('ep-1')], '%d/%d' % (new_prov, new_id))
         self.assertEqual(ep[S.late_ep_uuid], '1/3')
@@ -345,8 +346,9 @@ class Case1Test(IntegrationBase):
                     "(3, 'authentication.totp.secret', 'abc'), (3, 'allowedVisitLocations', 'Test Clinic');")
         self.db.run(self.create() + self.moves() + actions.retire_and_wipe_sql(3, 'admin', actions.REACTIVATED_REASON))
         self.assertEqual(self.db.run("select retired, retired_by, retire_reason, password, salt, secret_question, "
-                                     "secret_answer, date_retired is not null from users where user_id = 3;"),
-                         [['1', '1', actions.REACTIVATED_REASON, None, None, None, None, '1']])
+                                     "secret_answer, date_retired is not null, changed_by, date_changed is not null "
+                                     "from users where user_id = 3;"),
+                         [['1', '1', actions.REACTIVATED_REASON, None, None, None, None, '1', '1', '1']])
         props = sorted(p for (p,) in self.db.run("select property from user_property where user_id = 3;"))
         self.assertEqual(props, ['allowedVisitLocations', 'defaultLocale', 'lastLoginTimestamp'])
 
@@ -361,6 +363,27 @@ class Case1Test(IntegrationBase):
         self.assertEqual(self.one("select creator from encounter where uuid = '%s';" % S.enc1_uuid), '4')
         self.assertEqual(self.one("select orderer from orders where uuid = '%s';" % S.order_uuid), prov[0][0])
         self.assertEqual(self.one("select count(*) from users where uuid = '%s';" % S.site_user_uuid), '0')
+
+    def test_reuse_missing_account_fails_and_changes_nothing(self):
+        before = self.db.run("select count(*) from provider; select count(*) from encounter where creator = 3;")
+        with self.assertRaises(db.MysqlError) as cm:
+            self.db.run(actions.reuse_account_sql(self.row, fake_site.uid('no-such-account'), self.cange, 'admin',
+                                                  self.export_provider) + self.moves())
+        self.assertIn('1242', cm.exception.message)
+        self.assertEqual(self.db.run("select count(*) from provider; select count(*) from encounter where creator = 3;"),
+                         before)
+
+    def test_moves_use_the_uuid_key(self):
+        obs = [e for e in self.entries if e.table == 'obs' and e.column == 'creator']
+        update = actions.export_moves_sql(self.key, self.schema, 3, 1, obs).split(';\n')[0]
+        out = self.db.run('set @new_user = 1;' + actions.load_entries_sql(obs, self.key) + 'EXPLAIN ' + update + ';')
+        plan = {r[2]: r[3] for r in out if len(r) > 3}
+        self.assertIn(plan['t'], ('eq_ref', 'const', 'ref'), plan)
+
+    def test_entry_table_follows_users_uuid_collation(self):
+        self.db.run("alter table users modify uuid char(38) character set utf8 collate utf8_bin not null;")
+        ddl = self.db.run(actions.load_entries_sql([], self.key) + 'show create table fix_entry;')[0][1]
+        self.assertIn('utf8_bin', ddl)
 
     def test_reuse_existing_provider(self):
         S = fake_site.FakeSite

@@ -62,7 +62,9 @@ class FakeSite:
     late_ep_uuid = uid('enc-prov-late')
     other_ep_uuid = uid('enc-prov-other')     # on enc-1, another provider, entered by the site user
     other_provider_uuid = uid('other-prov')
-    other_site_enc_uuid = uid('enc-other-site')  # made by another site's user mapped to Central rjeanty
+    other_site_enc_uuid = uid('enc-other-site')
+    address_uuid = uid('address-1')            # the site's address (no uuid in the export)
+    late_address_uuid = uid('address-late')    # added on Central after the merge, same person  # made by another site's user mapped to Central rjeanty
     site_name_uuid = uid('site-rosaline-name')
     site_phone_uuid = uid('site-rosaline-phone')
     phone_type_uuid = uid('phone-type')
@@ -111,7 +113,8 @@ def build(tmp: Path) -> FakeSite:
     _write(exp / 'p1_patient.json', {
         'patient': {'uuid': S.patient_uuid, **_audit(S.site_user_uuid),
                     'person': {'uuid': S.patient_uuid, **_audit(S.site_user_uuid), 'names': [
-                        {'uuid': uid('name-1'), **_audit(S.site_user_uuid)}]}},
+                        {'uuid': uid('name-1'), **_audit(S.site_user_uuid)}],
+                        'addresses': [{'cityVillage': 'Lascahobas', **_audit(S.site_user_uuid)}]}},
         'visits': [{'uuid': S.visit_uuid, **_audit(S.site_user_uuid)},
                    {'uuid': S.visit2_uuid, **_audit(S.site_user_uuid, EXPORT_JULY)}],
         'encounters': [
@@ -172,6 +175,8 @@ insert into encounter_role (encounter_role_id, name, creator, date_created, uuid
 insert into concept (concept_id, short_name, creator, date_created, uuid)
   values (1, 'Made by Central', 3, '2020-06-01 00:00:00', '%(concept)s');
 insert into patient (patient_id, creator, date_created) values (5, 3, '%(t)s');
+insert into person_address (person_id, city_village, creator, date_created, uuid) values
+  (5, 'Lascahobas', 3, '%(t)s', '%(address)s'), (5, 'Mirebalais', 3, '%(later)s', '%(late_address)s');
 insert into visit (visit_id, patient_id, date_started, creator, date_created, uuid)
   values (1, 5, '%(t)s', 3, '%(t)s', '%(visit)s');
 insert into visit (visit_id, patient_id, date_started, creator, date_created, uuid)
@@ -208,7 +213,7 @@ set foreign_key_checks = 1;
         n_central=uid('n-central'), n_patient=uid('name-1'), u_admin=uid('u-admin'), u_int=uid('u-int'),
         r1=uid('role-1'), r2=S.provider_user_role_uuid, pr=S.provider_role_uuid, ep1=uid('ep-1'),
         other_prov=S.other_provider_uuid, phone_type=S.phone_type_uuid, enc_other_site=S.other_site_enc_uuid,
-        ep_other=S.other_ep_uuid)
+        ep_other=S.other_ep_uuid, address=S.address_uuid, late_address=S.late_address_uuid)
     return FakeSite(tmp / 'settings.ini', tmp / 'cange.csv', exp, seed)
 
 
