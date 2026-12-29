@@ -20,7 +20,7 @@ ID_COLUMNS = ['reuse_account_uuid', 'central_user_uuid', 'central_provider_uuid'
               'site_user_uuid', 'site_person_uuid', 'site_provider_uuid']
 REQUIRED_IDS = {'central_user_uuid', 'central_provider_uuid', 'site_user_uuid',
                 'site_person_uuid', 'site_provider_uuid'}  # needed on every case 1 and 2 row
-SITE_KEYS = {'csv', 'exports', 'merge_time', 'facility', 'retired_log', 'user_mappings'}
+SITE_KEYS = {'csv', 'exports', 'merge_time', 'facility', 'retired_log', 'user_mappings', 'provider_mappings'}
 REQUIRED_SITE_KEYS = ['csv', 'exports', 'merge_time', 'facility']
 
 
@@ -32,7 +32,8 @@ class Site:
     merge_time: datetime  # UTC, aware
     facility: str
     retired_log: Optional[Path]
-    user_mappings: Optional[Path] = None  # the merge's user_mappings.csv (migration step 08)
+    user_mappings: Optional[Path] = None      # the merge's user_mappings.csv (migration step 08)
+    provider_mappings: Optional[Path] = None  # the merge's provider_mappings.csv (migration step 08)
 
 
 @dataclass
@@ -92,6 +93,7 @@ def load_settings(path: Path) -> Settings:
         merge_time = datetime.strptime(sec['merge_time'].strip(), '%Y-%m-%dT%H:%MZ').replace(tzinfo=timezone.utc)
         retired = sec.get('retired_log', '').strip()
         mappings = sec.get('user_mappings', '').strip()
+        provider_mappings = sec.get('provider_mappings', '').strip()
         sites.append(Site(
             name=name.strip().lower(),
             csv=base / sec['csv'].strip(),
@@ -99,7 +101,8 @@ def load_settings(path: Path) -> Settings:
             merge_time=merge_time,
             facility=sec['facility'].strip(),
             retired_log=base / retired if retired else None,
-            user_mappings=base / mappings if mappings else None))
+            user_mappings=base / mappings if mappings else None,
+            provider_mappings=base / provider_mappings if provider_mappings else None))
     sites.sort(key=lambda s: s.merge_time)
     return Settings({s.name: s for s in sites}, server_timezone, acting_user)
 

@@ -129,31 +129,38 @@ def account_schema():
 
 
 MERGE = '2026-10-22 17:47:00'
+EXCL = GRP + ':exclude'
 
 
 class SinceMergeTest(unittest.TestCase):
     def test_since_merge_skips_account_tables(self):
-        sql = actions.since_merge_moves_sql(GRP, account_schema(), 3, 7, MERGE)
+        sql = actions.since_merge_moves_sql(GRP, account_schema(), 3, 7, MERGE, EXCL)
         for table in ('users', 'provider', 'user_role', 'user_property'):
             self.assertNotIn(' %s ' % table, sql.replace("'", ' '), table)
-        self.assertIn("UPDATE encounter SET creator = @new_user WHERE creator = 3 AND date_created > '%s' "
+        self.assertIn("UPDATE encounter t SET t.creator = @new_user WHERE t.creator = 3 AND t.date_created > '%s' "
+                      "AND @new_user IS NOT NULL AND NOT EXISTS (SELECT 1 FROM fix_entry e WHERE e.grp = '%s' "
+                      "AND e.tbl = 'encounter' AND e.col = 'creator' AND e.k1 = t.uuid AND (e.dt IS NULL OR "
+                      "ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.dt)) <= 1));" % (MERGE, EXCL), sql)
+        # obs voided_by is never in an export: no exclusion clause
+        self.assertIn("UPDATE obs t SET t.voided_by = @new_user WHERE t.voided_by = 3 AND t.date_voided > '%s' "
                       "AND @new_user IS NOT NULL;" % MERGE, sql)
-        self.assertIn("UPDATE obs SET voided_by = @new_user WHERE voided_by = 3 AND date_voided > '%s'" % MERGE, sql)
         self.assertIn("SELECT 'COUNT', '%s', 'encounter', 'creator', 'since-merge', ROW_COUNT();" % GRP, sql)
         self.assertEqual(sql.count('UPDATE '), sql.count("'since-merge'"))
 
     def test_since_merge_reports_columns_without_date(self):
         s = account_schema()
         del s.date_pairs[('obs', 'changed_by')]
-        sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE)
+        sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE, EXCL)
         self.assertNotIn('UPDATE obs SET changed_by', sql)
         self.assertIn("SELECT 'NODATE', '%s', 'obs', 'changed_by', COUNT(*) FROM obs WHERE changed_by = 3;" % GRP,
                       sql)
         self.assertIn("SELECT 'NODATE', '%s', 'notification', 'user_id', COUNT(*) FROM notification "
                       "WHERE user_id = 3;" % GRP, sql)
         # provider columns: moved on tables with date_created, reported on the others
-        self.assertIn("UPDATE encounter_provider SET provider_id = @new_provider WHERE provider_id = 7 AND "
-                      "date_created > '%s' AND @new_provider IS NOT NULL;" % MERGE, sql)
+        ep = [l for l in sql.split('\n') if l.startswith('UPDATE encounter_provider t SET t.provider_id')][0]
+        self.assertIn("WHERE t.provider_id = 7 AND t.date_created > '%s' AND @new_provider IS NOT NULL" % MERGE, ep)
+        self.assertIn("e.k1 = (SELECT uuid FROM encounter WHERE encounter_id = t.encounter_id) AND e.k3 = (SELECT "
+                      "uuid FROM encounter_role WHERE encounter_role_id = t.encounter_role_id)", ep)
         self.assertNotIn('UPDATE orders', sql)
         self.assertIn("SELECT 'NODATE', '%s', 'orders', 'orderer', COUNT(*) FROM orders WHERE orderer = 7;" % GRP,
                       sql)
@@ -163,23 +170,38 @@ class SinceMergeTest(unittest.TestCase):
         s.provider_columns += [('provider_attribute', 'provider_id'),
                                ('appointmentscheduling_appointment_block', 'provider_id')]
         s.has_date_created |= {'provider_attribute', 'appointmentscheduling_appointment_block'}
-        sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE)
+        sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE, EXCL)
         self.assertNotIn('UPDATE provider_attribute', sql)
         self.assertNotIn('UPDATE appointmentscheduling_appointment_block', sql)
         self.assertIn("SELECT 'SKIP', '%s', 'provider_attribute', 'provider_id', COUNT(*) FROM provider_attribute "
                       "WHERE provider_id = 7 AND date_created > '%s';" % (GRP, MERGE), sql)
-        self.assertIn('UPDATE encounter_provider SET provider_id = @new_provider', sql)
+        self.assertIn('UPDATE encounter_provider t SET t.provider_id = @new_provider', sql)
 
     def test_since_merge_reports_unkeyed_audit_columns(self):
         s = account_schema()
         s.unkeyed_audit_columns = [('mod_thing', 'creator'), ('mod_thing', 'changed_by')]
         s.has_date_created.add('mod_thing')
-        sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE)
+        sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE, EXCL)
         self.assertNotIn('UPDATE mod_thing', sql)
         self.assertIn("SELECT 'NOFK', '%s', 'mod_thing', 'creator', COUNT(*) FROM mod_thing WHERE creator = 3 "
                       "AND date_created > '%s';" % (GRP, MERGE), sql)
         self.assertIn("SELECT 'NOFK', '%s', 'mod_thing', 'changed_by', COUNT(*) FROM mod_thing "
                       "WHERE changed_by = 3;" % GRP, sql)
+
+    def test_since_merge_exclusion_keys(self):
+        sql = actions.since_merge_moves_sql(GRP, account_schema(), 3, 7, MERGE, EXCL)
+        line = lambda start: [l for l in sql.split('\n') if l.startswith(start)][0]
+        self.assertIn("e.k1 = (SELECT uuid FROM person WHERE person_id = t.patient_id)",
+                      line('UPDATE patient t SET t.creator'))
+        pa = line('UPDATE person_address t SET t.changed_by')
+        self.assertIn("e.k1 = (SELECT uuid FROM person WHERE person_id = t.person_id) AND "
+                      "ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.k2)) <= 1", pa)
+        self.assertIn('t.date_changed, e.dt', pa)
+        self.assertNotIn('NOT EXISTS', line('UPDATE concept t SET t.creator'))   # concepts are not exported
+
+    def test_exclude_key_fits_fix_entry(self):
+        self.assertEqual(actions.exclude_key(GRP), EXCL)
+        self.assertIn('grp VARCHAR(64)', actions.load_entries_sql([], EXCL))
 
 
 class SwapTest(unittest.TestCase):

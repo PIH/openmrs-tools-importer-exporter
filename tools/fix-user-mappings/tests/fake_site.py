@@ -80,6 +80,11 @@ class FakeSite:
     late_enc_uuid = uid('enc-late')           # created by X after the merge
     late_enc_ep_uuid = uid('enc-late-prov')
     late_obs_uuid = uid('obs-late')
+    # a later site, SSPE (add_sspe): another person mapped onto Central rjeanty, no CSV row
+    sspe_user_uuid = uid('sspe-other')
+    sspe_provider_uuid = uid('sspe-other-prov')
+    sspe_enc_uuid = uid('enc-sspe')
+    sspe_ep_uuid = uid('enc-sspe-prov')
 
 
 def _ref(u):
@@ -225,7 +230,7 @@ set foreign_key_checks = 1;
 
 def add_hsn(site: FakeSite, same_person: bool = True):
     """Add a second site, HSN: the same person (same_person_as cange), case 2, its own site ids and export, and
-    its user_mappings file (the HSN site user onto Central rjeanty)."""
+    its user and provider mapping files (the HSN site user / provider onto Central rjeanty)."""
     S = FakeSite
     tmp = site.settings_path.parent
     _write(site.export_dir.parent / 'export-hsn' / 'mapped_to_existing' / (S.hsn_user_uuid + '_user.json'),
@@ -236,9 +241,11 @@ def add_hsn(site: FakeSite, same_person: bool = True):
         'rjeanty,2,,,%s,%s,%s,%s,%s,%s\n' % ('cange' if same_person else '', S.central_user_uuid, S.central_provider_uuid, S.hsn_user_uuid,
                                                  S.hsn_person_uuid, S.hsn_provider_uuid))
     (tmp / 'hsn_user_mappings.csv').write_text('%s rjeanty,%s\n' % (S.hsn_user_uuid, S.central_user_uuid))
+    (tmp / 'hsn_provider_mappings.csv').write_text('%s rjeanty,%s\n' % (S.hsn_provider_uuid,
+                                                                       S.central_provider_uuid))
     with open(site.settings_path, 'a') as f:
         f.write('\n[hsn]\ncsv = hsn.csv\nexports = export-hsn\nmerge_time = 2026-12-10T02:18Z\nfacility = Test Clinic\n'
-                'user_mappings = hsn_user_mappings.csv\n')
+                'user_mappings = hsn_user_mappings.csv\nprovider_mappings = hsn_provider_mappings.csv\n')
 
 
 CENTRAL_ENC_T = '2025-05-01 08:00:00'   # before the merge: the real Central rjeanty's own work
@@ -270,3 +277,39 @@ insert into obs (person_id, concept_id, encounter_id, obs_datetime, creator, dat
 """ % dict(r3=S.clerk_role_uuid, hash=SITE_PASSWORD_HASH, salt=SITE_PASSWORD_SALT, locs=X_LOCATIONS,
            central_t=CENTRAL_ENC_T, later=LATER, central_enc=S.central_enc_uuid, late_enc=S.late_enc_uuid,
            late_enc_ep=S.late_enc_ep_uuid, late_obs=S.late_obs_uuid)
+
+
+SSPE_EXPORT_T = '2026-12-01T15:00:00.000+0000'   # 10:00 local: after the Cange merge, before SSPE's
+SSPE_LOCAL_T = '2026-12-01 10:00:00'
+
+
+def add_sspe(site: FakeSite):
+    """Add a later site, SSPE (merged 2026-12-21), with no CSV rows: its import mapped another person's user and
+    provider onto Central rjeanty, so the target has an SSPE encounter (and encounter provider) dated after the
+    Cange merge under X / P. Returns the seed SQL for those target rows."""
+    S = FakeSite
+    tmp = site.settings_path.parent
+    exp = tmp / 'export-sspe'
+    _write(exp / 's1_patient.json', {
+        'patient': {'uuid': S.patient_uuid, **_audit(S.wilner_uuid)},
+        'encounters': [{'uuid': S.sspe_enc_uuid, **_audit(S.sspe_user_uuid, SSPE_EXPORT_T),
+                        'encounterProviders': [{'provider': _ref(S.sspe_provider_uuid),
+                                                'encounterRole': _ref(S.role_uuid),
+                                                **_audit(S.sspe_user_uuid, SSPE_EXPORT_T)}],
+                        'obs': []}]})
+    (tmp / 'sspe.csv').write_text(
+        'username,case,new_username,reuse_account_uuid,same_person_as,central_user_uuid,central_provider_uuid,'
+        'site_user_uuid,site_person_uuid,site_provider_uuid\n')
+    (tmp / 'sspe_user_mappings.csv').write_text('%s rjeanty,%s\n' % (S.sspe_user_uuid, S.central_user_uuid))
+    (tmp / 'sspe_provider_mappings.csv').write_text('%s rjeanty,%s\n' % (S.sspe_provider_uuid,
+                                                                        S.central_provider_uuid))
+    with open(site.settings_path, 'a') as f:
+        f.write('\n[sspe]\ncsv = sspe.csv\nexports = export-sspe\nmerge_time = 2026-12-21T23:54Z\n'
+                'facility = Other Clinic\nuser_mappings = sspe_user_mappings.csv\n'
+                'provider_mappings = sspe_provider_mappings.csv\n')
+    return """
+insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, date_created, uuid)
+  values (7, 5, 1, '%(t)s', 3, '%(t)s', '%(enc)s');
+insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, date_created, uuid)
+  values (7, 1, 1, 3, '%(t)s', '%(ep)s');
+""" % dict(t=SSPE_LOCAL_T, enc=S.sspe_enc_uuid, ep=S.sspe_ep_uuid)

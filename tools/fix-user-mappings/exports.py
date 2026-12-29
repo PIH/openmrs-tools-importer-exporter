@@ -96,6 +96,26 @@ EXPORT_LAYOUT: Dict[str, Dict[str, Any]] = {
 }
 
 
+def layout_columns() -> Set[Tuple[str, str]]:
+    """Every (table, column) an export can name a user or provider in (EXPORT_LAYOUT's user and provider
+    columns)."""
+    found: Set[Tuple[str, str]] = set()
+    seen: Set[int] = set()
+
+    def walk(node):
+        if id(node) in seen:
+            return
+        seen.add(id(node))
+        if node['table']:
+            found.update((node['table'], c[0]) for c in node['users'] + node['providers'])
+        for child in node['children'].values():
+            walk(child)
+
+    for root in EXPORT_LAYOUT.values():
+        walk(root)
+    return found
+
+
 def _uuid_of(value) -> Optional[str]:
     """The uuid in a REST reference ({'uuid': ...}) or a plain uuid string."""
     if isinstance(value, dict):

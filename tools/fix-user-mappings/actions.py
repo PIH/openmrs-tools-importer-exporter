@@ -11,8 +11,8 @@ from typing import Iterable, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from db import Schema
-from exports import Entry
-from inputs import Row, Site
+from exports import Entry, collect_entries, layout_columns
+from inputs import Row, Settings, Site, load_mapping_file
 from passwords import openmrs_hash
 
 BATCH = 500
@@ -33,6 +33,7 @@ PROVIDER_OWNERSHIP_TABLES = {'provider', 'provider_attribute', 'appointmentsched
                              'appointmentscheduling_provider_schedule', 'room_provider_map'}
 # Login state wiped from X by the swap, besides the second factor
 X_WIPED_PROPERTIES = ('forcePassword', 'loginAttempts', 'lockoutTimestamp')
+EXCLUDE_SUFFIX = ':exclude'  # fix_entry group of the records later sites imported under X / P
 
 # Entry keys of these tables start with a kind tag ('person' / 'encounter') that fix_entry leaves out
 _TAGGED_KEYS = {'patient', 'person_address', 'encounter_provider'}
@@ -87,7 +88,7 @@ def load_entries_sql(entries: List[Entry], group_key: str) -> str:
     sql = ("SET @fix_charset = (SELECT CONCAT(' CHARACTER SET ', character_set_name, ' COLLATE ', collation_name) "
            "FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = 'users' "
            "AND column_name = 'uuid');\n"
-           "SET @fix_ddl = CONCAT('CREATE TEMPORARY TABLE IF NOT EXISTS fix_entry (grp VARCHAR(40), tbl VARCHAR(64), "
+           "SET @fix_ddl = CONCAT('CREATE TEMPORARY TABLE IF NOT EXISTS fix_entry (grp VARCHAR(64), tbl VARCHAR(64), "
            "k1 CHAR(38), k2 CHAR(38), k3 VARCHAR(38), col VARCHAR(64), site_value CHAR(38), dt DATETIME, "
            "KEY(grp, tbl, col, k1))', IFNULL(@fix_charset, ''));\n"
            "PREPARE fix_ddl FROM @fix_ddl;\nEXECUTE fix_ddl;\nDEALLOCATE PREPARE fix_ddl;\n")
@@ -270,12 +271,63 @@ def merge_local(merge_time_utc: datetime, tz: ZoneInfo) -> str:
     return merge_time_utc.astimezone(tz).strftime('%Y-%m-%d %H:%M:%S')
 
 
-def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, merge_at: str) -> str:
-    """Case 2: move to @new_user / @new_provider everything X / P did after the merge (merge_at: server-local
-    'YYYY-MM-DD HH:MM:SS', see merge_local).
+def exclude_key(group_key: str) -> str:
+    """The fix_entry group holding the entries of later_site_entries for a group."""
+    return group_key + EXCLUDE_SUFFIX
+
+
+def later_site_entries(settings: Settings, site: str, central_user_uuid: str,
+                       central_provider_uuid: str) -> List[Entry]:
+    """Export entries of the sites merged after `site` whose user / provider was mapped onto X / P: the records
+    those imports brought in under X / P (load them with load_entries_sql under exclude_key(group_key)).
+
+    Reads each later site's user_mappings, provider_mappings and exports (checks.later_site_problems makes
+    sure they are configured); ValueError if one is not.
+    """
+    out: List[Entry] = []
+    for later in settings.sites.values():
+        if later.merge_time <= settings.sites[site].merge_time:
+            continue
+        if later.user_mappings is None or later.provider_mappings is None:
+            raise ValueError('%s: user_mappings and provider_mappings are needed' % later.name)
+        users = {src for src, tgt in load_mapping_file(later.user_mappings) if tgt == central_user_uuid.lower()}
+        providers = {src for src, tgt in load_mapping_file(later.provider_mappings)
+                     if tgt == central_provider_uuid.lower()}
+        if users or providers:
+            out += collect_entries(later.exports, users, providers, settings.server_timezone)
+    return out
+
+
+def _not_imported(exclude: str, table: str, column: str, date_col: Optional[str]) -> str:
+    """' AND NOT EXISTS (...)': the row's column is not one a later site's import set (fix_entry group
+    `exclude`), matched as export_moves_sql matches: by uuid, by person uuid (patient; person_address with its
+    date_created), by encounter uuid and role (encounter_provider), and the paired date (within a second; an
+    entry without a date matches any). Uses fix_entry's (grp, tbl, col, k1) key."""
+    if table == 'patient':
+        key = 'e.k1 = (SELECT uuid FROM person WHERE person_id = t.patient_id)'
+    elif table == 'person_address':
+        key = ('e.k1 = (SELECT uuid FROM person WHERE person_id = t.person_id) '
+               'AND ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.k2)) <= %d' % TOLERANCE_S)
+    elif table == 'encounter_provider':
+        key = ('e.k1 = (SELECT uuid FROM encounter WHERE encounter_id = t.encounter_id) '
+               'AND e.k3 = (SELECT uuid FROM encounter_role WHERE encounter_role_id = t.encounter_role_id)')
+    else:
+        key = 'e.k1 = t.uuid'
+    if date_col:
+        key += ' AND (e.dt IS NULL OR ABS(TIMESTAMPDIFF(SECOND, t.%s, e.dt)) <= %d)' % (date_col, TOLERANCE_S)
+    return (' AND NOT EXISTS (SELECT 1 FROM fix_entry e WHERE e.grp = %s AND e.tbl = %s AND e.col = %s AND %s)'
+            % (_s(exclude), _s(table), _s(column), key))
+
+
+def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, merge_at: str,
+                          exclude: str) -> str:
+    """Case 2: move to @new_user / @new_provider everything X / P did on ZL Central after the merge (merge_at:
+    server-local 'YYYY-MM-DD HH:MM:SS', see merge_local).
 
     A user column (not on an account table) moves where it is x_id and its paired date is after the merge; a
-    provider column moves where it is p_id and the row's date_created is after the merge. Run after
+    provider column moves where it is p_id and the row's date_created is after the merge. Rows a later site's
+    import brought in under X / P (the fix_entry group `exclude`, from later_site_entries) stay; the check is
+    added only for (table, column) pairs an export can hold (exports.layout_columns). Run after
     export_moves_sql, so it only counts what those left. Not moved, only reported with a
     (tag, '<group>', '<table>', '<column>', COUNT(*)) line:
     'NODATE' a column without such a date; 'SKIP' a provider column on a PROVIDER_OWNERSHIP_TABLES table
@@ -288,6 +340,15 @@ def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, 
     report = lambda tag, table, column, where: ("SELECT '%s', %s, %s, %s, COUNT(*) FROM %s WHERE %s;\n"
                                                 % (tag, q(group_key), q(table), q(column), table, where))
     after = lambda date_col: ' AND %s > %s' % (date_col, q(merge_at))
+    exported = layout_columns()
+
+    def move(table, column, new, old, date_col, match_date):
+        sql = ('UPDATE %s t SET t.%s = %s WHERE t.%s = %d AND t.%s > %s AND %s IS NOT NULL'
+               % (table, column, new, column, old, date_col, q(merge_at), new))
+        if (table, column) in exported:
+            sql += _not_imported(exclude, table, column, date_col if match_date else None)
+        return sql + ';\n' + _count(group_key, table, column, 'since-merge')
+
     sql = ''
     for table, column in schema.user_columns:
         if table in ACCOUNT_TABLES:
@@ -296,8 +357,7 @@ def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, 
         if not date_col:
             sql += report('NODATE', table, column, '%s = %d' % (column, x_id))
             continue
-        sql += ('UPDATE %s SET %s = @new_user WHERE %s = %d%s AND @new_user IS NOT NULL;\n'
-                % (table, column, column, x_id, after(date_col))) + _count(group_key, table, column, 'since-merge')
+        sql += move(table, column, '@new_user', x_id, date_col, True)
     for table, column in schema.provider_columns:
         if table in ACCOUNT_TABLES:
             continue
@@ -307,9 +367,8 @@ def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, 
         elif not dated:
             sql += report('NODATE', table, column, '%s = %d' % (column, p_id))
         else:
-            sql += ('UPDATE %s SET %s = @new_provider WHERE %s = %d%s AND @new_provider IS NOT NULL;\n'
-                    % (table, column, column, p_id, after('date_created'))
-                    + _count(group_key, table, column, 'since-merge'))
+            # export moves match provider columns by record only, except encounter providers (also by date)
+            sql += move(table, column, '@new_provider', p_id, 'date_created', table == 'encounter_provider')
     for table, column in schema.unkeyed_audit_columns:
         dated = column == 'creator' and table in schema.has_date_created
         sql += report('NOFK', table, column, '%s = %d%s' % (column, x_id, after('date_created') if dated else ''))

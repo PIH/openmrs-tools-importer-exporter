@@ -148,14 +148,13 @@ class ChecksTest(IntegrationBase):
                                 self.site.site_provider_uuid, 'rjeanty-new')
         self.assertEqual(self.problems('hsn'), [])
 
-    def test_case2_central_also_mapped_from_later_site(self):
-        fake_site.add_hsn(self.site, same_person=False)
-        # (the HSN row's own problem, no login since the HSN merge, is not this test's)
-        self.assertEqual(self.problems('cange'), ['cange rjeanty: case 2 but the Central account was also mapped '
-                                                  'from later site hsn; mark manual'])
+    def test_case2_needs_later_site_inputs(self):
+        fake_site.add_hsn(self.site)
+        self.assertEqual(self.problems(), [])
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('user_mappings = hsn_user_mappings.csv\n', ''))
-        self.assertEqual(self.problems('cange'), ['cange rjeanty: case 2 needs user_mappings for later site hsn'])
+        ini.write_text(ini.read_text().replace('provider_mappings = hsn_provider_mappings.csv\n', ''))
+        self.assertEqual(self.problems(), ['cange rjeanty: case 2 needs user_mappings, provider_mappings and '
+                                           'exports for later site hsn'])
 
     def test_two_unlinked_groups_same_central_account(self):
         fake_site.add_hsn(self.site, same_person=False)
@@ -417,7 +416,9 @@ class Case2Test(CaseBase):
 
     def setUp(self):
         super().setUp()
-        self.db.run(fake_site.case2_seed_sql())
+        self.db.run(fake_site.case2_seed_sql() + fake_site.add_sspe(self.site))
+        self.st = inputs.load_settings(self.site.settings_path)
+        self.cange = self.st.sites['cange']
 
     def state(self, retired_before):
         if retired_before:
@@ -432,8 +433,16 @@ class Case2Test(CaseBase):
         return checks.load_state(groups, self.st, self.db)[0][self.key]
 
     def since(self):
-        return actions.since_merge_moves_sql(self.key, self.schema, 3, 1,
-                                             actions.merge_local(self.cange.merge_time, self.st.server_timezone))
+        S = fake_site.FakeSite
+        excluded = actions.later_site_entries(self.st, 'cange', S.central_user_uuid, S.central_provider_uuid)
+        # the SSPE encounter's creator, its encounter provider's creator and provider
+        self.assertEqual(sorted((e.table, e.column) for e in excluded),
+                         [('encounter', 'creator'), ('encounter_provider', 'creator'),
+                          ('encounter_provider', 'provider_id')])
+        return (actions.load_entries_sql(excluded, actions.exclude_key(self.key))
+                + actions.since_merge_moves_sql(self.key, self.schema, 3, 1,
+                                                actions.merge_local(self.cange.merge_time, self.st.server_timezone),
+                                                actions.exclude_key(self.key)))
 
     def apply(self, retired_before):
         s = self.state(retired_before)
@@ -489,6 +498,10 @@ class Case2Test(CaseBase):
         self.assertEqual(col('creator', 'encounter', S.other_site_enc_uuid), 3)
         self.assertEqual(col('creator', 'concept', S.concept_uuid), 3)
         self.assertEqual(col('creator', 'obs', S.obs2_uuid), 4)
+        # imported by later site SSPE under X / P (another person): stays
+        self.assertEqual(col('creator', 'encounter', S.sspe_enc_uuid), 3)
+        self.assertEqual(col('creator', 'encounter_provider', S.sspe_ep_uuid), 3)
+        self.assertEqual(col('provider_id', 'encounter_provider', S.sspe_ep_uuid), 1)
         c = self.full_counts(out)
         self.assertEqual(c[('encounter', 'creator', 'export')], 2)
         self.assertEqual(c[('encounter', 'creator', 'since-merge')], 1)   # enc-late only: no double counting

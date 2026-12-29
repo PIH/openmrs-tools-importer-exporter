@@ -159,5 +159,17 @@ class ExportsTest(unittest.TestCase):
         self.assertIn(Entry('relationship', (rel,), 'creator', SU, L), got)
 
 
+
+class LayoutColumnsTest(unittest.TestCase):
+    def test_layout_columns(self):
+        cols = exports.layout_columns()
+        for c in [('encounter', 'creator'), ('encounter', 'changed_by'), ('obs', 'creator'), ('patient', 'creator'),
+                  ('person_address', 'changed_by'), ('encounter_provider', 'provider_id'), ('orders', 'orderer'),
+                  ('medication_dispense', 'dispenser'), ('users', 'creator')]:
+            self.assertIn(c, cols)
+        self.assertNotIn(('obs', 'changed_by'), cols)
+        self.assertNotIn(('obs', 'voided_by'), cols)
+        self.assertNotIn(('concept', 'creator'), cols)
+
 if __name__ == '__main__':
     unittest.main()

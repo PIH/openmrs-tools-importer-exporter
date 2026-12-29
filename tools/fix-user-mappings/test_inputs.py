@@ -57,11 +57,13 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
             p.write_text('[cange]\ncsv = c.csv\nexports = c.json\nmerge_time = 2026-10-22T21:47Z\nfacility = F1\n'
-                         'user_mappings = maps/user_mappings.csv\n\n'
+                         'user_mappings = maps/user_mappings.csv\nprovider_mappings = maps/p.csv\n\n'
                          '[hsn]\ncsv = h.csv\nexports = h.json\nmerge_time = 2026-12-10T02:18Z\nfacility = F2\n')
             s = inputs.load_settings(p)
             self.assertEqual(s.sites['cange'].user_mappings, Path(d) / 'maps' / 'user_mappings.csv')
             self.assertIsNone(s.sites['hsn'].user_mappings)
+            self.assertEqual(s.sites['cange'].provider_mappings, Path(d) / 'maps' / 'p.csv')
+            self.assertIsNone(s.sites['hsn'].provider_mappings)
             m = Path(d) / 'm.csv'
             m.write_text('# comment\n\n%s rjeanty,%s\n%s,%s extra\nno comma\n' % (U[1], U[2].upper(), U[3], U[4]))
             self.assertEqual(inputs.load_mapping_file(m), [(U[1], U[2]), (U[3], U[4])])
