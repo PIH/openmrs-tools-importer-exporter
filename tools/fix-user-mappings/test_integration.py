@@ -1051,3 +1051,28 @@ class CliTest(IntegrationBase):
         line = [l for l in self.stdout.split('\n') if l.startswith('files:')][0]
         self.assertEqual(line.count('-entries.tsv'), 1)
         self.assertIn('group(s)', self.stdout)
+
+    def test_cli_failed_rewrite_keeps_pending_file(self):
+        from unittest import mock
+        with mock.patch('fix_user_mappings.os.replace', side_effect=OSError('disk full')):
+            self.assertEqual(self.run_cli(apply=True, confirm=self.database, include_case2=True), 4, self.stdout)
+        pw = self.files('new-passwords-')
+        self.assertEqual([p.name for p in pw if p.suffix == '.tmp'], [])
+        rows = self.read_csv([p for p in pw if p.suffix == '.csv'][0])
+        self.assertEqual({r['status'] for r in rows}, {'pending'})
+        self.assertTrue(rows[0]['temporary_password'])
+        self.assertIn('OSError', self.stdout)
+        self.assertNoSecrets(*[r['temporary_password'] for r in rows])
+
+    def test_cli_interrupt_outside_run_after_pending(self):
+        from unittest import mock
+        with mock.patch('fix_user_mappings.actions.parse_counts', side_effect=KeyboardInterrupt):
+            self.assertEqual(self.run_cli(apply=True, confirm=self.database, include_case2=True), 3, self.stdout)
+        self.assertNotIn('Traceback', self.stdout)
+        self.assertEqual({r['status'] for r in self.read_csv(self.files('new-passwords-')[0])}, {'pending'})
+
+    def test_cli_interrupt_before_pending_exits_130(self):
+        from unittest import mock
+        with mock.patch('fix_user_mappings.checks.db_problems', side_effect=KeyboardInterrupt):
+            self.assertEqual(self.run_cli(), 130, self.stdout)
+        self.assertNotIn('Traceback', self.stdout)

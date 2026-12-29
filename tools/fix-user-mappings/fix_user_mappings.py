@@ -46,28 +46,47 @@ class OutputExists(Exception):
     """An output file of this name exists already (files are never overwritten)."""
 
 
-def _open(path: Path, overwrite: bool = False):
-    flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if overwrite else os.O_EXCL)
+def _open(path: Path):
+    """Create a new file, mode 600; never follows or overwrites an existing name."""
     try:
-        fd = os.open(str(path), flags, 0o600)
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
         raise OutputExists(path.name)
     os.fchmod(fd, 0o600)
     return fd
 
 
-def _write(path: Path, text: str, overwrite: bool = False):
+def _write(path: Path, text: str):
     """Write a new file readable by its owner only."""
-    with os.fdopen(_open(path, overwrite), 'w', encoding='utf-8', newline='') as f:
+    with os.fdopen(_open(path), 'w', encoding='utf-8', newline='') as f:
         f.write(text)
 
 
-def _csv(path: Path, header: List[str], rows: List[list], overwrite: bool = False):
-    """A CSV with a BOM (utf-8-sig) so Excel reads accents right."""
-    with os.fdopen(_open(path, overwrite), 'w', encoding='utf-8-sig', newline='') as f:
-        w = csv.writer(f)
-        w.writerow(header)
-        w.writerows(rows)
+def _csv(path: Path, header: List[str], rows: List[list], replace: bool = False):
+    """A CSV with a BOM (utf-8-sig) so Excel reads accents right. replace: swap it in over an existing file
+    atomically (write '<name>.tmp', fsync, os.replace), so the old file stays whole if anything fails."""
+    target = path.with_name(path.name + '.tmp') if replace else path
+    try:
+        with os.fdopen(_open(target), 'w', encoding='utf-8-sig', newline='') as f:
+            w = csv.writer(f)
+            w.writerow(header)
+            w.writerows(rows)
+            f.flush()
+            os.fsync(f.fileno())
+        if replace:
+            os.replace(str(target), str(path))
+            dfd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+    except BaseException:
+        if replace:
+            try:
+                os.unlink(str(target))
+            except OSError:
+                pass
+        raise
 
 
 def _kind(table: str, column: str) -> Optional[str]:
@@ -183,17 +202,26 @@ def main(argv=None) -> int:
         ap.error('--verify is not built yet')
     out_dir = args.out or args.settings.resolve().parent
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    state: Dict[str, bool] = {}
     try:
-        return _run(ap, args, out_dir, stamp)
+        return _run(ap, args, out_dir, stamp, state)
+    except KeyboardInterrupt:
+        if state.get('pending'):
+            print('interrupted. The pending passwords file is kept (status pending, mode 600); '
+                  'check the database for which groups committed.')
+            return 3
+        print('interrupted.')
+        return 130
     except OutputExists as e:
-        print('output file %s exists already; nothing was changed by this message (wait a second or use --out)' % e)
+        print('output file %s exists already and is never overwritten; wait a second or use --out '
+              '(if this is an --apply run, check the database and the passwords file first)' % e)
         return 4
     except Exception as e:
         # the screen gets the redacted mysql message or the exception type; the traceback goes to a private file
         shown = e.message if isinstance(e, db.MysqlError) else type(e).__name__
         path = out_dir / ('fix-error-%s.txt' % stamp)
         try:
-            _write(path, traceback.format_exc(), overwrite=True)
+            _write(path, traceback.format_exc())
             where = ' See %s' % path.name
         except OSError:
             where = ''
@@ -201,7 +229,7 @@ def main(argv=None) -> int:
         return 4
 
 
-def _run(ap, args, out_dir: Path, stamp: str) -> int:
+def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     timings: Dict[str, float] = {}
 
     def phase(name, since):
@@ -231,8 +259,8 @@ def _run(ap, args, out_dir: Path, stamp: str) -> int:
             raise OutputExists(existing.name)
     written: List[str] = []
 
-    def write_csv(path, header, rows, overwrite=False):
-        _csv(path, header, rows, overwrite)
+    def write_csv(path, header, rows, replace=False):
+        _csv(path, header, rows, replace)
         if path.name not in written:
             written.append(path.name)
 
@@ -279,6 +307,7 @@ def _run(ap, args, out_dir: Path, stamp: str) -> int:
     if args.apply:
         # before the run: a password is never lost if the run or this program dies after a commit
         write_csv(pw_path, pw_header, [[u, p, 'pending'] for plan in plans for u, p in plan.passwords])
+        state['pending'] = True
     t = time.time()
     error = None
     interrupted = False
@@ -295,7 +324,7 @@ def _run(ap, args, out_dir: Path, stamp: str) -> int:
 
     if args.apply and not interrupted:
         write_csv(pw_path, pw_header, [[u, p, 'committed' if plan.key in set(done) else 'not committed']
-                                       for plan in plans for u, p in plan.passwords], overwrite=True)
+                                       for plan in plans for u, p in plan.passwords], replace=True)
         write_csv(name('changes'), PLAN_COLUMNS, plan_lines(finished, counts))
     write_text(out_dir / entries_name, ''.join(
         '%s\t%s\t%s\t%s\t%s\t%s\n' % (grp, e.table, '|'.join(e.key), e.column, e.site_value, e.date)
