@@ -1,0 +1,139 @@
+"""Tests for exports.py: which export-file columns held a given site user or provider."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import exports
+from exports import Entry
+
+
+def uid(name):
+    """A made-up uuid-shaped id from a short name."""
+    digits = ''.join('%02x' % ord(c) for c in name)[:32].ljust(32, '0')
+    return '-'.join([digits[:8], digits[8:12], digits[12:16], digits[16:20], digits[20:32]])
+
+
+SU = uid('site-user-1')
+OTHER = uid('other-user')
+SP = uid('site-prov-1')
+PERSON = uid('person-1')
+OFFSET = -5
+T = '2026-03-01T15:00:00.000+0000'   # 10:00 local
+L = '2026-03-01 10:00:00'
+
+
+def ref(u):
+    return {'uuid': u}
+
+
+def audit(creator=SU, changed_by=None, date=T, changed=None):
+    rec = {'creator': ref(creator), 'dateCreated': date}
+    if changed_by:
+        rec['changedBy'] = ref(changed_by)
+        rec['dateChanged'] = changed or date
+    return rec
+
+
+class ExportsTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, name, data, sub=''):
+        d = self.dir / sub if sub else self.dir
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(json.dumps(data))
+
+    def collect(self, users=(SU,), providers=(SP,)):
+        return exports.collect_entries([self.dir], set(users), set(providers), OFFSET)
+
+    def test_to_server_local(self):
+        self.assertEqual(exports.to_server_local('2026-03-01T15:00:00.000+0000', -5), L)
+        self.assertEqual(exports.to_server_local('2026-03-01T10:00:00.000-0500', -5), L)
+        self.assertEqual(exports.to_server_local('2026-03-01T10:00:00.000-05:00', -5), L)
+        self.assertEqual(exports.to_server_local('2026-03-01T15:00:00Z', -5), L)
+        self.assertEqual(exports.to_server_local('2026-03-01', -5), '2026-03-01 00:00:00')
+
+    def test_encounter_and_obs(self):
+        enc, grp, m1, m2 = uid('enc'), uid('grp'), uid('m1'), uid('m2')
+        self.write('p_patient.json', {'patient': {'uuid': PERSON, 'person': {'uuid': PERSON}},
+            'encounters': [{'uuid': enc, **audit(), 'obs': [
+                {'uuid': grp, **audit(), 'groupMembers': [
+                    {'uuid': m1, **audit(), 'groupMembers': []},
+                    {'uuid': m2, **audit(OTHER), 'groupMembers': []}]}]}]})
+        got = self.collect()
+        self.assertIn(Entry('encounter', (enc,), 'creator', SU, L), got)
+        self.assertIn(Entry('obs', (grp,), 'creator', SU, L), got)
+        self.assertIn(Entry('obs', (m1,), 'creator', SU, L), got)
+        self.assertEqual(len(got), 3)
+
+    def test_encounter_provider_and_orders(self):
+        enc, role, ord_, disp = uid('enc'), uid('role'), uid('ord'), uid('disp')
+        self.write('p_patient.json', {'patient': {'uuid': PERSON, 'person': {'uuid': PERSON}},
+            'encounters': [{'uuid': enc, **audit(OTHER), 'encounterProviders': [
+                {'provider': ref(SP), 'encounterRole': ref(role), **audit(OTHER)}]}],
+            'drugOrders': [{'uuid': ord_, 'orderer': ref(SP), **audit(OTHER)}],
+            'medicationDispenses': [{'uuid': disp, 'dispenser': ref(SP), **audit(OTHER)}]})
+        got = self.collect()
+        self.assertEqual(sorted(got, key=lambda e: e.table), [
+            Entry('encounter_provider', ('encounter', enc, SP, role), 'provider_id', SP, None),
+            Entry('medication_dispense', (disp,), 'dispenser', SP, None),
+            Entry('orders', (ord_,), 'orderer', SP, None)])
+
+    def test_address_keyed_by_person_and_date(self):
+        self.write('p_patient.json', {'patient': {'uuid': PERSON, 'person': {
+            'uuid': PERSON, 'addresses': [{**audit()}]}}})
+        self.assertEqual(self.collect(), [
+            Entry('person_address', ('person', PERSON, L), 'creator', SU, L)])
+
+    def test_changed_by_only_when_site_user(self):
+        enc = uid('enc')
+        self.write('p_patient.json', {'patient': {'uuid': PERSON, 'person': {'uuid': PERSON}},
+            'visits': [{'uuid': enc, **audit(SU, OTHER, T, '2026-03-02T15:00:00.000+0000')}]})
+        self.assertEqual(self.collect(), [Entry('visit', (enc,), 'creator', SU, L)])
+        got = self.collect(users=(OTHER,))
+        self.assertEqual(got, [Entry('visit', (enc,), 'changed_by', OTHER, '2026-03-02 10:00:00')])
+
+    def test_mapped_to_existing_skipped(self):
+        self.write(SU + '_user.json', {'uuid': SU, **audit()}, 'mapped_to_existing')
+        self.write('p_patient.json', {'patient': {'uuid': PERSON, 'person': {'uuid': PERSON}}},
+                   'mapped_to_existing')
+        self.assertEqual(self.collect(), [])
+        self.assertEqual(exports.site_user_file([self.dir], SU),
+                         self.dir / 'mapped_to_existing' / (SU + '_user.json'))
+        self.assertIsNone(exports.site_user_file([self.dir], uid('nobody')))
+
+    def test_metadata_uuid_never_an_entry(self):
+        enc = uid('enc')
+        self.write('p_patient.json', {'patient': {'uuid': PERSON, 'person': {'uuid': PERSON}},
+            'encounters': [{'uuid': enc, **audit(OTHER), 'location': ref(SU),
+                            'encounterType': ref(SP), 'form': ref(SU)}]})
+        self.assertEqual(self.collect(), [])
+
+    def test_imported_user_and_provider_files(self):
+        user, prov, pers = uid('user-x'), uid('prov-x'), uid('person-x')
+        self.write(user + '_user.json', {'uuid': user, **audit(),
+                                          'person': {'uuid': pers, **audit()}})
+        self.write(prov + '_provider.json', {'uuid': prov, **audit(SU, SU), 'person': {'uuid': pers}})
+        got = self.collect()
+        self.assertIn(Entry('users', (user,), 'creator', SU, L), got)
+        self.assertIn(Entry('person', (pers,), 'creator', SU, L), got)
+        self.assertIn(Entry('provider', (prov,), 'creator', SU, L), got)
+        self.assertIn(Entry('provider', (prov,), 'changed_by', SU, L), got)
+
+    def test_voided_records_and_relationship(self):
+        enc, ordr, rel = uid('enc'), uid('ord'), uid('rel')
+        self.write('p_patient.json', {'patient': {'uuid': PERSON, 'person': {'uuid': PERSON}},
+            'voidedRecordsForDispenses': {'encounters': [{'uuid': enc, **audit()}],
+                                          'drugOrders': [{'uuid': ordr, **audit()}]}})
+        self.write(rel + '_relationship.json', {'uuid': rel, **audit()})
+        got = self.collect()
+        self.assertIn(Entry('encounter', (enc,), 'creator', SU, L), got)
+        self.assertIn(Entry('orders', (ordr,), 'creator', SU, L), got)
+        self.assertIn(Entry('relationship', (rel,), 'creator', SU, L), got)
+
+
+if __name__ == '__main__':
+    unittest.main()

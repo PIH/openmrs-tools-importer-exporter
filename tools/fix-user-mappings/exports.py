@@ -1,0 +1,181 @@
+"""Export entries of fix-user-mappings (HAI-1349): which columns of which records held a site user or provider.
+
+Reads the site's export files (patient, person, user, provider, relationship JSON) and lists every
+(table, record key, column) whose value is a wanted site user or provider, with the paired audit date in
+server-local time. The layout follows what src/services/exporterService.js writes. No database access.
+"""
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+MAPPED_DIR = 'mapped_to_existing'
+VOIDED_RECORDS_KEY = 'voidedRecordsForDispenses'  # src/services/voidedDispenseOrders.js
+
+_ISO = re.compile(r'^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?)?$')
+
+
+@dataclass(frozen=True)
+class Entry:
+    table: str
+    key: Tuple[str, ...]
+    column: str
+    site_value: str
+    date: Optional[str]
+
+
+def to_server_local(iso: str, utc_offset: float) -> str:
+    """Converts an exported ISO date (with an offset, Z, or date-only) to server-local 'YYYY-MM-DD HH:MM:SS'."""
+    m = _ISO.match(iso)
+    if not m:
+        raise ValueError('unrecognized date format')
+    y, mo, d, h, mi, s, _frac, tz = m.groups()
+    if h is None:  # date-only: the exporter strips midnight times, already server-local
+        return '%s-%s-%s 00:00:00' % (y, mo, d)
+    local = datetime(int(y), int(mo), int(d), int(h), int(mi), int(s))
+    if tz is not None:
+        if tz == 'Z':
+            offset = 0
+        else:
+            digits = tz[1:].replace(':', '')
+            offset = (1 if tz[0] == '+' else -1) * (int(digits[:2]) * 60 + int(digits[2:]))
+        local = local - timedelta(minutes=offset) + timedelta(hours=utc_offset)
+    return local.strftime('%Y-%m-%d %H:%M:%S')
+
+
+# A node: table, key kind, user columns [(column, json field, date field)], provider columns
+# [(column, json field)], and children {json field: node} (a child value is a record or a list of records).
+def _node(table, key='uuid', users=(('creator', 'creator', 'dateCreated'),
+                                    ('changed_by', 'changedBy', 'dateChanged')),
+          providers=(), children=None):
+    return {'table': table, 'key': key, 'users': list(users), 'providers': list(providers),
+            'children': children if children is not None else {}}
+
+
+CREATOR_ONLY = (('creator', 'creator', 'dateCreated'),)
+
+_OBS = _node('obs', users=CREATOR_ONLY)
+_OBS['children']['groupMembers'] = _OBS
+_ORDER = _node('orders', users=CREATOR_ONLY, providers=(('orderer', 'orderer'),))
+_PERSON = _node('person', children={
+    'names': _node('person_name'),
+    'addresses': _node('person_address', key='address'),
+    'attributes': _node('person_attribute')})
+_ENCOUNTER = _node('encounter', children={
+    'encounterProviders': _node('encounter_provider', key='encounter_provider',
+                                providers=(('provider_id', 'provider'),)),
+    'obs': _OBS})
+_VOIDED = _node(None, children={'encounters': _ENCOUNTER, 'drugOrders': _ORDER,
+                                'voidedPreviousOrders': _ORDER})
+
+# Root node per export file suffix; the patient file root is the file's JSON object itself (table None)
+EXPORT_LAYOUT: Dict[str, Dict[str, Any]] = {
+    '_patient.json': _node(None, children={
+        'patient': _node('patient', key='patient', children={
+            'identifiers': _node('patient_identifier'), 'person': _PERSON}),
+        'visits': _node('visit', children={'attributes': _node('visit_attribute')}),
+        'encounters': _ENCOUNTER,
+        'obs': _OBS,
+        'testOrders': _ORDER,
+        'drugOrders': _ORDER,
+        'medicationDispenses': _node('medication_dispense', providers=(('dispenser', 'dispenser'),)),
+        'programEnrollments': _node('patient_program', children={'states': _node('patient_state')}),
+        'allergies': _node('allergy'),
+        VOIDED_RECORDS_KEY: _VOIDED}),
+    '_person.json': _PERSON,
+    '_user.json': _node('users', users=CREATOR_ONLY, children={'person': _PERSON}),
+    '_provider.json': _node('provider', children={'person': _PERSON}),
+    '_relationship.json': _node('relationship'),
+}
+
+
+def _uuid_of(value) -> Optional[str]:
+    """The uuid in a REST reference ({'uuid': ...}) or a plain uuid string."""
+    if isinstance(value, dict):
+        value = value.get('uuid')
+    return value if isinstance(value, str) else None
+
+
+def _key(node, rec, ctx, utc_offset) -> Optional[Tuple[str, ...]]:
+    kind = node['key']
+    if kind == 'uuid':
+        u = rec.get('uuid')
+        return (u,) if isinstance(u, str) else None
+    if kind == 'patient':
+        u = _uuid_of(rec.get('person')) or rec.get('uuid')
+        return ('person', u) if isinstance(u, str) else None
+    if kind == 'address':
+        created = rec.get('dateCreated')
+        if not ctx.get('person') or not isinstance(created, str):
+            return None
+        return ('person', ctx['person'], to_server_local(created, utc_offset))
+    if kind == 'encounter_provider':
+        if not ctx.get('encounter'):
+            return None
+        return ('encounter', ctx['encounter'], _uuid_of(rec.get('provider')) or '',
+                _uuid_of(rec.get('encounterRole')) or '')
+    return None
+
+
+def _local_date(rec, field, utc_offset) -> Optional[str]:
+    value = rec.get(field)
+    return to_server_local(value, utc_offset) if isinstance(value, str) else None
+
+
+def _walk(node, rec, ctx, users, providers, utc_offset, out):
+    if not isinstance(rec, dict):
+        return
+    ctx = dict(ctx)
+    if node['table'] in ('person', 'patient'):
+        ctx['person'] = (_uuid_of(rec.get('person')) or rec.get('uuid')) if node['table'] == 'patient' \
+            else rec.get('uuid')
+    if node['table'] == 'encounter':
+        ctx['encounter'] = rec.get('uuid')
+    if node['table']:
+        key = _key(node, rec, ctx, utc_offset)
+        if key is not None:
+            for column, field, date_field in node['users']:
+                u = _uuid_of(rec.get(field))
+                if u in users:
+                    out.append(Entry(node['table'], key, column, u, _local_date(rec, date_field, utc_offset)))
+            for column, field in node['providers']:
+                u = _uuid_of(rec.get(field))
+                if u in providers:
+                    out.append(Entry(node['table'], key, column, u, None))
+    for field, child in node['children'].items():
+        value = rec.get(field)
+        for item in (value if isinstance(value, list) else [value]):
+            _walk(child, item, ctx, users, providers, utc_offset, out)
+
+
+def _files(export_dirs: List[Path]):
+    for d in export_dirs:
+        for path in sorted(Path(d).rglob('*.json')):
+            yield path
+
+
+def collect_entries(export_dirs: List[Path], wanted_users: Set[str], wanted_providers: Set[str],
+                    utc_offset: float) -> List[Entry]:
+    """Entries whose site value is a wanted user (creator/changed_by) or provider; skips mapped_to_existing/."""
+    out: List[Entry] = []
+    for path in _files(export_dirs):
+        if MAPPED_DIR in path.parts:
+            continue
+        suffix = next((s for s in EXPORT_LAYOUT if path.name.endswith(s)), None)
+        if suffix is None:
+            continue
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        _walk(EXPORT_LAYOUT[suffix], data, {}, wanted_users, wanted_providers, utc_offset, out)
+    return list(dict.fromkeys(out))  # drop repeats, keep order
+
+
+def site_user_file(export_dirs: List[Path], site_user_uuid: str) -> Optional[Path]:
+    """The mapped_to_existing/<uuid>_user.json file for a site user, if any export dir has one."""
+    for d in export_dirs:
+        for path in sorted(Path(d).rglob('%s_user.json' % site_user_uuid)):
+            if MAPPED_DIR in path.parts:
+                return path
+    return None
