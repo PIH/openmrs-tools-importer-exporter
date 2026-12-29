@@ -85,6 +85,10 @@ class FakeSite:
     sspe_provider_uuid = uid('sspe-other-prov')
     sspe_enc_uuid = uid('enc-sspe')
     sspe_ep_uuid = uid('enc-sspe-prov')
+    # the HSN site's own record (add_hsn): an encounter the HSN user made, imported under X / P
+    hsn_enc_uuid = uid('enc-hsn')
+    hsn_ep_uuid = uid('enc-hsn-prov')
+    late_location_uuid = uid('loc-late')      # case2_seed_sql: where enc-late happened
 
 
 def _ref(u):
@@ -149,7 +153,7 @@ def build(tmp: Path) -> FakeSite:
         'rjeanty,2,,,,%s,%s,%s,%s,%s\n' % (S.central_user_uuid, S.central_provider_uuid, S.site_user_uuid,
                                            S.site_person_uuid, S.site_provider_uuid))
     (tmp / 'settings.ini').write_text(
-        '[general]\nserver_timezone = America/Port-au-Prince\nacting_user = admin\n\n'
+        '[general]\nserver_timezone = America/Port-au-Prince\nacting_user = admin\nmerges = cange\n\n'
         '[cange]\ncsv = cange.csv\nexports = export\nmerge_time = 2026-10-22T21:47Z\nfacility = Test Clinic\n')
 
     seed = """
@@ -228,13 +232,33 @@ set foreign_key_checks = 1;
     return FakeSite(tmp / 'settings.ini', tmp / 'cange.csv', exp, seed)
 
 
-def add_hsn(site: FakeSite, same_person: bool = True):
+def _add_merge(site: FakeSite, name: str):
+    """Append a merge to the settings' [general] merges list."""
+    ini = site.settings_path
+    lines = ini.read_text().split('\n')
+    ini.write_text('\n'.join(l + ',' + name if l.startswith('merges = ') else l for l in lines))
+
+
+HSN_EXPORT_T = '2026-11-20T15:00:00.000+0000'   # 10:00 local (UTC-5): after the Cange merge, before HSN's
+HSN_LOCAL_T = '2026-11-20 10:00:00'
+
+
+def add_hsn(site: FakeSite, same_person: bool = True) -> str:
     """Add a second site, HSN: the same person (same_person_as cange), case 2, its own site ids and export, and
-    its user and provider mapping files (the HSN site user / provider onto Central rjeanty)."""
+    its user and provider mapping files (the HSN site user / provider onto Central rjeanty). The export has one
+    encounter by the HSN user with the HSN provider. Returns the seed SQL of that encounter on the target, as the
+    HSN import left it (creator X, provider P, dated after the Cange merge)."""
     S = FakeSite
     tmp = site.settings_path.parent
     _write(site.export_dir.parent / 'export-hsn' / 'mapped_to_existing' / (S.hsn_user_uuid + '_user.json'),
            {'uuid': S.hsn_user_uuid, 'person': {'uuid': S.hsn_person_uuid}, **_audit(S.wilner_uuid)})
+    _write(site.export_dir.parent / 'export-hsn' / 'h1_patient.json', {
+        'patient': {'uuid': S.patient_uuid, **_audit(S.wilner_uuid)},
+        'encounters': [{'uuid': S.hsn_enc_uuid, **_audit(S.hsn_user_uuid, HSN_EXPORT_T),
+                        'encounterProviders': [{'provider': _ref(S.hsn_provider_uuid),
+                                                'encounterRole': _ref(S.role_uuid),
+                                                **_audit(S.hsn_user_uuid, HSN_EXPORT_T)}],
+                        'obs': []}]})
     (tmp / 'hsn.csv').write_text(
         'username,case,new_username,reuse_account_uuid,same_person_as,central_user_uuid,central_provider_uuid,'
         'site_user_uuid,site_person_uuid,site_provider_uuid\n'
@@ -246,6 +270,13 @@ def add_hsn(site: FakeSite, same_person: bool = True):
     with open(site.settings_path, 'a') as f:
         f.write('\n[hsn]\ncsv = hsn.csv\nexports = export-hsn\nmerge_time = 2026-12-10T02:18Z\nfacility = Test Clinic\n'
                 'user_mappings = hsn_user_mappings.csv\nprovider_mappings = hsn_provider_mappings.csv\n')
+    _add_merge(site, 'hsn')
+    return """
+insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, date_created, uuid)
+  values (8, 5, 1, '%(t)s', 3, '%(t)s', '%(enc)s');
+insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, date_created, uuid)
+  values (8, 1, 1, 3, '%(t)s', '%(ep)s');
+""" % dict(t=HSN_LOCAL_T, enc=S.hsn_enc_uuid, ep=S.hsn_ep_uuid)
 
 
 CENTRAL_ENC_T = '2025-05-01 08:00:00'   # before the merge: the real Central rjeanty's own work
@@ -267,16 +298,20 @@ update users set password = '%(hash)s', salt = '%(salt)s', secret_question = 'q'
 insert into user_property (user_id, property, property_value) values
   (3, 'authentication.secondaryType', 'totp'), (3, 'authentication.totp.secret', 'made-up-secret'),
   (3, 'allowedVisitLocations', '%(locs)s');
+insert into location (location_id, name, creator, date_created, uuid)
+  values (1, 'Test Clinic', 1, '2020-01-01 00:00:00', '%(late_loc)s');
 insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, date_created, uuid) values
-  (4, 5, 1, '%(central_t)s', 3, '%(central_t)s', '%(central_enc)s'),
-  (5, 5, 1, '%(later)s', 3, '%(later)s', '%(late_enc)s');
+  (4, 5, 1, '%(central_t)s', 3, '%(central_t)s', '%(central_enc)s');
+insert into encounter (encounter_id, patient_id, visit_id, location_id, encounter_datetime, creator, date_created,
+                       uuid)
+  values (5, 5, 1, 1, '%(later)s', 3, '%(later)s', '%(late_enc)s');
 insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, date_created, uuid)
   values (5, 1, 1, 3, '%(later)s', '%(late_enc_ep)s');
 insert into obs (person_id, concept_id, encounter_id, obs_datetime, creator, date_created, uuid)
   values (5, 1, 5, '%(later)s', 3, '%(later)s', '%(late_obs)s');
 """ % dict(r3=S.clerk_role_uuid, hash=SITE_PASSWORD_HASH, salt=SITE_PASSWORD_SALT, locs=X_LOCATIONS,
            central_t=CENTRAL_ENC_T, later=LATER, central_enc=S.central_enc_uuid, late_enc=S.late_enc_uuid,
-           late_enc_ep=S.late_enc_ep_uuid, late_obs=S.late_obs_uuid)
+           late_enc_ep=S.late_enc_ep_uuid, late_obs=S.late_obs_uuid, late_loc=S.late_location_uuid)
 
 
 SSPE_EXPORT_T = '2026-12-01T15:00:00.000+0000'   # 10:00 local: after the Cange merge, before SSPE's
@@ -307,6 +342,7 @@ def add_sspe(site: FakeSite):
         f.write('\n[sspe]\ncsv = sspe.csv\nexports = export-sspe\nmerge_time = 2026-12-21T23:54Z\n'
                 'facility = Other Clinic\nuser_mappings = sspe_user_mappings.csv\n'
                 'provider_mappings = sspe_provider_mappings.csv\n')
+    _add_merge(site, 'sspe')
     return """
 insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, date_created, uuid)
   values (7, 5, 1, '%(t)s', 3, '%(t)s', '%(enc)s');

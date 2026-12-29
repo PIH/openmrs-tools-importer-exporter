@@ -5,15 +5,24 @@ reactivated. Case 2 also moves everything X / P did after the merge and swaps th
 Each function returns SQL text. The fix_entry temporary table and the @acting, @new_user and @new_provider
 variables live in one mysql session, so the caller sends a group's SQL as one script. Statements that move
 rows are followed by SELECT 'COUNT', '<group>', '<table>', '<column>', '<source>', ROW_COUNT().
+
+plan_group puts one group's statements together (skipping what an earlier run did), run_script runs each group
+in its own transaction (COMMIT with --apply, ROLLBACK for a dry run), and parse_counts / parse_details read the
+output back.
 """
+import json
+from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Iterable, List, Optional, Tuple
+from itertools import count
+from pathlib import Path
+from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
+from checks import TargetState
 from db import Schema
-from exports import Entry, collect_entries, layout_columns
-from inputs import Row, Settings, Site, load_mapping_file
-from passwords import openmrs_hash
+from exports import MAPPED_DIR, Entry, collect_entries, layout_columns, site_user_file
+from inputs import Group, Row, Settings, Site, load_mapping_file
+from passwords import luhn_system_id, new_salt, openmrs_hash, random_password
 
 BATCH = 500
 TOLERANCE_S = 1  # the importer's AUDIT_DATE_TOLERANCE_MS = 1000
@@ -24,16 +33,26 @@ SECOND_FACTOR_PROPERTIES = ('authentication.secondaryType', 'authentication.totp
 SWAP_PROPERTIES = SECOND_FACTOR_PROPERTIES + ('allowedVisitLocations', 'defaultLocale', 'forcePassword')
 # Account tables the since-merge moves leave alone (the swap handles the accounts themselves)
 ACCOUNT_TABLES = {'users', 'user_property', 'user_role', 'provider'}
-# Tables whose provider column says whom the row belongs to (not who did something): a provider's attributes,
-# schedules and room. From the provider foreign keys of openmrs-core 2.7 and the appointmentscheduling,
-# appointments, queue and fhir2 modules; the others (encounter_provider, orders.orderer,
-# medication_dispense.dispenser, patient_appointment(_provider), appointmentscheduling_appointment_request,
-# queue_entry.provider_waiting_for, fhir_diagnostic_report_performers) record work and do move.
-PROVIDER_OWNERSHIP_TABLES = {'provider', 'provider_attribute', 'appointmentscheduling_appointment_block',
-                             'appointmentscheduling_provider_schedule', 'room_provider_map'}
+# Case 2 since-merge moves: the provider columns that say the provider DID something (allowlist). Every other
+# provider foreign key is reported with a SKIP line and never moved. Checked against the provider foreign keys of
+# openmrs-core (2.7 schema snapshot and updates) and the appointmentscheduling, appointments (Bahmni), queue and
+# fhir2 modules:
+#   moved: encounter_provider.provider_id (took part in the encounter), orders.orderer (ordered),
+#     medication_dispense.dispenser (dispensed), fhir_diagnostic_report_performers.provider_id (performed),
+#     appointmentscheduling_appointment_request.requested_by (requested);
+#   reported only (whom the row is for or belongs to): provider_attribute.provider_id,
+#     appointmentscheduling_appointment_block.provider_id, appointmentscheduling_provider_schedule.provider_id,
+#     appointmentscheduling_appointment_request.provider_id, patient_appointment.provider_id,
+#     patient_appointment_provider.provider_id, queue_entry.provider_waiting_for, room_provider_map.provider_id.
+PROVIDER_ACT_COLUMNS = {('encounter_provider', 'provider_id'), ('orders', 'orderer'),
+                        ('medication_dispense', 'dispenser'), ('fhir_diagnostic_report_performers', 'provider_id'),
+                        ('appointmentscheduling_appointment_request', 'requested_by')}
 # Login state wiped from X by the swap, besides the second factor
 X_WIPED_PROPERTIES = ('forcePassword', 'loginAttempts', 'lockoutTimestamp')
 EXCLUDE_SUFFIX = ':exclude'  # fix_entry group of the records later sites imported under X / P
+TEMP_SUFFIX = '-fixtmp'     # case 2: the new account's username until the swap
+CENTRAL_SUFFIX = '-central'  # case 2: X's username after the swap
+USER_ENTRY_COLUMNS = {'creator', 'changed_by'}  # Entry columns holding a user; the others hold a provider
 
 # Entry keys of these tables start with a kind tag ('person' / 'encounter') that fix_entry leaves out
 _TAGGED_KEYS = {'patient', 'person_address', 'encounter_provider'}
@@ -255,11 +274,14 @@ def reuse_account_sql(row: Row, reuse_uuid: str, site: Site, acting_user: str,
 
 def retire_and_wipe_sql(x_id: int, acting_user: str, reason: str, group_key: str = '') -> str:
     """Retire X again and wipe the login state the merge copied onto it (password, salt, secret question and
-    answer, second-factor properties), recording the acting user as changed_by. allowedVisitLocations stays."""
+    answer, second-factor properties), recording the acting user as changed_by. allowedVisitLocations stays.
+    Safe to run again: X already retired with `reason` and wiped is left as it is (0 rows)."""
     return (_acting(acting_user)
             + 'UPDATE users SET retired = 1, retired_by = @acting, date_retired = NOW(), retire_reason = %s, '
               'password = NULL, salt = NULL, secret_question = NULL, secret_answer = NULL, changed_by = @acting, '
-              'date_changed = NOW() WHERE user_id = %d;\n' % (_s(reason), x_id)
+              'date_changed = NOW() WHERE user_id = %d AND NOT (retired = 1 AND retire_reason <=> %s '
+              'AND password IS NULL AND salt IS NULL AND secret_question IS NULL AND secret_answer IS NULL);\n'
+              % (_s(reason), x_id, _s(reason))
             + _account(group_key, 'users')
             + 'DELETE FROM user_property WHERE user_id = %d AND property IN (%s);\n'
             % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES))
@@ -276,25 +298,38 @@ def exclude_key(group_key: str) -> str:
     return group_key + EXCLUDE_SUFFIX
 
 
-def later_site_entries(settings: Settings, site: str, central_user_uuid: str,
-                       central_provider_uuid: str) -> List[Entry]:
-    """Export entries of the sites merged after `site` whose user / provider was mapped onto X / P: the records
-    those imports brought in under X / P (load them with load_entries_sql under exclude_key(group_key)).
+def later_sources(settings: Settings, site: str, central_user_uuid: str, central_provider_uuid: str,
+                  _cache: Optional[Dict[Path, List[Tuple[str, str]]]] = None) -> List[Tuple[str, Set[str], Set[str]]]:
+    """(later site, its source users mapped to X, its source providers mapped to P) for every site merged after
+    `site`, in merge order (also when nothing was mapped to X / P). Reads each later site's user_mappings and
+    provider_mappings (checks.later_site_problems makes sure they are configured); ValueError if one is not."""
+    cache = _cache if _cache is not None else {}
 
-    Reads each later site's user_mappings, provider_mappings and exports (checks.later_site_problems makes
-    sure they are configured); ValueError if one is not.
-    """
-    out: List[Entry] = []
+    def mapped(path: Path, target: str) -> Set[str]:
+        if path not in cache:
+            cache[path] = load_mapping_file(path)
+        return {src for src, tgt in cache[path] if tgt == target.lower()}
+
+    out = []
     for later in settings.sites.values():
         if later.merge_time <= settings.sites[site].merge_time:
             continue
         if later.user_mappings is None or later.provider_mappings is None:
             raise ValueError('%s: user_mappings and provider_mappings are needed' % later.name)
-        users = {src for src, tgt in load_mapping_file(later.user_mappings) if tgt == central_user_uuid.lower()}
-        providers = {src for src, tgt in load_mapping_file(later.provider_mappings)
-                     if tgt == central_provider_uuid.lower()}
+        out.append((later.name, mapped(later.user_mappings, central_user_uuid),
+                    mapped(later.provider_mappings, central_provider_uuid)))
+    return out
+
+
+def later_site_entries(settings: Settings, site: str, central_user_uuid: str,
+                       central_provider_uuid: str) -> List[Entry]:
+    """Export entries of the sites merged after `site` whose user / provider was mapped onto X / P: the records
+    those imports brought in under X / P (load them with load_entries_sql under exclude_key(group_key)).
+    Reads the later sites' exports itself; plan_group takes them from entries_by_site instead."""
+    out: List[Entry] = []
+    for name, users, providers in later_sources(settings, site, central_user_uuid, central_provider_uuid):
         if users or providers:
-            out += collect_entries(later.exports, users, providers, settings.server_timezone)
+            out += collect_entries(settings.sites[name].exports, users, providers, settings.server_timezone)
     return out
 
 
@@ -319,20 +354,44 @@ def _not_imported(exclude: str, table: str, column: str, date_col: Optional[str]
             % (_s(exclude), _s(table), _s(column), key))
 
 
+def _since_condition(table: str, column: str, old: int, date_col: str, merge_at: str, exclude: str,
+                     match_date: bool, guard: str = '') -> str:
+    """WHERE of a since-merge move (target alias t): column = old, date_col after the merge, the guard (e.g.
+    ' AND @new_user IS NOT NULL'), and, for a (table, column) an export can hold, not one a later site's import
+    set (see _not_imported)."""
+    cond = 't.%s = %d AND t.%s > %s%s' % (column, old, date_col, _s(merge_at), guard)
+    if (table, column) in layout_columns():
+        cond += _not_imported(exclude, table, column, date_col if match_date else None)
+    return cond
+
+
+def encounter_locations_sql(group_key: str, schema: Schema, x_id: int, merge_at: str, exclude: str) -> str:
+    """Case 2: SELECT 'ENCLOC', '<group>', <location name or '(none)'>, COUNT(*) per location of the encounters
+    whose creator the since-merge moves would move (same WHERE). Run it just before those moves."""
+    date_col = schema.date_pairs.get(('encounter', 'creator'))
+    if not date_col:
+        return ''
+    return ("SELECT 'ENCLOC', %s, IFNULL(l.name, '(none)'), COUNT(*) FROM encounter t "
+            "LEFT JOIN location l ON l.location_id = t.location_id WHERE %s GROUP BY t.location_id, l.name;\n"
+            % (_s(group_key), _since_condition('encounter', 'creator', x_id, date_col, merge_at, exclude, True)))
+
+
 def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, merge_at: str,
                           exclude: str) -> str:
     """Case 2: move to @new_user / @new_provider everything X / P did on ZL Central after the merge (merge_at:
     server-local 'YYYY-MM-DD HH:MM:SS', see merge_local).
 
-    A user column (not on an account table) moves where it is x_id and its paired date is after the merge; a
-    provider column moves where it is p_id and the row's date_created is after the merge. Rows a later site's
-    import brought in under X / P (the fix_entry group `exclude`, from later_site_entries) stay; the check is
-    added only for (table, column) pairs an export can hold (exports.layout_columns). Run after
+    Starts with the encounters-by-location lines (encounter_locations_sql). A user column (not on an account
+    table) moves where it is x_id and its paired date is after the merge; a provider column in
+    PROVIDER_ACT_COLUMNS moves where it is p_id and the row's date_created is after the merge. Rows a later
+    site's import brought in under X / P (the fix_entry group `exclude`, from later_site_entries) stay; the check
+    is added only for (table, column) pairs an export can hold (exports.layout_columns). Run after
     export_moves_sql, so it only counts what those left. Not moved, only reported with a
     (tag, '<group>', '<table>', '<column>', COUNT(*)) line:
-    'NODATE' a column without such a date; 'SKIP' a provider column on a PROVIDER_OWNERSHIP_TABLES table
-    (rows after the merge); 'NOFK' an audit column without a foreign key (schema.unkeyed_audit_columns; X's
-    rows, after the merge where the column is creator and the table has date_created).
+    'NODATE' a column without such a date; 'SKIP' a provider column not in PROVIDER_ACT_COLUMNS (P's rows, after
+    the merge where the table has date_created); 'NOFK' an audit column without a foreign key
+    (schema.unkeyed_audit_columns; X's rows, after the merge where the column is creator and the table has
+    date_created).
     Safe to run again, but must NOT run once the swap is done (TargetState.swap_done): by then X may be the
     ZL Central person's again, and their new work would move.
     """
@@ -340,16 +399,14 @@ def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, 
     report = lambda tag, table, column, where: ("SELECT '%s', %s, %s, %s, COUNT(*) FROM %s WHERE %s;\n"
                                                 % (tag, q(group_key), q(table), q(column), table, where))
     after = lambda date_col: ' AND %s > %s' % (date_col, q(merge_at))
-    exported = layout_columns()
 
     def move(table, column, new, old, date_col, match_date):
-        sql = ('UPDATE %s t SET t.%s = %s WHERE t.%s = %d AND t.%s > %s AND %s IS NOT NULL'
-               % (table, column, new, column, old, date_col, q(merge_at), new))
-        if (table, column) in exported:
-            sql += _not_imported(exclude, table, column, date_col if match_date else None)
-        return sql + ';\n' + _count(group_key, table, column, 'since-merge')
+        return ('UPDATE %s t SET t.%s = %s WHERE %s;\n'
+                % (table, column, new, _since_condition(table, column, old, date_col, merge_at, exclude, match_date,
+                                                        ' AND %s IS NOT NULL' % new))
+                + _count(group_key, table, column, 'since-merge'))
 
-    sql = ''
+    sql = encounter_locations_sql(group_key, schema, x_id, merge_at, exclude)
     for table, column in schema.user_columns:
         if table in ACCOUNT_TABLES:
             continue
@@ -362,7 +419,7 @@ def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, 
         if table in ACCOUNT_TABLES:
             continue
         dated = table in schema.has_date_created
-        if table in PROVIDER_OWNERSHIP_TABLES:
+        if (table, column) not in PROVIDER_ACT_COLUMNS:
             sql += report('SKIP', table, column, '%s = %d%s' % (column, p_id, after('date_created') if dated else ''))
         elif not dated:
             sql += report('NODATE', table, column, '%s = %d' % (column, p_id))
@@ -422,3 +479,230 @@ def swap_sql(x_id: int, original_username: str, central_username: str, acting_us
         sql += ("INSERT INTO user_property (user_id, property, property_value) VALUES (%d, 'forcePassword', 'true');\n"
                 % x_id) + count('user_property', 'x_force')
     return sql
+
+
+def row_label(group_key: str, row: Row) -> str:
+    """The fix_entry group and COUNT label of a later (same_person_as) row's export moves: '<group key>:<site>'.
+    The owner row's are the group key itself."""
+    return '%s:%s' % (group_key, row.site)
+
+
+def _pick(entries: Iterable[Entry], users: Set[str], providers: Set[str]) -> List[Entry]:
+    """The entries whose site value is one of `users` (user columns) or `providers` (provider columns)."""
+    return [e for e in entries
+            if e.site_value in (users if e.column in USER_ENTRY_COLUMNS else providers)]
+
+
+def _row_entries(entries_by_site: Dict[str, List[Entry]], row: Row) -> List[Entry]:
+    if row.site not in entries_by_site:
+        raise ValueError('%s: no entries collected for this site' % row.site)
+    return _pick(entries_by_site[row.site], {row.site_user_uuid}, {row.site_provider_uuid})
+
+
+def _mapped_json(export_dirs: List[Path], uuid: str, suffix: str) -> Optional[dict]:
+    """The mapped_to_existing/<uuid><suffix> export file (e.g. the site's _provider.json), or None."""
+    for d in export_dirs:
+        for path in sorted(Path(d).rglob(uuid + suffix)):
+            if MAPPED_DIR in path.parts:
+                return json.loads(path.read_text(encoding='utf-8'))
+    return None
+
+
+def entry_sources(selected: List[Tuple[Group, List[Row]]], settings: Settings,
+                  states: Optional[Dict[str, TargetState]] = None) -> Dict[str, Tuple[Set[str], Set[str]]]:
+    """Per site, the site users and providers whose export entries the plans need: each selected row's own,
+    and for a selected case 2 owner row whose swap is not done (per `states`, if given) the later sites' users
+    and providers mapped onto X / P (its since-merge exclusion), also for sites not selected by --site."""
+    out: Dict[str, Tuple[Set[str], Set[str]]] = {}
+    cache: Dict[Path, List[Tuple[str, str]]] = {}
+
+    def add(site, users, providers):
+        u, p = out.setdefault(site, (set(), set()))
+        u.update(users)
+        p.update(providers)
+
+    for g, rows in selected:
+        for r in rows:
+            add(r.site, {r.site_user_uuid}, {r.site_provider_uuid})
+        o = g.owner
+        state = (states or {}).get(o.site_user_uuid)
+        if any(r is o for r in rows) and o.case == '2' and not (state and state.swap_done):
+            for name, users, providers in later_sources(settings, o.site, o.central_user_uuid,
+                                                        o.central_provider_uuid, cache):
+                add(name, users, providers)
+    return out
+
+
+def collect_by_site(settings: Settings, sources: Dict[str, Tuple[Set[str], Set[str]]]) -> Dict[str, List[Entry]]:
+    """entries_by_site for plan_group: one pass over each site's exports for the users and providers of
+    entry_sources."""
+    return {site: collect_entries(settings.sites[site].exports, users, providers, settings.server_timezone)
+            for site, (users, providers) in sources.items()}
+
+
+@dataclass
+class GroupPlan:
+    """One group's transaction. passwords: (username, password) of the logins this run creates or resets, as
+    they will be after it (a case 2 new account takes X's password, so it has none here). entries:
+    (fix_entry group, entry) for run_script to load: the group key, '<key>:exclude' (case 2) and row_label of
+    later rows. sql: the statements after loading. rows: the rows planned. later_sites: the sites in the case 2
+    exclusion."""
+    key: str
+    group: Group
+    passwords: List[Tuple[str, str]]
+    sql: str
+    entries: List[Tuple[str, Entry]] = field(default_factory=list)
+    rows: List[Row] = field(default_factory=list)
+    later_sites: List[str] = field(default_factory=list)
+
+
+def plan_group(group: Group, state: TargetState, settings: Settings, schema: Schema,
+               entries_by_site: Dict[str, List[Entry]], next_user_id: Iterator[int],
+               rows: Optional[List[Row]] = None, lock_reason: Optional[str] = None) -> GroupPlan:
+    """The SQL of one group (key: the owner's site user uuid), for the rows select_site picked (`rows`, default
+    all), skipping what an earlier run did.
+
+    Owner row: case 1 creates the account (named new_username), or reuses reuse_account_uuid; case 2 creates it
+    as '<X's username>-fixtmp'. If the account exists already (an earlier run) it is only looked up: no create,
+    no password, no system id. Then the export moves; case 2 then (unless the swap is done) loads the later
+    sites' entries under exclude_key, reports 'LATER' per later site and the encounters by location, moves what
+    X / P did since the merge and swaps the logins (X's reset password made here when X was not retired before
+    the merge). Later rows (same_person_as), in merge order, move their own site's entries onto the owner's
+    account, looked up by the owner's site user uuid (or reuse uuid) when the owner's row is not planned. Case 1
+    ends by retiring and wiping X again if a merge reactivated it.
+
+    entries_by_site needs each planned row's site and, for a case 2 owner whose swap is not done, every later
+    site (see entry_sources). New system ids come from next_user_id (luhn_system_id). lock_reason: create new
+    accounts locked (users are locked, Task 12).
+    """
+    o = group.owner
+    key = o.site_user_uuid
+    rows = list(group.rows if rows is None else rows)
+    acting = settings.acting_user
+    x, p = state.central_user_id, state.central_provider_id
+    if p is None:
+        raise ValueError('%s %s: ZL Central provider not found' % (o.site, o.username))
+    owner_site = settings.sites[o.site]
+    export_provider = _mapped_json(owner_site.exports, o.site_provider_uuid, '_provider.json')
+    plan = GroupPlan(key, group, [], '', rows=rows)
+
+    if any(r is o for r in rows):
+        own = _row_entries(entries_by_site, o)
+        plan.entries += [(key, e) for e in own]
+        if o.reuse_account_uuid:
+            plan.sql += reuse_account_sql(o, o.reuse_account_uuid, owner_site, acting, export_provider, key)
+        elif state.existing_new_account_id is not None:
+            plan.sql += reuse_account_sql(o, o.site_user_uuid, owner_site, acting, export_provider, key)
+        else:
+            password, salt = random_password(), new_salt()
+            username = state.x_username + TEMP_SUFFIX if o.case == '2' else o.new_username
+            if o.case != '2':
+                plan.passwords.append((username, password))
+            export_user = json.loads(site_user_file(owner_site.exports, o.site_user_uuid).read_text(encoding='utf-8'))
+            plan.sql += create_account_sql(o, owner_site, export_user, acting, username, password, salt,
+                                           luhn_system_id(next(next_user_id)), lock_reason, export_provider, key)
+        plan.sql += export_moves_sql(key, schema, x, p, own)
+        if o.case == '2' and not state.swap_done:
+            exclude = exclude_key(key)
+            for name, users, providers in later_sources(settings, o.site, o.central_user_uuid,
+                                                        o.central_provider_uuid):
+                if name not in entries_by_site:
+                    raise ValueError('%s: no entries collected for later site %s' % (o.site, name))
+                plan.later_sites.append(name)
+                plan.entries += [(exclude, e) for e in _pick(entries_by_site[name], users, providers)]
+                plan.sql += "SELECT 'LATER', %s, %s;\n" % (_s(key), _s(name))
+            plan.sql += since_merge_moves_sql(key, schema, x, p, merge_local(owner_site.merge_time,
+                                                                            settings.server_timezone), exclude)
+            reset = None
+            if not state.retired_before_merge:
+                password, salt = random_password(), new_salt()
+                reset = (openmrs_hash(password, salt), salt)
+                plan.passwords.append((state.x_username + CENTRAL_SUFFIX, password))
+            plan.sql += swap_sql(x, state.x_username, state.x_username + CENTRAL_SUFFIX, acting,
+                                 state.retired_before_merge, reset, key)
+    else:
+        # the owner's site ran earlier: find its account
+        plan.sql += reuse_account_sql(o, o.reuse_account_uuid or o.site_user_uuid, owner_site, acting,
+                                      export_provider, key)
+    for r in rows:
+        if r is o:
+            continue
+        label = row_label(key, r)
+        own = _row_entries(entries_by_site, r)
+        plan.entries += [(label, e) for e in own]
+        plan.sql += export_moves_sql(label, schema, x, p, own)
+    if o.case == '1' and state.retired_before_merge:
+        plan.sql += retire_and_wipe_sql(x, acting, REACTIVATED_REASON, key)
+    return plan
+
+
+def build_plans(selected: List[Tuple[Group, List[Row]]], states: Dict[str, TargetState], settings: Settings,
+                schema: Schema, entries_by_site: Dict[str, List[Entry]], max_user_id: int,
+                lock_reason: Optional[str] = None) -> List[GroupPlan]:
+    """plan_group for each selected group (select_site), in order; new system ids from max_user_id + 1."""
+    ids = count(max_user_id + 1)
+    return [plan_group(g, states[g.owner.site_user_uuid], settings, schema, entries_by_site, ids, rows,
+                       lock_reason) for g, rows in selected]
+
+
+def run_script(plans: List[GroupPlan], apply: bool, entries_note: Optional[str] = None) -> str:
+    """The whole run: SET autocommit=0, then per group START TRANSACTION, its entries, its SQL, the group's
+    fix_entry rows deleted, COMMIT (apply) or ROLLBACK (dry run), then SELECT 'DONE', '<key>' (so a DONE line
+    means the group's transaction ended). Run without --force: the first error stops the script, and the open
+    transaction is rolled back when the connection closes.
+
+    entries_note: instead of the entry INSERTs, a comment '-- entries: see <note> (group <g>: <n> rows)' (for
+    the plan file; such a script is for reading, not running)."""
+    out = 'SET autocommit=0;\n'
+    for plan in plans:
+        by_group: Dict[str, List[Entry]] = {plan.key: []}
+        for grp, e in plan.entries:
+            by_group.setdefault(grp, []).append(e)
+        out += 'START TRANSACTION;\n'
+        for grp, entries in by_group.items():
+            if entries_note is None:
+                out += load_entries_sql(entries, grp)
+            elif entries:
+                out += '-- entries: see %s (group %s: %d rows)\n' % (entries_note, grp, len(entries))
+        out += plan.sql
+        out += 'DELETE FROM fix_entry WHERE grp IN (%s);\n' % ', '.join(_s(g) for g in by_group)
+        out += ('COMMIT;\n' if apply else 'ROLLBACK;\n') + "SELECT 'DONE', %s;\n" % _s(plan.key)
+    return out
+
+
+def parse_counts(rows: List[List[Optional[str]]]) -> Tuple[Dict[str, List[Tuple[str, str, str, int]]], List[str]]:
+    """From run_script's output (or MysqlError.rows): COUNT lines per label (group key, or row_label for a later
+    row) as (table, column, source, rows), and the keys of the groups that got to DONE, in order."""
+    counts: Dict[str, List[Tuple[str, str, str, int]]] = {}
+    done = []
+    for r in rows:
+        if r and r[0] == 'COUNT' and len(r) == 6:
+            counts.setdefault(r[1], []).append((r[2], r[3], r[4], int(r[5])))
+        elif r and r[0] == 'DONE' and len(r) == 2:
+            done.append(r[1])
+    return counts, done
+
+
+@dataclass
+class Details:
+    """The other lines of a run, per group key: encounter_locations ('ENCLOC': location name or '(none)',
+    encounters the since-merge moves), later_sites ('LATER'), reports ('SKIP', 'NODATE', 'NOFK': tag, table,
+    column, rows not moved)."""
+    encounter_locations: Dict[str, List[Tuple[str, int]]]
+    later_sites: Dict[str, List[str]]
+    reports: Dict[str, List[Tuple[str, str, str, int]]]
+
+
+def parse_details(rows: List[List[Optional[str]]]) -> Details:
+    """The ENCLOC, LATER, SKIP, NODATE and NOFK lines of run_script's output."""
+    d = Details({}, {}, {})
+    for r in rows:
+        if not r:
+            continue
+        if r[0] == 'ENCLOC' and len(r) == 4:
+            d.encounter_locations.setdefault(r[1], []).append((r[2], int(r[3])))
+        elif r[0] == 'LATER' and len(r) == 3:
+            d.later_sites.setdefault(r[1], []).append(r[2])
+        elif r[0] in ('SKIP', 'NODATE', 'NOFK') and len(r) == 5:
+            d.reports.setdefault(r[1], []).append((r[0], r[2], r[3], int(r[4])))
+    return d

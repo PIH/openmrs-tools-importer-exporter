@@ -76,6 +76,20 @@ class SettingsTest(unittest.TestCase):
             s = inputs.load_settings(p)
             self.assertEqual(s.server_timezone.key, 'America/Port-au-Prince')
             self.assertEqual(s.acting_user, 'admin')
+            self.assertEqual(s.merges, [])
+
+    def test_merges(self):
+        site = '[%s]\ncsv = c.csv\nexports = c.json\nmerge_time = %s\nfacility = F1\n\n'
+        body = site % ('cange', '2026-10-22T21:47Z') + site % ('sspe', '2026-12-21T23:54Z')
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 's.ini'
+            p.write_text('[general]\nmerges = Cange, hsn ,sspe\n\n' + body)
+            self.assertEqual(inputs.load_settings(p).merges, ['cange', 'hsn', 'sspe'])
+            # a section missing from the list, or the list out of merge order
+            for merges in ('cange,hsn', 'sspe,hsn,cange'):
+                p.write_text('[general]\nmerges = %s\n\n' % merges + body)
+                with self.assertRaises(SystemExit):
+                    inputs.load_settings(p)
 
     def test_unknown_timezone_exits(self):
         with tempfile.TemporaryDirectory() as d:

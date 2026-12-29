@@ -1,10 +1,19 @@
 """Tests for actions.py: the SQL that loads export entries and moves a group's site records."""
 import re
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
+sys.path.insert(0, str(Path(__file__).parent / 'tests'))
+
 import actions
+import checks
+import fake_site
+import inputs
+import passwords
 from db import Schema
 from exports import Entry
 from inputs import Row, Site
@@ -165,17 +174,38 @@ class SinceMergeTest(unittest.TestCase):
         self.assertIn("SELECT 'NODATE', '%s', 'orders', 'orderer', COUNT(*) FROM orders WHERE orderer = 7;" % GRP,
                       sql)
 
-    def test_since_merge_skips_provider_ownership_tables(self):
+    def test_since_merge_moves_only_allowlisted_provider_columns(self):
         s = account_schema()
-        s.provider_columns += [('provider_attribute', 'provider_id'),
-                               ('appointmentscheduling_appointment_block', 'provider_id')]
-        s.has_date_created |= {'provider_attribute', 'appointmentscheduling_appointment_block'}
+        s.provider_columns += [('provider_attribute', 'provider_id'), ('patient_appointment', 'provider_id'),
+                               ('queue_entry', 'provider_waiting_for'), ('medication_dispense', 'dispenser'),
+                               ('appointmentscheduling_appointment_request', 'requested_by'),
+                               ('appointmentscheduling_appointment_request', 'provider_id'),
+                               ('mod_thing', 'provider_id')]
+        s.has_date_created |= {'provider_attribute', 'patient_appointment', 'queue_entry', 'medication_dispense',
+                               'appointmentscheduling_appointment_request'}
         sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE, EXCL)
-        self.assertNotIn('UPDATE provider_attribute', sql)
-        self.assertNotIn('UPDATE appointmentscheduling_appointment_block', sql)
-        self.assertIn("SELECT 'SKIP', '%s', 'provider_attribute', 'provider_id', COUNT(*) FROM provider_attribute "
-                      "WHERE provider_id = 7 AND date_created > '%s';" % (GRP, MERGE), sql)
-        self.assertIn('UPDATE encounter_provider t SET t.provider_id = @new_provider', sql)
+        for table, column in (('provider_attribute', 'provider_id'), ('patient_appointment', 'provider_id'),
+                              ('queue_entry', 'provider_waiting_for'),
+                              ('appointmentscheduling_appointment_request', 'provider_id')):
+            self.assertNotIn('UPDATE %s t SET t.%s ' % (table, column), sql)
+            self.assertIn("SELECT 'SKIP', '%s', '%s', '%s', COUNT(*) FROM %s WHERE %s = 7 AND date_created > '%s';"
+                          % (GRP, table, column, table, column, MERGE), sql)
+        # not on the allowlist and no date_created: reported (all of P's rows), never moved
+        self.assertIn("SELECT 'SKIP', '%s', 'mod_thing', 'provider_id', COUNT(*) FROM mod_thing WHERE provider_id = 7;"
+                      % GRP, sql)
+        for table, column in (('encounter_provider', 'provider_id'), ('medication_dispense', 'dispenser'),
+                              ('appointmentscheduling_appointment_request', 'requested_by')):
+            self.assertIn('UPDATE %s t SET t.%s = @new_provider' % (table, column), sql)
+
+    def test_since_merge_reports_encounters_by_location_first(self):
+        sql = actions.since_merge_moves_sql(GRP, account_schema(), 3, 7, MERGE, EXCL)
+        first = sql.split('\n')[0]
+        self.assertTrue(first.startswith("SELECT 'ENCLOC', '%s', IFNULL(l.name, '(none)'), COUNT(*) FROM encounter t "
+                                         "LEFT JOIN location l ON l.location_id = t.location_id WHERE " % GRP), first)
+        move = [l for l in sql.split('\n') if l.startswith('UPDATE encounter t SET t.creator')][0]
+        where = move[move.index(' WHERE ') + 7:].replace(' AND @new_user IS NOT NULL', '').rstrip(';')
+        self.assertIn(' WHERE %s GROUP BY t.location_id, l.name;' % where, first)
+        self.assertIn('NOT EXISTS', first)
 
     def test_since_merge_reports_unkeyed_audit_columns(self):
         s = account_schema()
@@ -235,6 +265,158 @@ class SwapTest(unittest.TestCase):
     def test_swap_needs_retire_or_reset(self):
         with self.assertRaises(ValueError):
             actions.swap_sql(3, 'rjeanty', 'rjeanty-central', 'admin', False, None, GRP)
+
+
+STATE = dict(central_user_id=3, central_person_id=3, central_provider_id=1, retired_before_merge=False,
+             logged_in_since_merge=True, existing_new_account_id=None, swap_done=False, x_username='rjeanty')
+
+
+class PlanTest(unittest.TestCase):
+    """plan_group on the fake site's files (no database)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.site = fake_site.build(Path(self.tmp.name))
+
+    def load(self, add_hsn=False, add_sspe=False, csv=None):
+        if add_hsn:
+            fake_site.add_hsn(self.site)
+        if add_sspe:
+            fake_site.add_sspe(self.site)
+        if csv:
+            self.site.csv_path.write_text(self.site.csv_path.read_text().replace(*csv))
+        self.st = inputs.load_settings(self.site.settings_path)
+        rows = [r for s in self.st.sites.values() for r in inputs.load_rows(s)]
+        self.groups = inputs.build_groups(rows, self.st)
+        sources = actions.entry_sources(inputs.select_site(self.groups, None), self.st)
+        self.entries = actions.collect_by_site(self.st, sources)
+        return self.groups[0]
+
+    def plan(self, group, rows=None, **state):
+        s = checks.TargetState(**dict(STATE, **state))
+        self.ids = iter([7, 8])
+        return actions.plan_group(group, s, self.st, schema(), self.entries, self.ids, rows=rows)
+
+    def test_case2_order_and_passwords(self):
+        g = self.load(add_hsn=True, add_sspe=True)
+        plan = self.plan(g, rows=[g.owner])
+        key = fake_site.FakeSite.site_user_uuid
+        self.assertEqual(plan.key, key)
+        sql = plan.sql
+        order = [sql.index(s) for s in ('INSERT INTO users', 'UPDATE fix_entry e STRAIGHT_JOIN',
+                                        "SELECT 'LATER'", "SELECT 'ENCLOC'", "'since-merge'",
+                                        "SET username = 'rjeanty-central'")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("'rjeanty-fixtmp'", sql)
+        self.assertIn("'%s'" % passwords.luhn_system_id(7), sql)
+        self.assertEqual(next(self.ids), 8)
+        self.assertIn("SELECT 'LATER', '%s', 'hsn';" % key, sql)
+        self.assertIn("SELECT 'LATER', '%s', 'sspe';" % key, sql)
+        self.assertEqual(plan.later_sites, ['hsn', 'sspe'])
+        # only X's reset password: the new account takes X's login
+        self.assertEqual([u for u, _ in plan.passwords], ['rjeanty-central'])
+        groups = {grp for grp, _ in plan.entries}
+        self.assertEqual(groups, {key, actions.exclude_key(key)})
+        excluded = sorted(e.site_value for grp, e in plan.entries if grp == actions.exclude_key(key))
+        S = fake_site.FakeSite
+        self.assertEqual(set(excluded), {S.hsn_user_uuid, S.hsn_provider_uuid, S.sspe_user_uuid,
+                                         S.sspe_provider_uuid})
+
+    def test_case2_retired_before_has_no_password(self):
+        g = self.load()
+        self.assertEqual(self.plan(g, retired_before_merge=True).passwords, [])
+
+    def test_case2_swap_done_skips_create_since_merge_and_swap(self):
+        g = self.load(add_hsn=True)
+        plan = self.plan(g, rows=[g.owner], existing_new_account_id=50, swap_done=True,
+                         x_username='rjeanty-central')
+        for s in ('INSERT INTO users', "'since-merge'", "SELECT 'ENCLOC'", "SELECT 'LATER'", 'SET username'):
+            self.assertNotIn(s, plan.sql)
+        self.assertIn("SET @new_user = (SELECT user_id FROM users WHERE uuid = '%s');"
+                      % fake_site.FakeSite.site_user_uuid, plan.sql)
+        self.assertIn("'export', ROW_COUNT();", plan.sql)
+        self.assertEqual(plan.passwords, [])
+        self.assertEqual(next(self.ids), 7)   # no system id used
+
+    def test_case1_create_and_retire(self):
+        g = self.load(csv=('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        plan = self.plan(g, retired_before_merge=True)
+        self.assertEqual([u for u, _ in plan.passwords], ['rjeanty-cange'])
+        self.assertIn(actions.REACTIVATED_REASON, plan.sql)
+        self.assertNotIn('since-merge', plan.sql)
+        self.assertLess(plan.sql.rindex("'export', ROW_COUNT()"), plan.sql.index(actions.REACTIVATED_REASON))
+        again = self.plan(g, existing_new_account_id=50)
+        self.assertEqual(again.passwords, [])
+        self.assertNotIn('INSERT INTO users', again.sql)
+
+    def test_later_row_alone_uses_owner_account(self):
+        g = self.load(add_hsn=True)
+        hsn = [r for r in g.rows if r.site == 'hsn']
+        plan = self.plan(g, rows=hsn, existing_new_account_id=50, swap_done=True, x_username='rjeanty-central')
+        S = fake_site.FakeSite
+        label = actions.row_label(plan.key, hsn[0])
+        self.assertEqual(label, S.site_user_uuid + ':hsn')
+        self.assertIn("SET @new_user = (SELECT user_id FROM users WHERE uuid = '%s');" % S.site_user_uuid, plan.sql)
+        self.assertEqual({grp for grp, _ in plan.entries}, {label})
+        self.assertEqual({e.site_value for _, e in plan.entries}, {S.hsn_user_uuid, S.hsn_provider_uuid})
+        self.assertIn("SELECT 'COUNT', '%s', 'encounter', 'creator', 'export', ROW_COUNT();" % label, plan.sql)
+        self.assertNotIn('INSERT INTO users', plan.sql)
+
+    def test_both_rows_one_plan(self):
+        g = self.load(add_hsn=True)
+        plan = self.plan(g)
+        S = fake_site.FakeSite
+        # the HSN row's moves come after the swap, under its own label
+        self.assertLess(plan.sql.index("SET username = 'rjeanty'"),
+                        plan.sql.index("'%s:hsn', 'encounter', 'creator', 'export'" % S.site_user_uuid))
+        self.assertEqual(plan.sql.count('INSERT INTO users'), 1)
+
+
+class RunScriptTest(unittest.TestCase):
+    def plans(self):
+        e = entry('obs', ('o1',))
+        return [actions.GroupPlan('k1', None, [], "SELECT 'COUNT', 'k1', 'obs', 'creator', 'export', 3;\n",
+                                  entries=[('k1', e), ('k1:exclude', e)]),
+                actions.GroupPlan('k2', None, [], 'SELECT 2;\n')]
+
+    def test_transactions(self):
+        sql = actions.run_script(self.plans(), apply=True)
+        self.assertTrue(sql.startswith('SET autocommit=0;\n'))
+        self.assertEqual(sql.count('START TRANSACTION;'), 2)
+        self.assertEqual(sql.count('COMMIT;'), 2)
+        self.assertNotIn('ROLLBACK', sql)
+        k1 = sql[:sql.index("SELECT 'DONE', 'k1';")]
+        self.assertLess(k1.index('INSERT INTO fix_entry'), k1.index("SELECT 'COUNT'"))
+        self.assertIn("DELETE FROM fix_entry WHERE grp IN ('k1', 'k1:exclude');", k1)
+        self.assertLess(k1.index('DELETE FROM fix_entry'), k1.rindex('COMMIT;'))
+        # every group creates fix_entry, even without entries
+        k2 = sql[sql.index("SELECT 'DONE', 'k1';"):]
+        self.assertIn('CREATE TEMPORARY TABLE IF NOT EXISTS fix_entry', k2)
+        self.assertIn("SELECT 'DONE', 'k2';", k2)
+
+    def test_dry_run_rolls_back(self):
+        sql = actions.run_script(self.plans(), apply=False)
+        self.assertEqual(sql.count('ROLLBACK;'), 2)
+        self.assertNotIn('COMMIT', sql)
+
+    def test_entries_note(self):
+        sql = actions.run_script(self.plans(), apply=False, entries_note='plan-entries.tsv')
+        self.assertNotIn('INSERT INTO fix_entry', sql)
+        self.assertIn("-- entries: see plan-entries.tsv (group k1: 1 rows)", sql)
+
+    def test_parse(self):
+        rows = [['COUNT', 'k1', 'obs', 'creator', 'export', '3'], ['SKIP', 'k1', 'visit', 'creator', '2'],
+                ['ENCLOC', 'k1', 'Test Clinic', '4'], ['ENCLOC', 'k1', '(none)', '1'], ['LATER', 'k1', 'hsn'],
+                ['NODATE', 'k1', 'orders', 'orderer', '0'], ['DONE', 'k1'], ['COUNT', 'k2', 'obs', 'creator',
+                                                                            'export', '0']]
+        counts, done = actions.parse_counts(rows)
+        self.assertEqual(counts, {'k1': [('obs', 'creator', 'export', 3)], 'k2': [('obs', 'creator', 'export', 0)]})
+        self.assertEqual(done, ['k1'])
+        d = actions.parse_details(rows)
+        self.assertEqual(d.encounter_locations, {'k1': [('Test Clinic', 4), ('(none)', 1)]})
+        self.assertEqual(d.later_sites, {'k1': ['hsn']})
+        self.assertEqual(d.reports, {'k1': [('SKIP', 'visit', 'creator', 2), ('NODATE', 'orders', 'orderer', 0)]})
 
 
 if __name__ == '__main__':

@@ -35,7 +35,7 @@ class LaterSiteInputsTest(unittest.TestCase):
             exp.mkdir()
             sites[name] = inputs.Site(name, Path(name), [exp], datetime(2026, month, 1, tzinfo=timezone.utc), 'F',
                                       None, paths[0], paths[1])
-        return inputs.Settings(sites, None, 'admin')
+        return inputs.Settings(sites, None, 'admin', ['cange', 'hsn', 'sspe'])
 
     def problems(self, rows, st, site=None):
         return checks.later_site_problems(inputs.build_groups(rows, st), st, site)
@@ -61,6 +61,42 @@ class LaterSiteInputsTest(unittest.TestCase):
         self.assertEqual(self.problems([row('sspe')], st), [])
         self.assertEqual(self.problems([row('cange', case='1')], st), [])
         self.assertEqual(self.problems([row('cange')], st, site='sspe'), [])
+
+    def test_merges_needed_for_case_2(self):
+        st = self.settings()
+        st.merges = []
+        self.assertEqual(self.problems([row('cange')], st),
+                         ['cange rjeanty: case 2 needs [general] merges (every merge into ZL Central, in order)'])
+        self.assertEqual(self.problems([row('cange', case='1')], st), [])
+
+    def test_later_merge_without_section(self):
+        st = self.settings()
+        st.merges = ['cange', 'hsn', 'sspe', 'next']
+        del st.sites['sspe']
+        st.merges.remove('sspe')
+        self.assertEqual(self.problems([row('cange')], st),
+                         ['cange rjeanty: case 2 needs a settings section for later merge next'])
+        self.assertEqual(self.problems([row('hsn')], st),
+                         ['hsn rjeanty: case 2 needs a settings section for later merge next'])
+
+    def test_site_missing_from_merges(self):
+        st = self.settings()
+        st.merges = ['hsn', 'sspe']
+        self.assertEqual(self.problems([row('cange')], st),
+                         ['cange rjeanty: case 2 needs cange in [general] merges'])
+
+
+class CaseTwoGroupsTest(unittest.TestCase):
+    def test_two_case_2_groups_on_one_account(self):
+        st = LaterSiteInputsTest.settings(type('T', (), {'dir': Path(tempfile.mkdtemp())})())
+        other = Row('hsn', 'rjeanty', '2', '', '', '', X, 'cp', '33333333-0000-0000-0000-000000000009', 'sp2', 'spr2')
+        groups = inputs.build_groups([row('cange'), other], st)
+        self.assertEqual(len(groups), 2)
+        self.assertEqual(checks.case2_group_problems(groups),
+                         ['cange rjeanty: case 2 but another unlinked row maps the same ZL Central account',
+                          'hsn rjeanty: case 2 but another unlinked row maps the same ZL Central account'])
+        self.assertEqual(checks.case2_group_problems(groups, 'hsn'),
+                         ['hsn rjeanty: case 2 but another unlinked row maps the same ZL Central account'])
 
 
 if __name__ == '__main__':

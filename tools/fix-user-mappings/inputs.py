@@ -7,7 +7,7 @@ import csv
 import re
 import sys
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -41,6 +41,9 @@ class Settings:
     sites: Dict[str, Site]  # ordered by merge_time
     server_timezone: ZoneInfo
     acting_user: str
+    # [general] merges: every merge into ZL Central, in merge order (lowercase), including merges with no section;
+    # needed for case 2 (checks.later_site_problems)
+    merges: List[str] = field(default_factory=list)
 
 
 @dataclass
@@ -104,7 +107,10 @@ def load_settings(path: Path) -> Settings:
             user_mappings=base / mappings if mappings else None,
             provider_mappings=base / provider_mappings if provider_mappings else None))
     sites.sort(key=lambda s: s.merge_time)
-    return Settings({s.name: s for s in sites}, server_timezone, acting_user)
+    merges = [m.strip().lower() for m in general.get('merges', '').split(',') if m.strip()]
+    if merges and [m for m in merges if m in {s.name for s in sites}] != [s.name for s in sites]:
+        sys.exit('%s: [general] merges must list every site section, in merge order' % path)
+    return Settings({s.name: s for s in sites}, server_timezone, acting_user, merges)
 
 
 def load_mapping_file(path: Path) -> List[Tuple[str, str]]:

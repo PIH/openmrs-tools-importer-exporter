@@ -543,5 +543,158 @@ class Case2Test(CaseBase):
         self.assertEqual(self.one("select username from users where user_id = 3;"), 'rjeanty')
 
 
+class TransactionTest(IntegrationBase):
+    """Whole groups as the CLI runs them: plan_group per group, one transaction each (run_script)."""
+
+    def load(self):
+        st = inputs.load_settings(self.site.settings_path)
+        rows = [r for s in st.sites.values() for r in inputs.load_rows(s)]
+        return st, inputs.build_groups(rows, st)
+
+    def fix(self, site=None, apply=True, fault=None):
+        """Checks, state, entries, plans and the script for `site` (all sites if None); returns (plans, rows).
+        fault: index of a plan whose SQL gets a failing statement at its end."""
+        st, groups = self.load()
+        self.assertEqual(checks.db_problems(groups, st, self.db, site=site), [])
+        states, max_id = checks.load_state(groups, st, self.db)
+        selected = inputs.select_site(groups, site)
+        entries = actions.collect_by_site(st, actions.entry_sources(selected, st, states))
+        plans = actions.build_plans(selected, states, st, db.discover_schema(self.db), entries, max_id)
+        if fault is not None:
+            plans[fault].sql += 'SELECT * FROM no_such_table;\n'
+        return plans, self.db.run(actions.run_script(plans, apply))
+
+    def one(self, sql):
+        return self.db.run(sql)[0][0]
+
+    def user_id(self, uuid):
+        rows = self.db.run("select user_id from users where uuid = '%s';" % uuid)
+        return int(rows[0][0]) if rows else None
+
+    def col(self, column, table, uuid):
+        return int(self.one("select %s from %s where uuid = '%s';" % (column, table, uuid)))
+
+    def provider_id(self, uuid):
+        return int(self.one("select provider_id from provider where uuid = '%s';" % uuid))
+
+    def snapshot(self):
+        tables = [t for (t,) in self.db.run('show tables;')]
+        counts = self.db.run(''.join("select '%s', count(*) from %s;" % (t, t) for t in tables))
+        sums = self.db.run('checksum table %s;' % ', '.join(tables))
+        return counts, sums
+
+    def as_case1(self, hsn=None):
+        """Make the Cange row case 1 (new_username rjeanty-cange); hsn: the HSN row's new_username, case 1."""
+        csv = self.site.csv_path
+        csv.write_text(csv.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        if hsn is not None:
+            p = self.site.settings_path.parent / 'hsn.csv'
+            p.write_text(p.read_text().replace('rjeanty,2,,', 'rjeanty,1,%s,' % hsn))
+
+    def test_site_by_site_same_person(self):
+        S = fake_site.FakeSite
+        self.db.run(fake_site.case2_seed_sql() + fake_site.add_hsn(self.site))
+        plans, out = self.fix('cange')
+        key = S.site_user_uuid
+        self.assertEqual([p.key for p in plans], [key])
+        counts, done = actions.parse_counts(out)
+        self.assertEqual(done, [key])
+        details = actions.parse_details(out)
+        self.assertEqual(details.later_sites, {key: ['hsn']})
+        self.assertEqual(details.encounter_locations, {key: [('Test Clinic', 1)]})   # enc-late
+        self.assertEqual([u for u, _ in plans[0].passwords], ['rjeanty-central'])
+        # the Cange run: swap done, Cange records moved, the HSN records untouched
+        new_id = self.user_id(S.site_user_uuid)
+        new_prov = self.provider_id(S.site_provider_uuid)
+        self.assertEqual(self.one("select username from users where user_id = %d;" % new_id), 'rjeanty')
+        self.assertEqual(self.one("select username from users where user_id = 3;"), 'rjeanty-central')
+        self.assertEqual(self.col('creator', 'encounter', S.enc1_uuid), new_id)
+        self.assertEqual(self.col('creator', 'encounter', S.late_enc_uuid), new_id)
+        self.assertEqual(self.col('creator', 'encounter', S.hsn_enc_uuid), 3)
+        self.assertEqual(self.col('creator', 'encounter_provider', S.hsn_ep_uuid), 3)
+        self.assertEqual(self.col('provider_id', 'encounter_provider', S.hsn_ep_uuid), 1)
+        # the HSN run moves the HSN records onto the same account
+        plans, out = self.fix('hsn')
+        counts, done = actions.parse_counts(out)
+        self.assertEqual(done, [key])
+        self.assertEqual(plans[0].passwords, [])
+        label = key + ':hsn'
+        moved = {(t, c): n for t, c, src, n in counts[label]}
+        self.assertEqual(moved[('encounter', 'creator')], 1)
+        self.assertEqual(moved[('encounter_provider', 'provider_id')], 1)
+        self.assertEqual(self.col('creator', 'encounter', S.hsn_enc_uuid), new_id)
+        self.assertEqual(self.col('creator', 'encounter_provider', S.hsn_ep_uuid), new_id)
+        self.assertEqual(self.col('provider_id', 'encounter_provider', S.hsn_ep_uuid), new_prov)
+        self.assertIsNone(self.user_id(S.hsn_user_uuid))
+        self.assertEqual(self.one("select count(*) from users;"), '5')
+        self.assertEqual(self.col('creator', 'encounter', S.central_enc_uuid), 3)
+
+    def test_dry_run_changes_nothing(self):
+        self.db.run(fake_site.case2_seed_sql() + fake_site.add_sspe(self.site))
+        before = self.snapshot()
+        plans, out = self.fix(apply=False)
+        self.assertEqual(self.snapshot(), before)
+        key = self.site.site_user_uuid
+        counts, done = actions.parse_counts(out)
+        self.assertEqual(done, [key])
+        self.assertGreater(sum(n for _, _, _, n in counts[key]), 10)
+        details = actions.parse_details(out)
+        self.assertEqual(details.later_sites, {key: ['sspe']})
+        self.assertEqual(details.encounter_locations, {key: [('Test Clinic', 1)]})   # not the SSPE encounter
+        # the same plan applied gives the same counts
+        rows = self.db.run(actions.run_script(plans, True))
+        self.assertEqual(actions.parse_counts(rows)[0], counts)
+
+    def test_failure_part_way_then_rerun(self):
+        S = fake_site.FakeSite
+        self.db.run(fake_site.add_hsn(self.site, same_person=False))
+        self.as_case1(hsn='rjeanty-hsn')
+        ini = self.site.settings_path
+        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                                % S.central_user_uuid)
+        with self.assertRaises(db.MysqlError) as cm:
+            self.fix(fault=1)
+        self.assertIn('1146', cm.exception.message)
+        self.assertEqual(actions.parse_counts(cm.exception.rows)[1], [S.site_user_uuid])
+        cange_id = self.user_id(S.site_user_uuid)
+        self.assertIsNotNone(cange_id)
+        self.assertIsNone(self.user_id(S.hsn_user_uuid))
+        self.assertEqual(self.col('creator', 'encounter', S.enc1_uuid), cange_id)
+        self.assertEqual(self.col('creator', 'encounter', S.hsn_enc_uuid), 3)
+        x_before = self.db.run("select * from users where user_id = 3;")
+        # the rerun completes HSN and changes nothing for Cange
+        plans, out = self.fix()
+        counts, done = actions.parse_counts(out)
+        self.assertEqual(done, [S.site_user_uuid, S.hsn_user_uuid])
+        self.assertEqual({n for _, _, _, n in counts[S.site_user_uuid]}, {0})
+        self.assertEqual([p.passwords for p in plans][0], [])
+        self.assertEqual([u for u, _ in plans[1].passwords], ['rjeanty-hsn'])
+        self.assertEqual(self.db.run("select * from users where user_id = 3;"), x_before)
+        hsn_id = self.user_id(S.hsn_user_uuid)
+        self.assertEqual(self.col('creator', 'encounter', S.hsn_enc_uuid), hsn_id)
+        self.assertEqual(self.col('creator', 'encounter', S.enc1_uuid), cange_id)
+        self.assertEqual(self.one("select retired from users where user_id = 3;"), '1')
+
+    def test_same_person_two_sites(self):
+        S = fake_site.FakeSite
+        self.db.run(fake_site.add_hsn(self.site))
+        self.as_case1(hsn='rjeanty-hsn')   # a later row's new_username is not used
+        plans, out = self.fix()
+        self.assertEqual(len(plans), 1)
+        self.assertEqual([u for u, _ in plans[0].passwords], ['rjeanty-cange'])
+        self.assertEqual(actions.parse_counts(out)[1], [S.site_user_uuid])
+        new_id = self.user_id(S.site_user_uuid)
+        new_prov = self.provider_id(S.site_provider_uuid)
+        self.assertIsNone(self.user_id(S.hsn_user_uuid))
+        self.assertEqual(self.one("select count(*) from users where person_id = (select person_id from users "
+                                  "where user_id = %d);" % new_id), '1')
+        self.assertEqual(self.col('creator', 'encounter', S.enc1_uuid), new_id)
+        self.assertEqual(self.col('creator', 'encounter', S.hsn_enc_uuid), new_id)
+        self.assertEqual(self.col('provider_id', 'encounter_provider', S.hsn_ep_uuid), new_prov)
+        self.assertEqual(self.col('orderer', 'orders', S.order_uuid), new_prov)
+        self.assertEqual(self.one("select username from users where user_id = 3;"), 'rjeanty')
+
+
 if __name__ == '__main__':
     unittest.main()

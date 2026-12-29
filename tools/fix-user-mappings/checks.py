@@ -213,14 +213,29 @@ def _export_person(settings: Settings, r: Row) -> Optional[str]:
 
 
 def later_site_problems(groups: List[Group], settings: Settings, site: Optional[str] = None) -> List[str]:
-    """Case 2 rows missing what their since-merge moves need from each site merged later: that site's
+    """Case 2 rows missing what their since-merge moves need from each site merged later: [general] merges
+    (with the row's site in it, and a section for every merge listed after it), and each later site's
     user_mappings and provider_mappings files and its export directories (the records it imported under X / P
     are left alone, see actions.later_site_entries). With `site`, only that site's rows are checked."""
     problems: List[str] = []
+
+    def add(r, reason):
+        p = '%s %s: %s' % (r.site, r.username, reason)
+        if p not in problems:
+            problems.append(p)
+
     for g, rows in select_site(groups, site):
         for r in rows:
             if r.case != '2':
                 continue
+            if not settings.merges:
+                add(r, 'case 2 needs [general] merges (every merge into ZL Central, in order)')
+            elif r.site not in settings.merges:
+                add(r, 'case 2 needs %s in [general] merges' % r.site)
+            else:
+                for m in settings.merges[settings.merges.index(r.site) + 1:]:
+                    if m not in settings.sites:
+                        add(r, 'case 2 needs a settings section for later merge %s' % m)
             for later in settings.sites.values():
                 if later.merge_time <= settings.sites[r.site].merge_time:
                     continue
@@ -232,6 +247,18 @@ def later_site_problems(groups: List[Group], settings: Settings, site: Optional[
                     if p not in problems:
                         problems.append(p)
     return problems
+
+
+def case2_group_problems(groups: List[Group], site: Optional[str] = None) -> List[str]:
+    """Case 2 rows whose ZL Central account another, unlinked group also maps: the swap gives X's login to one
+    person only, so such rows must be linked with same_person_as or marked manual. With `site`, only that
+    site's rows are reported."""
+    groups_per_account: Dict[str, int] = {}
+    for g in groups:
+        groups_per_account[g.central_user_uuid] = groups_per_account.get(g.central_user_uuid, 0) + 1
+    return ['%s %s: case 2 but another unlinked row maps the same ZL Central account' % (r.site, r.username)
+            for g, rows in select_site(groups, site) if groups_per_account[g.central_user_uuid] > 1
+            for r in rows if r.case == '2']
 
 
 def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Optional[str] = None) -> List[str]:
@@ -256,6 +283,7 @@ def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Option
     _, log_problems = _retired_logs(settings, (r.site for g, _ in selected for r in g.rows))
     problems.extend(log_problems)
     problems.extend(later_site_problems(groups, settings, site))
+    problems.extend(case2_group_problems(groups, site))
     for g, rows in selected:
         o = g.owner
         own = _own_account(o, f)
