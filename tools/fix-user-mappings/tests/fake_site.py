@@ -19,6 +19,9 @@ LOCAL_JULY = '2026-07-15 11:00:00'
 LATER = '2026-11-05 09:00:00'               # after the merge (merge_time below is 2026-10-22)
 
 
+LOGIN_MS = 1793872800000  # 2026-11-05T09:00Z-ish: after the Cange merge (2026-10-22), before HSN (2026-12-10)
+
+
 def uid(name: str) -> str:
     """A made-up uuid-shaped id from a short name."""
     return str(_uuid.uuid5(_uuid.NAMESPACE_URL, 'fix-user-mappings-test/' + name))
@@ -57,6 +60,10 @@ class FakeSite:
     role_uuid = uid('enc-role')
     concept_uuid = uid('concept-1')
     late_ep_uuid = uid('enc-prov-late')
+    # second site (add_hsn): the same person, merged later
+    hsn_user_uuid = uid('hsn-rosaline')
+    hsn_person_uuid = uid('hsn-rosaline-person')
+    hsn_provider_uuid = uid('hsn-rosaline-prov')
 
 
 def _ref(u):
@@ -131,7 +138,8 @@ insert into users (user_id, system_id, username, password, salt, creator, date_c
   (2, 'ccIntegrationUser', 'ccIntegrationUser', 'x', 'x', 1, '2020-01-01 00:00:00', 2, '%(u_int)s'),
   (3, 'rjeanty', 'rjeanty', 'x', 'x', 1, '2020-01-01 00:00:00', 3, '%(central_user)s'),
   (4, 'wdorvil', 'wdorvil', 'x', 'x', 3, '%(t)s', 4, '%(wilner)s');
-insert into user_property (user_id, property, property_value) values (3, 'defaultLocale', 'fr');
+insert into user_property (user_id, property, property_value) values (3, 'defaultLocale', 'fr'),
+  (3, 'lastLoginTimestamp', '%(login_ms)s');
 insert into role (role, description, uuid) values
   ('System Developer', 'all', '%(r1)s'), ('Provider', 'clinician', '%(r2)s');
 insert into user_role (user_id, role) values (1, 'System Developer'), (2, 'System Developer'),
@@ -169,7 +177,7 @@ insert into medication_dispense (patient_id, encounter_id, concept, dispenser, c
   values (5, 1, 1, 1, 3, '%(t)s', '%(dispense)s');
 set foreign_key_checks = 1;
 """ % dict(
-        t=LOCAL_T, t2=LOCAL_T2, july=LOCAL_JULY, visit2=S.visit2_uuid, dispense=S.dispense_uuid, later=LATER, patient=S.patient_uuid, visit=S.visit_uuid, enc1=S.enc1_uuid,
+        login_ms=LOGIN_MS, t=LOCAL_T, t2=LOCAL_T2, july=LOCAL_JULY, visit2=S.visit2_uuid, dispense=S.dispense_uuid, later=LATER, patient=S.patient_uuid, visit=S.visit_uuid, enc1=S.enc1_uuid,
         enc2=S.enc2_uuid, obs1=S.obs1_uuid, obs2=S.obs2_uuid, obs3=S.obs3_uuid, order=S.order_uuid,
         role=S.role_uuid, concept=S.concept_uuid, central_user=S.central_user_uuid,
         central_prov=S.central_provider_uuid, wilner=S.wilner_uuid, ep_late=S.late_ep_uuid,
@@ -177,3 +185,18 @@ set foreign_key_checks = 1;
         n_central=uid('n-central'), n_patient=uid('name-1'), u_admin=uid('u-admin'), u_int=uid('u-int'),
         r1=uid('role-1'), r2=uid('role-2'), pr=uid('prov-role'), ep1=uid('ep-1'))
     return FakeSite(tmp / 'settings.ini', tmp / 'cange.csv', exp, seed)
+
+
+def add_hsn(site: FakeSite):
+    """Add a second site, HSN: the same person (same_person_as cange), case 2, its own site ids and export."""
+    S = FakeSite
+    tmp = site.settings_path.parent
+    _write(site.export_dir.parent / 'export-hsn' / 'mapped_to_existing' / (S.hsn_user_uuid + '_user.json'),
+           {'uuid': S.hsn_user_uuid, 'person': {'uuid': S.hsn_person_uuid}, **_audit(S.wilner_uuid)})
+    (tmp / 'hsn.csv').write_text(
+        'username,case,new_username,reuse_account_uuid,same_person_as,central_user_uuid,central_provider_uuid,'
+        'site_user_uuid,site_person_uuid,site_provider_uuid\n'
+        'rosaline,2,,,cange,%s,%s,%s,%s,%s\n' % (S.central_user_uuid, S.central_provider_uuid, S.hsn_user_uuid,
+                                                 S.hsn_person_uuid, S.hsn_provider_uuid))
+    with open(site.settings_path, 'a') as f:
+        f.write('\n[hsn]\ncsv = hsn.csv\nexports = export-hsn\nmerge_time = 2026-12-10T02:18Z\nfacility = Test Clinic\n')

@@ -14,6 +14,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent / 'tests'))
 
+import checks
 import db
 import exports
 import fake_site
@@ -98,6 +99,67 @@ class DbTest(IntegrationBase):
     def test_escapes_and_empty_string(self):
         rows = self.db.run("select 'x\\ty\\\\z', null, ''; select '';")
         self.assertEqual(rows, [['x\ty\\z', None, ''], ['']])
+
+
+class ChecksTest(IntegrationBase):
+    def load(self):
+        st = inputs.load_settings(self.site.settings_path)
+        rows = [r for s in st.sites.values() for r in inputs.load_rows(s)]
+        return st, inputs.build_groups(rows, st)
+
+    def problems(self, site=None):
+        st, groups = self.load()
+        return checks.db_problems(groups, st, self.db, site=site)
+
+    def test_checks_pass_on_fake_site(self):
+        self.assertEqual(self.problems(), [])
+        st, groups = self.load()
+        states, max_id = checks.load_state(groups, st, self.db)
+        s = states[self.site.central_user_uuid]
+        self.assertEqual((s.central_user_id, s.central_provider_id, s.central_person_id), (3, 1, 3))
+        self.assertTrue(s.logged_in_since_merge)
+        self.assertFalse(s.retired_before_merge)
+        self.assertIsNone(s.existing_new_account_id)
+        self.assertFalse(s.swap_done)
+        self.assertEqual(max_id, 4)
+
+    def test_later_site_first_fails(self):
+        fake_site.add_hsn(self.site)
+        self.assertEqual(self.problems(), [])
+        self.assertEqual(self.problems('cange'), [])
+        self.assertEqual(self.problems('hsn'), ['hsn rosaline: run cange first'])
+        # once Cange's account exists the HSN row is fine
+        self.db.run("insert into users (system_id, username, creator, date_created, person_id, uuid) "
+                    "values ('9-1', 'rosaline', 1, now(), 1, '%s');" % self.site.site_user_uuid)
+        self.db.run("insert into person (person_id, gender, creator, date_created, uuid) values "
+                    "(50, 'F', 1, now(), '%s');" % self.site.site_person_uuid)
+        self.assertEqual(self.problems('hsn'), [])
+
+    def test_username_taken_case_insensitive(self):
+        self.site.csv_path.write_text(self.site.csv_path.read_text().replace(
+            'rosaline,2,,,', 'rosaline,1,RJeanty-hsn,,'))
+        self.assertEqual(self.problems(), [])
+        self.db.run("insert into users (system_id, username, creator, date_created, person_id, uuid) "
+                    "values ('9-1', 'rjeanty-hsn', 1, now(), 1, 'other-uuid');")
+        self.assertEqual(self.problems(), ['cange rosaline: new_username is already taken on the target'])
+
+    def test_central_provider_other_person(self):
+        self.db.run("update provider set person_id = 4 where provider_id = 1;")
+        self.assertEqual(self.problems(), ['cange rosaline: ZL Central provider belongs to another person than the user'])
+
+    def test_site_person_already_on_target(self):
+        self.db.run("update person set uuid = '%s' where person_id = 4;" % self.site.site_person_uuid)
+        self.assertEqual(self.problems(), ['cange rosaline: site_person_uuid already exists on the target'])
+
+    def test_case2_without_login(self):
+        self.db.run("delete from user_property where property = 'lastLoginTimestamp';")
+        self.assertEqual(self.problems(),
+                         ['cange rosaline: case 2 but the ZL Central account has not logged in since the merge'])
+
+    def test_reuse_missing(self):
+        self.site.csv_path.write_text(self.site.csv_path.read_text().replace(
+            'rosaline,2,,,', 'rosaline,1,,%s,' % fake_site.uid('no-such-account')))
+        self.assertEqual(self.problems(), ['cange rosaline: reuse_account_uuid not found on the target'])
 
 
 if __name__ == '__main__':
