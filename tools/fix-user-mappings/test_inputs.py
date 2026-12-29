@@ -130,6 +130,13 @@ class OfflineProblemsTest(unittest.TestCase):
         self.one([valid(case='1'), valid(site='hsn', case='2', username='wdorvil')], 'same case')
         self.one([valid(new_username='')], 'new_username')
 
+    def test_offline_problems_empty_ids(self):
+        self.one([valid(central='')], 'central_user_uuid is empty')
+        self.one([valid(spr='')], 'site_provider_uuid is empty')
+        p = self.problems([valid(case='2', new_username='', central='', su='', sp='', cp='', spr='')])
+        self.assertEqual(len(p), 5, p)
+        self.assertEqual(self.problems([row(case='manual', new_username='', central='')]), [])
+
     def test_reuse_satisfies_new_username(self):
         self.assertEqual(self.problems([valid(new_username='', reuse=U[5])]), [])
 

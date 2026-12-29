@@ -17,6 +17,8 @@ ROW_COLUMNS = ['username', 'case', 'new_username', 'reuse_account_uuid', 'same_p
                'site_person_uuid', 'site_provider_uuid']
 ID_COLUMNS = ['reuse_account_uuid', 'central_user_uuid', 'central_provider_uuid',
               'site_user_uuid', 'site_person_uuid', 'site_provider_uuid']
+REQUIRED_IDS = {'central_user_uuid', 'central_provider_uuid', 'site_user_uuid',
+                'site_person_uuid', 'site_provider_uuid'}  # needed on every case 1 and 2 row
 SITE_KEYS = {'csv', 'exports', 'merge_time', 'facility', 'retired_log'}
 REQUIRED_SITE_KEYS = ['csv', 'exports', 'merge_time', 'facility']
 
@@ -141,6 +143,8 @@ def offline_problems(rows: List[Row], settings: Settings) -> List[str]:
             add(r, 'case must be 1, 2 or manual')
         for col in ID_COLUMNS:
             v = getattr(r, col)
+            if not v and r.case in ('1', '2') and col in REQUIRED_IDS:
+                add(r, '%s is empty' % col)
             if v and not re.fullmatch(r'[0-9a-fA-F-]{36}', v):
                 add(r, '%s is not a uuid' % col)
         if r.reuse_account_uuid and r.case != '1':
