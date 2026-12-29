@@ -102,9 +102,9 @@ class ExportsTest(unittest.TestCase):
             'medicationDispenses': [{'uuid': disp, 'dispenser': ref(SP), **audit(OTHER)}]})
         got = self.collect()
         self.assertEqual(sorted(got, key=lambda e: e.table), [
-            Entry('encounter_provider', ('encounter', enc, SP, role), 'provider_id', SP, None),
-            Entry('medication_dispense', (disp,), 'dispenser', SP, None),
-            Entry('orders', (ord_,), 'orderer', SP, None)])
+            Entry('encounter_provider', ('encounter', enc, SP, role), 'provider_id', SP, L),
+            Entry('medication_dispense', (disp,), 'dispenser', SP, L),
+            Entry('orders', (ord_,), 'orderer', SP, L)])
 
     def test_address_keyed_by_person_and_date(self):
         self.write('p_patient.json', {'patient': {'uuid': PERSON, 'person': {

@@ -4,6 +4,7 @@ FIX_TEST_MYSQL is a mysql command ending in the database name, e.g.
   docker exec -i hai1309-test-mysql env MYSQL_PWD=pw-9f3k mysql -uroot fixum_db
 setUp recreates that database through the same command minus its last word (no database selected).
 """
+import json
 import os
 import shlex
 import sys
@@ -14,11 +15,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 sys.path.insert(0, str(Path(__file__).parent / 'tests'))
 
+import actions
 import checks
 import db
 import exports
 import fake_site
 import inputs
+import passwords
 
 COMMAND = os.environ.get('FIX_TEST_MYSQL', '')
 
@@ -244,6 +247,131 @@ class ChecksTest(IntegrationBase):
         st, groups = self.load()
         s = checks.load_state(groups, st, self.db)[0][self.site.site_user_uuid]
         self.assertTrue(s.retired_before_merge)
+
+
+class Case1Test(IntegrationBase):
+    """Case 1 SQL on the fake site: create the site person's account, move what the export says."""
+
+    def setUp(self):
+        super().setUp()
+        self.st = inputs.load_settings(self.site.settings_path)
+        self.cange = self.st.sites['cange']
+        self.row = inputs.load_rows(self.cange)[0]
+        self.schema = db.discover_schema(self.db)
+        self.entries = exports.collect_entries(self.cange.exports, {self.row.site_user_uuid},
+                                               {self.row.site_provider_uuid}, self.st.server_timezone)
+        self.key = self.row.site_user_uuid
+        mapped = self.site.export_dir / 'mapped_to_existing'
+        self.export_user = json.loads((mapped / (self.row.site_user_uuid + '_user.json')).read_text())
+        self.export_provider = json.loads((mapped / (self.row.site_provider_uuid + '_provider.json')).read_text())
+
+    def one(self, sql):
+        return self.db.run(sql)[0][0]
+
+    def counts(self, out):
+        return {(t, c): int(n) for t, c, src, n in [r[1:] for r in db.tagged(out, 'COUNT')]}
+
+    def moves(self):
+        return (actions.load_entries_sql(self.entries, self.key)
+                + actions.export_moves_sql(self.key, self.schema, 3, 1, self.entries))
+
+    def create(self, username='rjeanty-cange', lock_reason=None):
+        self.password, self.salt = passwords.random_password(), passwords.new_salt()
+        return actions.create_account_sql(self.row, self.cange, self.export_user, 'admin', username, self.password,
+                                          self.salt, passwords.luhn_system_id(5), lock_reason=lock_reason,
+                                          export_provider=self.export_provider)
+
+    def test_case1_apply(self):
+        out = self.db.run(self.create() + self.moves())
+        u = self.db.run("select user_id, username, password, salt, person_id, system_id, retired from users "
+                        "where uuid = '%s';" % self.site.site_user_uuid)[0]
+        new_id = int(u[0])
+        self.assertEqual(u[1], 'rjeanty-cange')
+        self.assertEqual(u[2], passwords.openmrs_hash(self.password, self.salt))
+        self.assertEqual((u[5], u[6]), (passwords.luhn_system_id(5), '0'))
+        props = dict(self.db.run("select property, property_value from user_property where user_id = %d;" % new_id))
+        self.assertEqual(props, {'forcePassword': 'true', 'allowedVisitLocations': 'Test Clinic',
+                                 'defaultLocale': 'fr'})
+        self.assertEqual(self.db.run("select role from user_role where user_id = %d;" % new_id), [['Provider']])
+        person = self.db.run("select p.uuid, p.gender, n.uuid, n.given_name, a.uuid, a.value from person p "
+                             "join person_name n on n.person_id = p.person_id "
+                             "join person_attribute a on a.person_id = p.person_id where p.person_id = %s;" % u[4])
+        self.assertEqual(person, [[self.site.site_person_uuid, 'F', self.site.site_name_uuid, 'Rosemie',
+                                   self.site.site_phone_uuid, '37123456']])
+        prov = self.db.run("select provider_id, person_id, identifier, provider_role_id from provider "
+                           "where uuid = '%s';" % self.site.site_provider_uuid)[0]
+        self.assertEqual(prov[1:], [u[4], None, '1'])   # identifier 'rjeanty' is taken by Central's provider
+        new_prov = int(prov[0])
+        S = fake_site.FakeSite
+        creator = lambda table, uuid: int(self.one("select creator from %s where uuid = '%s';" % (table, uuid)))
+        for table, uuid in [('encounter', S.enc1_uuid), ('encounter', S.enc2_uuid), ('obs', S.obs1_uuid),
+                            ('obs', S.obs3_uuid), ('person_name', fake_site.uid('name-1')),
+                            ('person', S.patient_uuid), ('visit', S.visit_uuid), ('visit', S.visit2_uuid),
+                            ('orders', S.order_uuid), ('medication_dispense', S.dispense_uuid),
+                            ('users', S.wilner_uuid), ('encounter_provider', fake_site.uid('ep-1')),
+                            ('encounter_provider', S.other_ep_uuid)]:
+            self.assertEqual(creator(table, uuid), new_id, (table, uuid))
+        self.assertEqual(int(self.one("select creator from patient where patient_id = 5;")), new_id)
+        self.assertEqual(creator('obs', S.obs2_uuid), 4)                     # Wilner's
+        self.assertEqual(self.one("select changed_by from encounter where uuid = '%s';" % S.enc2_uuid), '3')
+        self.assertEqual(self.one("select voided_by from obs where uuid = '%s';" % S.obs3_uuid), '3')
+        self.assertEqual(creator('concept', S.concept_uuid), 3)
+        self.assertEqual(creator('encounter', S.other_site_enc_uuid), 3)
+        ep = dict(self.db.run("select uuid, concat(provider_id, '/', creator) from encounter_provider;"))
+        self.assertEqual(ep[fake_site.uid('ep-1')], '%d/%d' % (new_prov, new_id))
+        self.assertEqual(ep[S.late_ep_uuid], '1/3')
+        self.assertEqual(ep[S.other_ep_uuid], '2/%d' % new_id)
+        self.assertEqual(int(self.one("select orderer from orders where uuid = '%s';" % S.order_uuid)), new_prov)
+        self.assertEqual(int(self.one("select dispenser from medication_dispense where uuid = '%s';"
+                                      % S.dispense_uuid)), new_prov)
+        c = self.counts(out)
+        self.assertEqual(c[('encounter_provider', 'provider_id')], 1)
+        self.assertEqual(c[('encounter', 'changed_by')], 0)
+        # a rerun finds the account and changes nothing
+        again = self.db.run(actions.reuse_account_sql(self.row, self.site.site_user_uuid, self.cange, 'admin',
+                                                      self.export_provider) + self.moves())
+        self.assertEqual(set(self.counts(again).values()), {0})
+        self.assertEqual(self.one("select count(*) from provider;"), '3')
+
+    def test_case1_locked(self):
+        self.db.run(self.create(lock_reason='Temp - HAI-1349 user fix'))
+        self.assertEqual(self.db.run("select retired, retire_reason, retired_by from users where uuid = '%s';"
+                                     % self.site.site_user_uuid), [['1', 'Temp - HAI-1349 user fix', '1']])
+
+    def test_case1_reactivated_retired_and_wiped(self):
+        self.db.run("update users set password = 'h', salt = 's', secret_question = 'q', secret_answer = 'a' "
+                    "where user_id = 3;"
+                    "insert into user_property values (3, 'authentication.secondaryType', 'totp'), "
+                    "(3, 'authentication.totp.secret', 'abc'), (3, 'allowedVisitLocations', 'Test Clinic');")
+        self.db.run(self.create() + self.moves() + actions.retire_and_wipe_sql(3, 'admin', actions.REACTIVATED_REASON))
+        self.assertEqual(self.db.run("select retired, retired_by, retire_reason, password, salt, secret_question, "
+                                     "secret_answer, date_retired is not null from users where user_id = 3;"),
+                         [['1', '1', actions.REACTIVATED_REASON, None, None, None, None, '1']])
+        props = sorted(p for (p,) in self.db.run("select property from user_property where user_id = 3;"))
+        self.assertEqual(props, ['allowedVisitLocations', 'defaultLocale', 'lastLoginTimestamp'])
+
+    def test_reuse_with_and_without_provider(self):
+        S = fake_site.FakeSite
+        # Wilner's account has no provider: one is made on his person with the site provider uuid
+        self.db.run(actions.reuse_account_sql(self.row, S.wilner_uuid, self.cange, 'admin', self.export_provider)
+                    + self.moves())
+        prov = self.db.run("select provider_id, person_id, provider_role_id from provider where uuid = '%s';"
+                           % S.site_provider_uuid)
+        self.assertEqual([p[1:] for p in prov], [['4', '1']])
+        self.assertEqual(self.one("select creator from encounter where uuid = '%s';" % S.enc1_uuid), '4')
+        self.assertEqual(self.one("select orderer from orders where uuid = '%s';" % S.order_uuid), prov[0][0])
+        self.assertEqual(self.one("select count(*) from users where uuid = '%s';" % S.site_user_uuid), '0')
+
+    def test_reuse_existing_provider(self):
+        S = fake_site.FakeSite
+        self.db.run("insert into provider (provider_id, person_id, identifier, creator, date_created, uuid) "
+                    "values (9, 4, 'wdorvil', 1, now(), '%s');" % fake_site.uid('wilner-prov'))
+        self.db.run(actions.reuse_account_sql(self.row, S.wilner_uuid, self.cange, 'admin', self.export_provider)
+                    + self.moves())
+        self.assertEqual(self.one("select count(*) from provider where uuid = '%s';" % S.site_provider_uuid), '0')
+        self.assertEqual(self.one("select orderer from orders where uuid = '%s';" % S.order_uuid), '9')
+        self.assertEqual(self.one("select provider_id from encounter_provider where uuid = '%s';"
+                                  % fake_site.uid('ep-1')), '9')
 
 
 if __name__ == '__main__':

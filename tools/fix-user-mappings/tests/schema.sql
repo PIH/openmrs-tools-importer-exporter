@@ -47,6 +47,7 @@ create table person_name (
   person_id int not null,
   preferred tinyint(1) not null default 0,
   given_name varchar(50) null,
+  middle_name varchar(50) null,
   family_name varchar(50) null,
   creator int not null, date_created datetime not null,
   changed_by int null, date_changed datetime null,

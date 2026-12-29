@@ -60,6 +60,14 @@ class FakeSite:
     role_uuid = uid('enc-role')
     concept_uuid = uid('concept-1')
     late_ep_uuid = uid('enc-prov-late')
+    other_ep_uuid = uid('enc-prov-other')     # on enc-1, another provider, entered by the site user
+    other_provider_uuid = uid('other-prov')
+    other_site_enc_uuid = uid('enc-other-site')  # made by another site's user mapped to Central rjeanty
+    site_name_uuid = uid('site-rosaline-name')
+    site_phone_uuid = uid('site-rosaline-phone')
+    phone_type_uuid = uid('phone-type')
+    provider_role_uuid = uid('prov-role')
+    provider_user_role_uuid = uid('role-2')   # role 'Provider'
     # second site (add_hsn): the same person, merged later
     hsn_user_uuid = uid('hsn-rosaline')
     hsn_person_uuid = uid('hsn-rosaline-person')
@@ -88,12 +96,18 @@ def build(tmp: Path) -> FakeSite:
     exp = tmp / 'export'
     # site user file (mapped to Central) and an imported, non-mapped user
     _write(exp / 'mapped_to_existing' / (S.site_user_uuid + '_user.json'),
-           {'uuid': S.site_user_uuid, 'person': {'uuid': S.site_person_uuid, 'names': [
-               {'givenName': 'Rosemie', 'familyName': 'Jean'}]}, **_audit(S.wilner_uuid)})
+           {'uuid': S.site_user_uuid, 'username': 'rjeanty', 'roles': [_ref(S.provider_user_role_uuid)],
+            'userProperties': {'defaultLocale': 'fr', 'lastLoginTimestamp': '1'},
+            'person': {'uuid': S.site_person_uuid, 'gender': 'F', 'names': [
+                {'uuid': S.site_name_uuid, 'preferred': True, 'givenName': 'Rosemie', 'familyName': 'Jean'}],
+                'attributes': [{'uuid': S.site_phone_uuid, 'value': '37123456',
+                                'attributeType': _ref(S.phone_type_uuid)}]},
+            **_audit(S.wilner_uuid)})
     _write(exp / ('%s_user.json' % S.wilner_uuid),
            {'uuid': S.wilner_uuid, 'person': {'uuid': uid('wilner-person')}, **_audit(S.site_user_uuid)})
     _write(exp / 'mapped_to_existing' / (S.site_provider_uuid + '_provider.json'),
-           {'uuid': S.site_provider_uuid, 'person': {'uuid': S.site_person_uuid}, **_audit(S.site_user_uuid)})
+           {'uuid': S.site_provider_uuid, 'identifier': 'rjeanty', 'providerRole': _ref(S.provider_role_uuid),
+            'person': {'uuid': S.site_person_uuid}, **_audit(S.site_user_uuid)})
     _write(exp / 'p1_patient.json', {
         'patient': {'uuid': S.patient_uuid, **_audit(S.site_user_uuid),
                     'person': {'uuid': S.patient_uuid, **_audit(S.site_user_uuid), 'names': [
@@ -103,6 +117,8 @@ def build(tmp: Path) -> FakeSite:
         'encounters': [
             {'uuid': S.enc1_uuid, **_audit(S.site_user_uuid),
              'encounterProviders': [{'provider': _ref(S.site_provider_uuid), 'encounterRole': _ref(S.role_uuid),
+                                     **_audit(S.site_user_uuid)},
+                                    {'provider': _ref(S.other_provider_uuid), 'encounterRole': _ref(S.role_uuid),
                                      **_audit(S.site_user_uuid)}],
              'obs': [{'uuid': S.obs1_uuid, **_audit(S.site_user_uuid), 'groupMembers': []},
                      {'uuid': S.obs2_uuid, **_audit(S.wilner_uuid), 'groupMembers': []},
@@ -147,7 +163,10 @@ insert into user_role (user_id, role) values (1, 'System Developer'), (2, 'Syste
 insert into providermanagement_provider_role (provider_role_id, name, creator, date_created, uuid)
   values (1, 'Clinician', 1, '2020-01-01 00:00:00', '%(pr)s');
 insert into provider (provider_id, person_id, identifier, provider_role_id, creator, date_created, uuid)
-  values (1, 3, 'rjeanty', 1, 1, '2020-01-01 00:00:00', '%(central_prov)s');
+  values (1, 3, 'rjeanty', 1, 1, '2020-01-01 00:00:00', '%(central_prov)s'),
+         (2, 1, 'other', 1, 1, '2020-01-01 00:00:00', '%(other_prov)s');
+insert into person_attribute_type (person_attribute_type_id, name, creator, date_created, uuid)
+  values (1, 'Telephone Number', 1, '2020-01-01 00:00:00', '%(phone_type)s');
 insert into encounter_role (encounter_role_id, name, creator, date_created, uuid)
   values (1, 'Clinician', 1, '2020-01-01 00:00:00', '%(role)s');
 insert into concept (concept_id, short_name, creator, date_created, uuid)
@@ -163,8 +182,12 @@ insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, c
 insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, date_created,
                        changed_by, date_changed, uuid)
   values (2, 5, 1, '%(t)s', 3, '%(t)s', 3, '%(later)s', '%(enc2)s');
+-- another site's record: its own site user was mapped to Central rjeanty too (same date on purpose)
+insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, date_created, uuid)
+  values (3, 5, 1, '%(t)s', 3, '%(t)s', '%(enc_other_site)s');
 insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, date_created, uuid)
-  values (1, 1, 1, 3, '%(t)s', '%(ep1)s'), (1, 1, 1, 3, '%(later)s', '%(ep_late)s');
+  values (1, 1, 1, 3, '%(t)s', '%(ep1)s'), (1, 1, 1, 3, '%(later)s', '%(ep_late)s'),
+         (1, 2, 1, 3, '%(t)s', '%(ep_other)s');
 insert into obs (person_id, concept_id, encounter_id, obs_datetime, creator, date_created, uuid) values
   (5, 1, 1, '%(t)s', 3, '%(t)s', '%(obs1)s'),
   (5, 1, 1, '%(t)s', 4, '%(t)s', '%(obs2)s');
@@ -183,7 +206,9 @@ set foreign_key_checks = 1;
         central_prov=S.central_provider_uuid, wilner=S.wilner_uuid, ep_late=S.late_ep_uuid,
         p_admin=uid('p-admin'), p_int=uid('p-int'), p_central=S.central_person_uuid, p_wilner=uid('wilner-person'),
         n_central=uid('n-central'), n_patient=uid('name-1'), u_admin=uid('u-admin'), u_int=uid('u-int'),
-        r1=uid('role-1'), r2=uid('role-2'), pr=uid('prov-role'), ep1=uid('ep-1'))
+        r1=uid('role-1'), r2=S.provider_user_role_uuid, pr=S.provider_role_uuid, ep1=uid('ep-1'),
+        other_prov=S.other_provider_uuid, phone_type=S.phone_type_uuid, enc_other_site=S.other_site_enc_uuid,
+        ep_other=S.other_ep_uuid)
     return FakeSite(tmp / 'settings.ini', tmp / 'cange.csv', exp, seed)
 
 

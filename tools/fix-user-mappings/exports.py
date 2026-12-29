@@ -1,8 +1,9 @@
 """Export entries of fix-user-mappings (HAI-1349): which columns of which records held a site user or provider.
 
 Reads the site's export files (patient, person, user, provider, relationship JSON) and lists every
-(table, record key, column) whose value is a wanted site user or provider, with the paired audit date in
-server-local time. The layout follows what src/services/exporterService.js writes. No database access.
+(table, record key, column) whose value is a wanted site user or provider, with the paired audit date (for a
+provider column, the record's dateCreated) in server-local time. The layout follows what
+src/services/exporterService.js writes. No database access.
 """
 import json
 import re
@@ -151,7 +152,8 @@ def _walk(node, rec, ctx, users, providers, tz, out):
             for column, field in node['providers']:
                 u = _uuid_of(rec.get(field))
                 if u in providers:
-                    out.append(Entry(node['table'], key, column, u, None))
+                    # dated by the record's creation: tells an encounter provider from a later one with the same key
+                    out.append(Entry(node['table'], key, column, u, _local_date(rec, 'dateCreated', tz)))
     for field, child in node['children'].items():
         value = rec.get(field)
         for item in (value if isinstance(value, list) else [value]):
