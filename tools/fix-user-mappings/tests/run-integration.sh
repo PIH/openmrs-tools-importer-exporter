@@ -9,4 +9,4 @@ trap '"$TESTDB" down' EXIT
 "$TESTDB" sql mysql "create database if not exists fixum_db character set utf8" >/dev/null
 cd "$TOOL"
 FIX_TEST_MYSQL="docker exec -i hai1309-test-mysql env MYSQL_PWD=pw-9f3k mysql -uroot fixum_db" \
-  python3 -m unittest test_integration "$@"
+  python3 -m unittest ${@:-test_integration}

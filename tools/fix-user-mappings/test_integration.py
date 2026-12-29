@@ -814,3 +814,193 @@ class TransactionTest(IntegrationBase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class CliTest(IntegrationBase):
+    """fix_user_mappings.main() against the fake site (the case 2 row rjeanty, optionally more)."""
+
+    def setUp(self):
+        super().setUp()
+        self.db.run(fake_site.case2_seed_sql())
+        self.out = Path(self.tmp.name) / 'out'
+        self.out.mkdir()
+
+    def run_cli(self, *args, apply=False, confirm=None, include_case2=False):
+        import contextlib
+        import io
+        import fix_user_mappings
+        argv = ['--settings', str(self.site.settings_path), '--mysql', COMMAND, '--out', str(self.out)]
+        if apply:
+            argv.append('--apply')
+        if confirm is not None:
+            argv += ['--confirm-db', confirm]
+        if include_case2:
+            argv.append('--include-case2')
+        argv += list(args)
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(err):
+            try:
+                code = fix_user_mappings.main(argv)
+            except SystemExit as e:
+                code = e.code
+        self.stdout = buf.getvalue() + err.getvalue()
+        return code
+
+    def files(self, prefix):
+        return sorted(self.out.glob(prefix + '*'))
+
+    def read_csv(self, path):
+        import csv
+        with open(path, newline='', encoding='utf-8') as f:
+            return list(csv.DictReader(f))
+
+    def assertNoSecrets(self, *extra):
+        for word in ('rjeanty', 'Rosaline', 'wdorvil', 'Wilner') + extra:
+            self.assertNotIn(word, self.stdout)
+
+    def as_case1_with_hsn(self):
+        S = fake_site.FakeSite
+        self.db.run(fake_site.add_hsn(self.site, same_person=False))
+        csv = self.site.csv_path
+        csv.write_text(csv.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        p = self.site.settings_path.parent / 'hsn.csv'
+        p.write_text(p.read_text().replace('rjeanty,2,,', 'rjeanty,1,rjeanty-hsn,'))
+        ini = self.site.settings_path
+        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                                % S.central_user_uuid)
+
+    def test_cli_dry_run_files(self):
+        before = self.db.run("select count(*) from users;")
+        self.assertEqual(self.run_cli(), 0, self.stdout)
+        self.assertEqual(self.db.run("select count(*) from users;"), before)
+        for prefix in ('fix-plan-', 'fix-summary-', 'fix-case2-'):
+            for path in self.files(prefix):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600, path)
+        self.assertEqual(len(self.files('fix-plan-')), 3)   # csv, sql, entries tsv
+        self.assertEqual(self.files('fix-changes-'), [])
+        self.assertEqual(self.files('new-passwords-'), [])
+        summary = self.read_csv(self.files('fix-summary-')[0])
+        self.assertEqual(len(summary), 1)
+        self.assertEqual((summary[0]['site'], summary[0]['username'], summary[0]['case']), ('cange', 'rjeanty', '2'))
+        self.assertGreater(int(summary[0]['encounters_since_merge']), 0)
+        self.assertGreater(int(summary[0]['encounters_export']), 0)
+        plan = self.read_csv([p for p in self.files('fix-plan-') if p.suffix == '.csv'][0])
+        self.assertIn('since-merge', {r['source'] for r in plan})
+        sql = [p for p in self.files('fix-plan-') if p.suffix == '.sql'][0].read_text()
+        self.assertIn('-- entries: see fix-plan-', sql)
+        self.assertNotIn('INSERT INTO fix_entry', sql)
+        self.assertNoSecrets()
+
+    def test_cli_case2_file(self):
+        self.db.run(fake_site.add_sspe(self.site))
+        self.assertEqual(self.run_cli(), 0, self.stdout)
+        path = self.files('fix-case2-')[0]
+        rows = self.read_csv(path)
+        self.assertEqual(list(rows[0]), ['site', 'username', 'item', 'name', 'count'])
+        by_item = {}
+        for r in rows:
+            by_item.setdefault(r['item'], []).append((r['name'], r['count']))
+        self.assertIn(by_item['end_state'][0][0], ('retired', 'reset'))
+        self.assertEqual(by_item['later_site'], [('sspe', '')])
+        self.assertEqual(by_item['encounter_location'], [('Test Clinic', '1')])
+        self.assertEqual({r['site'] for r in rows}, {'cange'})
+        self.assertNoSecrets()
+
+    def test_cli_apply_requires_confirm_db(self):
+        snap = self.db.run("select count(*) from users; select count(*) from encounter;")
+        for confirm in (None, 'wrong_db'):
+            self.assertEqual(self.run_cli(apply=True, confirm=confirm, include_case2=True), 2)
+            self.assertEqual(self.db.run("select count(*) from users; select count(*) from encounter;"), snap)
+        self.assertEqual(self.files('fix-changes-'), [])
+        self.assertEqual(self.files('new-passwords-'), [])
+
+    def test_cli_problems_stop_everything(self):
+        csv = self.site.csv_path
+        csv.write_text(csv.read_text().replace('rjeanty,2,,,', 'rjeanty,1,,,'))   # case 1 without new_username
+        before = self.db.run("select count(*) from users;")
+        self.assertEqual(self.run_cli(), 1)
+        self.assertEqual(self.db.run("select count(*) from users;"), before)
+        problems = self.files('fix-problems-')
+        self.assertEqual(len(problems), 1)
+        self.assertEqual(problems[0].stat().st_mode & 0o777, 0o600)
+        self.assertIn('cange rjeanty: new_username is empty', problems[0].read_text())
+        self.assertEqual(self.files('fix-plan-'), [])
+        self.assertNoSecrets()
+
+    def test_cli_non_row_problem_written_as_is(self):
+        ini = self.site.settings_path
+        ini.write_text(ini.read_text().replace('acting_user = admin', 'acting_user = nobody'))
+        self.assertEqual(self.run_cli(), 1)
+        self.assertIn('acting user not found on the target', self.files('fix-problems-')[0].read_text())
+        self.assertNoSecrets('nobody')
+
+    def test_cli_apply_skips_case2_without_flag(self):
+        S = fake_site.FakeSite
+        before = self.db.run("select * from users order by user_id;")
+        self.assertEqual(self.run_cli(apply=True, confirm=self.database), 0, self.stdout)
+        self.assertEqual(self.db.run("select * from users order by user_id;"), before)
+        self.assertEqual(self.db.run("select count(*) from users where uuid = '%s';" % S.site_user_uuid), [['0']])
+        self.assertIn('1 case 2 group(s) skipped', self.stdout)
+        self.assertEqual(self.read_csv(self.files('fix-summary-')[0]), [])
+        notes = [r for r in self.read_csv(self.files('fix-case2-')[0]) if r['item'] == 'note']
+        self.assertEqual(len(notes), 1)
+        self.assertIn('reactivated', notes[0]['name'])
+        self.assertEqual(self.read_csv(self.files('new-passwords-')[0]), [])
+        self.assertNoSecrets()
+
+    def test_cli_apply_with_case2(self):
+        S = fake_site.FakeSite
+        self.assertEqual(self.run_cli(apply=True, confirm=self.database, include_case2=True), 0, self.stdout)
+        self.assertEqual(self.db.run("select username from users where uuid = '%s';" % S.site_user_uuid),
+                         [['rjeanty']])
+        for prefix in ('fix-changes-', 'new-passwords-', 'fix-summary-'):
+            files = self.files(prefix)
+            self.assertEqual(len(files), 1)
+            self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+        pw = self.read_csv(self.files('new-passwords-')[0])
+        self.assertEqual(list(pw[0]), ['username', 'temporary_password'])
+        self.assertNoSecrets(*[r['temporary_password'] for r in pw])
+
+    def test_cli_site_in_file_names(self):
+        self.assertEqual(self.run_cli('--site', 'cange'), 0, self.stdout)
+        self.assertTrue(self.files('fix-summary-cange-'))
+        self.assertTrue(self.files('fix-case2-cange-'))
+
+    def test_cli_mysql_error_part_way(self):
+        from unittest import mock
+        S = fake_site.FakeSite
+        self.as_case1_with_hsn()
+        real = actions.build_plans
+
+        def faulty(*a, **kw):
+            plans = real(*a, **kw)
+            plans[1].sql += 'SELECT * FROM no_such_table;\n'
+            return plans
+
+        with mock.patch.object(actions, 'build_plans', faulty):
+            self.assertEqual(self.run_cli(apply=True, confirm=self.database), 3, self.stdout)
+        self.assertIn('1 group(s) committed, 1 not', self.stdout)
+        self.assertIsNotNone(self.db.run("select user_id from users where uuid = '%s';" % S.site_user_uuid)[0])
+        self.assertEqual(self.db.run("select count(*) from users where uuid = '%s';" % S.hsn_user_uuid), [['0']])
+        changes = self.read_csv(self.files('fix-changes-')[0])
+        self.assertTrue(changes)
+        self.assertEqual({r['site'] for r in changes}, {'cange'})
+        pw = self.read_csv(self.files('new-passwords-')[0])
+        self.assertEqual([r['username'] for r in pw], ['rjeanty-cange'])
+        problems = self.files('fix-problems-')[0]
+        self.assertEqual(problems.stat().st_mode & 0o777, 0o600)
+        self.assertIn('1146', problems.read_text())
+        self.assertNoSecrets(pw[0]['temporary_password'])
+
+    def test_cli_locked_users(self):
+        import fix_user_mappings
+        self.db.run("update users set retired = 1, retire_reason = '%s' where user_id = 4;"
+                    % fix_user_mappings.LOCK_REASON)
+        self.assertEqual(self.run_cli(), 0, self.stdout)
+        self.assertIn('users are locked', self.stdout)
+
+    def test_cli_timings(self):
+        self.assertEqual(self.run_cli(), 0, self.stdout)
+        for phase in ('reading exports', 'checks', 'running the script', 'writing files'):
+            self.assertRegex(self.stdout, r'%s: [0-9.]+ s' % phase)
