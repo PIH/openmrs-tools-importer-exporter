@@ -1,8 +1,9 @@
 """Verify of fix-user-mappings (HAI-1349): read-only checks that an --apply run left each row as planned.
 
 One mysql session: the export entries loaded into the session's TEMPORARY fix_entry table (as
-actions.load_entries_sql does; MySQL 5.6 refuses that in a read-only transaction), then SET SESSION TRANSACTION
-READ ONLY and SELECTs only. Nothing on a real table changes, and
+actions.load_entries_sql does, with autocommit on; MySQL 5.6 refuses that in a read-only transaction), then
+SET SESSION TRANSACTION READ ONLY and START TRANSACTION READ ONLY, SELECTs only, and ROLLBACK. The explicit
+read-only transaction holds even when the client turns autocommit off. Nothing on a real table changes, and
 nothing is committed. Details hold counts and states only, never usernames or other values.
 
 Checks per row (names used in the CSV):
@@ -15,6 +16,9 @@ Checks per row (names used in the CSV):
   nothing_left_on_x    no export entry still holds X or P with the export's date
   since_merge_moved    case 2 owner: nothing X / P did between the merge and the swap is still on X / P
   retired_and_wiped    where the apply rules require it (see _retired_check)
+
+A case 2 group that has not run yet (no account with the owner's site user uuid, X not renamed to '-central')
+reports every check ok with detail 'case 2 not applied yet'; anything in between fails ('case 2 partly applied').
 """
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
@@ -25,6 +29,11 @@ from actions import _s, TOLERANCE_S
 from db import Mysql, Schema
 from exports import Entry
 from inputs import Group, Row, Settings
+
+
+NOT_APPLIED = 'case 2 not applied yet'
+NO_ENTRIES = 'no export entries'
+LOCKOUT_PROPERTIES = ('loginAttempts', 'lockoutTimestamp')
 
 
 @dataclass
@@ -137,18 +146,25 @@ def _group_sql(group: Group, rows: List[Row], state: Optional[checks.TargetState
              "(SELECT COUNT(*) FROM provider WHERE uuid = %s AND person_id = u.person_id) "
              "FROM users u LEFT JOIN person p ON p.person_id = u.person_id WHERE u.uuid = %s;\n"
            % (_s(key), _s(o.site_provider_uuid), acct)
-           # X: username, retired, login wiped (password, salt, secret), 2FA properties, forcePassword
+           # X: username, retired, login wiped (password, salt, secret), 2FA properties, forcePassword=true,
+           # loginAttempts / lockoutTimestamp, any forcePassword, and whether X's hash is the new account's
            + "SELECT 'X', %s, x.username, x.retired, x.password IS NOT NULL, x.salt IS NOT NULL, "
              "(x.secret_question IS NOT NULL OR x.secret_answer IS NOT NULL), "
              "(SELECT COUNT(*) FROM user_property WHERE user_id = x.user_id AND property IN (%s)), "
              "(SELECT COUNT(*) FROM user_property WHERE user_id = x.user_id AND property = 'forcePassword' "
-             "AND property_value = 'true') FROM users x WHERE x.uuid = %s;\n"
-           % (_s(key), ', '.join(_s(p) for p in actions.SECOND_FACTOR_PROPERTIES), _s(o.central_user_uuid)))
+             "AND property_value = 'true'), "
+             "(SELECT COUNT(*) FROM user_property WHERE user_id = x.user_id AND property IN (%s)), "
+             "(SELECT COUNT(*) FROM user_property WHERE user_id = x.user_id AND property = 'forcePassword'), "
+             "(x.password <=> (SELECT n.password FROM users n WHERE n.user_id = @v_user)) "
+             "FROM users x WHERE x.uuid = %s;\n"
+           % (_s(key), ', '.join(_s(p) for p in actions.SECOND_FACTOR_PROPERTIES),
+              ', '.join(_s(p) for p in LOCKOUT_PROPERTIES), _s(o.central_user_uuid)))
     for r in rows:
         label = _label(group, r)
         entries = actions._row_entries(entries_by_site, r)
         sql += ('SET @v_x = (SELECT user_id FROM users WHERE uuid = %s);\n' % _s(r.central_user_uuid)
                 + 'SET @v_p = (SELECT provider_id FROM provider WHERE uuid = %s);\n' % _s(r.central_provider_uuid)
+                + "SELECT 'RX', %s, @v_x IS NULL, @v_p IS NULL;\n" % _s(label)
                 + export_sql(label, schema, entries))
         load += actions.load_entries_sql(entries, label)
     if (o.case == '2' and any(r is o for r in rows) and state is not None and state.swap_done
@@ -163,7 +179,8 @@ def _group_sql(group: Group, rows: List[Row], state: Optional[checks.TargetState
         # the swap time: X's date_changed (the rename sets it), or the new account's if earlier (the swap
         # sets both; either may change later, so the earlier one is the closer bound)
         sql += ('SET @v_swap = (SELECT LEAST(x.date_changed, IFNULL(n.date_changed, x.date_changed)) FROM users x '
-                'LEFT JOIN users n ON n.user_id = @v_user WHERE x.user_id = %d);\n' % state.central_user_id)
+                'LEFT JOIN users n ON n.user_id = @v_user WHERE x.user_id = %d);\n' % state.central_user_id
+                + "SELECT 'SWAP', %s, @v_swap IS NULL;\n" % _s(key))
         load += actions.load_entries_sql(later, exclude)
         sql += since_sql(key, schema, state.central_user_id, state.central_provider_id,
                          actions.merge_local(settings.sites[o.site].merge_time, settings.server_timezone), exclude)
@@ -176,13 +193,16 @@ def _retired_check(group: Group, state: Optional[checks.TargetState], x: Optiona
 
     Case 1: when X has a case 2 group (in the full CSVs), that group's swap decides X: ok, 'pending case 2' until
     it has swapped, then 'decided by case 2'. Otherwise required when X was retired before the merge (the
-    group's own sites' logs): retired, password / salt / secret NULL, no second-factor properties.
-    Case 2: retired and wiped when any configured site's log lists X; otherwise reset: password and salt set,
-    secret NULL, no second-factor properties, forcePassword=true. Before the swap: not ok, 'swap not done'."""
+    group's own sites' logs): retired, password / salt / secret NULL, no second-factor properties (what
+    retire_and_wipe_sql removes).
+    Case 2 (what swap_sql removes): retired and wiped when any configured site's log lists X, also without
+    forcePassword, loginAttempts, lockoutTimestamp; otherwise reset: password and salt set and not the new account's,
+    secret NULL, no second-factor or lockout properties, forcePassword=true. Before the swap: not ok, 'swap not
+    done'."""
     o = group.owner
     if state is None or x is None:
         return False, 'central account not found'
-    _, retired, has_pw, has_salt, has_secret, factors, force = x
+    _, retired, has_pw, has_salt, has_secret, factors, force, lockout, force_any, same_pw = x
     wiped = retired == '1' and has_pw == '0' and has_salt == '0' and has_secret == '0' and factors == '0'
     if o.case == '1':
         c2 = case2_groups.get(group.central_user_uuid)
@@ -195,8 +215,10 @@ def _retired_check(group: Group, state: Optional[checks.TargetState], x: Optiona
     if not state.swap_done:
         return False, 'swap not done'
     if state.retired_before_merge:
+        wiped = wiped and lockout == '0' and force_any == '0'
         return wiped, 'retired and wiped' if wiped else 'not retired and wiped'
-    reset = (has_pw == '1' and has_salt == '1' and has_secret == '0' and factors == '0' and force != '0')
+    reset = (has_pw == '1' and has_salt == '1' and has_secret == '0' and factors == '0' and force != '0'
+             and lockout == '0' and same_pw != '1')
     return reset, 'reset' if reset else 'not reset'
 
 
@@ -211,12 +233,15 @@ def verify(groups: List[Tuple[Group, List[Row]]], settings: Settings, schema: Sc
     for g, rows in groups:
         load, query = _group_sql(g, rows, states.get(g.owner.site_user_uuid), settings, schema, entries_by_site)
         loads, queries = loads + load, queries + query
-    out = db.run(loads + 'SET SESSION TRANSACTION READ ONLY;\n' + queries)
+    out = db.run('SET autocommit = 1;\n' + loads
+                 + 'SET SESSION TRANSACTION READ ONLY;\nSTART TRANSACTION READ ONLY;\n' + queries + 'ROLLBACK;\n')
     acc = {r[1]: r[2:] for r in out if r and r[0] == 'ACC'}
     xs = {r[1]: r[2:] for r in out if r and r[0] == 'X'}
     exp: Dict[str, List[Tuple[int, int, int, int]]] = {}
     skipped: Dict[str, int] = {}
     since: Dict[str, List[int]] = {}
+    row_x = {r[1]: (r[2] == '1', r[3] == '1') for r in out if r and r[0] == 'RX'}
+    swap_unknown = {r[1] for r in out if r and r[0] == 'SWAP' and r[2] == '1'}
     for r in out:
         if r and r[0] == 'EXP':
             exp.setdefault(r[1], []).append(tuple(int(v) for v in r[4:8]))
@@ -231,8 +256,17 @@ def verify(groups: List[Tuple[Group, List[Row]]], settings: Settings, schema: Sc
         key = o.site_user_uuid
         state = states.get(key)
         a, x = acc.get(key), xs.get(key)
+        # case 2 not swapped: untouched -> every check ok 'case 2 not applied yet'; anything in between fails
+        not_applied = partly = False
+        if o.case == '2' and not (state is not None and state.swap_done):
+            renamed = x is not None and (x[0] or '').lower().endswith(actions.CENTRAL_SUFFIX)
+            not_applied = x is not None and a is None and not renamed
+            partly = not not_applied
         for r in rows:
-            add = lambda name, ok, detail: result.append(Check(r.site, r.username, name, ok, detail))
+            def add(name, ok, detail, r=r):
+                if not_applied:
+                    ok, detail = True, NOT_APPLIED
+                result.append(Check(r.site, r.username, name, ok, detail))
             if a is None:
                 add('account_exists', False, 'not found')
             elif not o.reuse_account_uuid and (a[1] or '').lower() != o.site_person_uuid:
@@ -259,13 +293,28 @@ def verify(groups: List[Tuple[Group, List[Row]]], settings: Settings, schema: Sc
             counts = exp.get(_label(g, r), [])
             total, moved, still, changed = (sum(c[i] for c in counts) for i in range(4))
             missing = total - moved - still - changed
-            add('export_entries_moved', still == 0 and missing == 0,
-                'moved=%d changed_after_merge=%d still_x=%d not_found=%d skipped=%d'
-                % (moved, changed, still, missing, skipped.get(_label(g, r), 0)))
-            add('nothing_left_on_x', still == 0, 'still_x=%d' % still)
+            n_skipped = skipped.get(_label(g, r), 0)
+            x_missing, p_missing = row_x.get(_label(g, r), (True, True))
+            if x_missing or p_missing:
+                # without the row's own Central user / provider, nothing can be found still on them
+                why = 'central %s not found' % ('user' if x_missing else 'provider')
+                add('export_entries_moved', False, why)
+                add('nothing_left_on_x', False, why)
+            else:
+                if total == 0 and n_skipped == 0:
+                    add('export_entries_moved', True, NO_ENTRIES)
+                else:
+                    add('export_entries_moved', still == 0 and missing == 0,
+                        'moved=%d changed_after_merge=%d still_x=%d not_found=%d skipped=%d'
+                        % (moved, changed, still, missing, n_skipped))
+                add('nothing_left_on_x', still == 0, 'still_x=%d' % still)
             if r is o and o.case == '2':
-                if state is None or not state.swap_done:
+                if partly:
+                    add('since_merge_moved', False, 'case 2 partly applied')
+                elif state is None or not state.swap_done:
                     add('since_merge_moved', False, 'swap not done')
+                elif key in swap_unknown:
+                    add('since_merge_moved', False, 'swap time unknown')
                 elif state.central_provider_id is None:
                     add('since_merge_moved', False, 'central provider not found')
                 else:
@@ -273,6 +322,8 @@ def verify(groups: List[Tuple[Group, List[Row]]], settings: Settings, schema: Sc
                     add('since_merge_moved', left == 0, 'left_on_x=%d' % left)
             if r is rows[0]:
                 ret = _retired_check(g, state, x, case2_groups, states)
+                if partly:
+                    ret = (False, 'case 2 partly applied')
                 if ret is not None:
                     add('retired_and_wiped', *ret)
     return result

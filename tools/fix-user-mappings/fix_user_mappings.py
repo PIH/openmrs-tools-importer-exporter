@@ -192,7 +192,7 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument('--confirm-db', help='database name; must equal the connected database (needed with --apply)')
     ap.add_argument('--include-case2', action='store_true', help='with --apply, also run case 2 groups')
     ap.add_argument('--verify', action='store_true',
-                    help='check an applied run (read-only; honours --site and --include-case2)')
+                    help='check an applied run (read-only; honours --site; checks case 2 groups too)')
     ap.add_argument('--out', type=Path, help='directory for the output files (default: the settings file\'s)')
     return ap
 
@@ -370,15 +370,16 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
 
 
 def _verify(args, settings, groups, mysql, schema, problems, name, write_csv, write_text, written) -> int:
-    """--verify: read-only checks of the selected rows (case 2 groups only with --include-case2, as --apply runs
-    them); writes fix-verify-<time>.csv; exit 1 if any check fails."""
+    """--verify: read-only checks of every selected row (a case 2 group not run yet shows 'case 2 not applied yet');
+    writes fix-verify-<time>.csv; exit 1 if any check fails."""
+    if not problems:
+        # case 2 needs the later sites' mappings and exports (as --apply's checks)
+        problems = problems + checks.later_site_problems(groups, settings, site=args.site)
     if problems:
         write_text(name('problems', 'txt'), '\n'.join(problems) + '\n')
         print('%d problem(s) found in the input; nothing was checked. See %s' % (len(problems), written[-1]))
         return 1
     selected = inputs.select_site(groups, args.site)
-    skipped = [] if args.include_case2 else [g for g, _ in selected if _is_case2(g)]
-    selected = [(g, r) for g, r in selected if args.include_case2 or not _is_case2(g)]
     entries = actions.collect_by_site(settings, actions.entry_sources(selected, settings))
     results = verify.verify(selected, settings, schema, entries, mysql, all_groups=groups)
     write_csv(name('verify'), VERIFY_COLUMNS,
@@ -388,8 +389,11 @@ def _verify(args, settings, groups, mysql, schema, problems, name, write_csv, wr
           % (len(results) - len(failed), len(failed), sum(len(r) for _, r in selected)))
     for check, n in sorted(Counter(c.name for c in failed).items()):
         print('  failed %s: %d' % (check, n))
-    if skipped:
-        print('%d case 2 group(s) not checked (use --include-case2 to check them)' % len(skipped))
+    rows_with = lambda detail: len({(c.site, c.username) for c in results if c.detail == detail})
+    if rows_with(verify.NOT_APPLIED):
+        print('%d row(s): case 2 not applied yet' % rows_with(verify.NOT_APPLIED))
+    if rows_with(verify.NO_ENTRIES):
+        print('%d row(s) with no export entries (check the exports setting)' % rows_with(verify.NO_ENTRIES))
     print('files: %s' % ', '.join(written))
     return 1 if failed else 0
 
