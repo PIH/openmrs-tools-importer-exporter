@@ -55,12 +55,12 @@ resolve against the settings file's folder. Use your own paths for `<archive>` a
 
 ```ini
 [general]
-; the server's time zone: database dates are server-local wall clock, and Haiti observes daylight saving
+; the server's time zone (default America/Port-au-Prince): database dates are server-local wall clock, and Haiti observes daylight saving
 ; time (UTC-4 in summer), so this is a zone name, never a fixed offset
 server_timezone = America/Port-au-Prince
-; the account recorded as creator / changed_by / retired_by of everything the tool writes (default admin)
+; the account (default admin) recorded as creator / changed_by / retired_by of everything the tool writes
 acting_user = admin
-; every merge into ZL Central, in order, including merges with no section. Required when any case 2 row is
+; every merge into ZL Central, in order, including merges with no section. Optional, but required when any case 2 row is
 ; selected; every later merge also needs a section below, so its records can be left alone.
 merges = cange,hsn,sspe
 
@@ -112,9 +112,16 @@ set, and splits the command like a shell would without running a shell. Examples
 --mysql "ssh <prod-host> mysql -u <user> openmrs"                            # production (run by you)
 ```
 
-**Never put the password on the command line** (`-p<password>` shows in `ps` and your shell history). Export
-`MYSQL_PWD` before running (for Docker: `docker exec -i -e MYSQL_PWD mysql56 mysql ...`), or use
-`--defaults-extra-file=<file, mode 600>` as the first option of `mysql`. The database user needs SELECT, INSERT,
+**Never put the password on the command line** (`-p<password>` shows in `ps` and your shell history). Where the
+password goes depends on where `mysql` runs, because an exported variable stays on the machine that exports it:
+
+- Plain local `mysql`: `export MYSQL_PWD=...` first, or `--defaults-extra-file=<file, mode 600>` as the first option.
+- Docker: `docker exec -i -e MYSQL_PWD mysql56 mysql ...` (passes your exported variable in), or a
+  `--defaults-extra-file` whose path is **inside the container**.
+- ssh: `MYSQL_PWD` does **not** reach the remote `mysql`. Keep the password in `~/.my.cnf` (mode 600) on the remote
+  host, or use `--defaults-extra-file=<path on the remote host>`.
+
+The database user needs SELECT, INSERT,
 UPDATE and DELETE on the OpenMRS tables and **CREATE TEMPORARY TABLES** (the export entries go into a session
 temporary table; verify needs it too).
 
@@ -147,7 +154,8 @@ other sites' CSVs are still read for the cross-site checks.
 
    Read-only. Run it soon after the apply: once the person changes their password (`forcePassword` goes away) or
    either account is edited again, some checks fail for good reasons. A case 2 row that has not run shows `case 2
-   not applied yet` in every check.
+   not applied yet` in every check and counts as passed: **exit 0 does not mean case 2 ran**. Read the screen line
+   "N row(s): case 2 not applied yet".
 4. Rerun `check_user_mappings.py` for the site: it should no longer list the fixed rows (except `reuse` rows,
    see above).
 5. Next site.
@@ -160,24 +168,39 @@ Do the same on production in a downtime, after a trial on a copy. Steps:
 2. Lock the users, then **restart OpenMRS** (retiring users does not end sessions that are already open):
 
    ```
-   ./fix_user_mappings.py --settings settings.ini --mysql "..." --lock-users --confirm-db openmrs [--keep <username> ...]
+   ./fix_user_mappings.py --settings settings.ini --mysql "..." --lock-users --confirm-db openmrs [--keep <username> --keep <username> ...]
    ```
 
    It retires every active user except `acting_user`, `ccIntegrationUser` and the `--keep` names, with the reason
    `Temp - HAI-1349 user fix`. New accounts made while users are locked are created locked too.
-3. For each site: dry run, apply, verify (as above).
+3. For each site: dry run, apply, verify (as above). Case 2 rows run only with `--apply --include-case2`, in the
+   same downtime: read the dry run's case2 file first (end state, later sites, encounter counts by location,
+   skipped columns), then apply with `--include-case2` and verify. The later sites' `user_mappings`,
+   `provider_mappings` and `exports` must be in the settings before the first case 2 apply. If a case 2 group is
+   skipped, X stays reactivated and **active after the unlock** (the person who should not use it can log in).
+   New accounts are created locked while users are locked; the unlock in step 4 activates them.
 4. `--unlock-users --confirm-db openmrs`. It un-retires only the users the lock retired; accounts the fix retired
-   and the migration's `Temp - migrating data` users stay retired. No restart is needed for this.
+   and the migration's `Temp - migrating data` users stay retired. The unlock itself needs no restart, but restart anyway
+   afterwards: the fix changed users, providers and `creator` columns directly in SQL, so caches and the search
+   index are stale until then.
 5. Afterwards: restart OpenMRS and rebuild the search index, run a full PETL refresh, and tell each person their
-   username and temporary password (from the new-passwords file; they must change it at first login).
+   username and temporary password (from the new-passwords files, one per site run, `new-passwords-<site>-<time>.csv`
+   with `--site`; they must change it at first login).
 
 Lock and unlock print counts only and write no files.
 
 ### Test a login first
 
-On the local copy, log in with a new account (case 1) and with a swapped one (case 2) before going to production:
-newer OpenMRS core versions may re-encode the legacy SHA-512 hash on login, and the swapped account's password was
-copied from X.
+On the local copy, before production, because newer OpenMRS core versions may re-encode the legacy SHA-512 hash on
+login. Look for: the login works, the stored hash changes at the first login, and a second login still works.
+
+- Case 1: log in with the new account and its temporary password from the new-passwords file. OpenMRS should force
+  a password change.
+- Case 2: you do not know the person's current password. On the copy, **before the apply**, set a known password on
+  the ZL Central account X and turn off its 2FA (delete its `authentication.secondaryType` and
+  `authentication.totp.secret` user properties). After the apply, log in with the plain username and that password
+  (the swapped account). Also log in as `<username>-central` with its generated password if X was reset (not
+  retired).
 
 ## Case 2 safety
 
@@ -247,7 +270,7 @@ the file afterwards.
 
 ```
 python3 -m unittest discover -s tools/fix-user-mappings       # unit tests, no database
-tools/fix-user-mappings/tests/run-integration.sh             # MySQL 5.6 in Docker
+tools/fix-user-mappings/tests/run-integration.sh             # MySQL 5.6 in Docker (needs Docker; about 95 s)
 ```
 
 The integration script starts the throwaway container `hai1309-test-mysql` (made-up people only) and removes it
