@@ -22,6 +22,7 @@ REQUIRED_IDS = {'central_user_uuid', 'central_provider_uuid', 'site_user_uuid',
                 'site_person_uuid', 'site_provider_uuid'}  # needed on every case 1 and 2 row
 SITE_KEYS = {'csv', 'exports', 'merge_time', 'facility', 'retired_log', 'user_mappings', 'provider_mappings'}
 REQUIRED_SITE_KEYS = ['csv', 'exports', 'merge_time', 'facility']
+GENERAL_KEYS = {'server_timezone', 'acting_user', 'merges'}
 
 
 @dataclass
@@ -76,6 +77,9 @@ def load_settings(path: Path) -> Settings:
         sys.exit('cannot read settings file %s' % path)
     base = path.parent
     general = cp['general'] if cp.has_section('general') else {}
+    unknown = set(general) - GENERAL_KEYS
+    if unknown:
+        sys.exit('%s: [general] has unknown key(s): %s' % (path, ', '.join(sorted(unknown))))
     zone_name = general.get('server_timezone', 'America/Port-au-Prince').strip()
     try:
         server_timezone = ZoneInfo(zone_name)
@@ -184,18 +188,38 @@ def offline_problems(rows: List[Row], settings: Settings) -> List[str]:
             add(r, 'reuse only for case 1')
         if r.case == '1' and not r.new_username and not r.reuse_account_uuid:
             add(r, 'new_username is empty (case 1 without reuse_account_uuid)')
-        if r.same_person_as:
+        if r.same_person_as == r.site:
+            add(r, "same_person_as names the row's own site")
+        elif r.same_person_as:
             others = [o for o in rows if o.site == r.same_person_as and o is not r
                       and o.central_user_uuid == r.central_user_uuid]
             if not others:
                 add(r, 'same_person_as %s has no row for the same ZL Central account' % r.same_person_as)
 
-    # one person (a same_person_as group) has one case; unlinked groups on one ZL Central account may differ
-    # (at most one case 2 group per account: checks.case2_group_problems)
-    for g in build_groups([r for r in rows if r.central_user_uuid], settings):
+    # one person (a same_person_as group) has one case and one row per site; unlinked groups on one ZL Central
+    # account may differ (at most one case 2 group per account: checks.case2_group_problems)
+    groups = build_groups([r for r in rows if r.central_user_uuid], settings)
+    for g in groups:
         if len({r.case for r in g.rows}) > 1:
             add(g.rows[0], 'rows linked by same_person_as must have the same case (also in %s)'
                 % ', '.join(sorted({r.site for r in g.rows[1:]})))
+        sites = [r.site for r in g.rows]
+        for r in g.rows:
+            if sites.count(r.site) > 1:
+                add(r, 'rows linked by same_person_as include two rows of %s' % r.site)
+
+    # one login per person: a case 1 new_username on rows of two groups (two people), letter case ignored
+    group_of = {id(r): ('group', i) for i, g in enumerate(groups) for r in g.rows}
+    person = lambda r: group_of.get(id(r), ('row', id(r)))
+    by_name = defaultdict(list)
+    for r in rows:
+        if r.case == '1' and r.new_username:
+            by_name[r.new_username.lower()].append(r)
+    for same in by_name.values():
+        for r in same:
+            others = sorted({o.site for o in same if person(o) != person(r)})
+            if others:
+                add(r, 'new_username is also on another row (%s)' % ', '.join(others))
     return problems
 
 

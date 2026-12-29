@@ -91,6 +91,15 @@ class SettingsTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     inputs.load_settings(p)
 
+    def test_unknown_general_key_is_an_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 's.ini'
+            p.write_text('[general]\nmerge = cange\n\n[cange]\ncsv = c.csv\nexports = c.json\n'
+                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\n')
+            with self.assertRaises(SystemExit) as cm:
+                inputs.load_settings(p)
+            self.assertIn('[general] has unknown key(s): merge', str(cm.exception))
+
     def test_unknown_timezone_exits(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
@@ -181,7 +190,28 @@ class OfflineProblemsTest(unittest.TestCase):
     def test_case_1_and_case_2_groups_on_one_account(self):
         # unlinked: a case 2 group and case 1 groups may share the ZL Central account (checks refuse two case 2)
         self.assertEqual(self.problems([valid(case='2', new_username=''), valid(site='hsn', su=U[6], sp=U[7]),
-                                        valid(site='sspe', su=U[8], sp=U[9])]), [])
+                                        valid(site='sspe', su=U[8], sp=U[9], new_username='rjeanty3')]), [])
+
+    def test_duplicate_new_username(self):
+        # two people (unlinked rows, any sites) may not get the same login, whatever the letter case
+        rows = [valid(), valid(site='hsn', username='wdorvil', su=U[6], sp=U[7], new_username='RJeanty2')]
+        self.assertEqual(self.problems(rows),
+                         ['cange rjeanty: new_username is also on another row (hsn)',
+                          'hsn wdorvil: new_username is also on another row (cange)'])
+        # rows linked by same_person_as are one person: the name is used once
+        self.assertEqual(self.problems([valid(), valid(site='hsn', same='cange', new_username='RJEANTY2')]), [])
+
+    def test_same_person_as_own_site(self):
+        p = self.problems([valid(), valid(username='wdorvil', su=U[6], sp=U[7], same='cange',
+                                          new_username='rjeanty3')])
+        self.assertIn('cange wdorvil: same_person_as names the row\'s own site', p)
+
+    def test_group_with_two_rows_of_one_site(self):
+        rows = [valid(), valid(username='wdorvil', su=U[6], sp=U[7], new_username='rjeanty3'),
+                valid(site='hsn', su=U[8], sp=U[9], same='cange')]
+        p = self.problems(rows)
+        self.assertIn('cange rjeanty: rows linked by same_person_as include two rows of cange', p)
+        self.assertIn('cange wdorvil: rows linked by same_person_as include two rows of cange', p)
 
     def test_same_person_as_with_row_is_fine(self):
         self.assertEqual(self.problems([valid(), valid(site='hsn', same='cange')]), [])
