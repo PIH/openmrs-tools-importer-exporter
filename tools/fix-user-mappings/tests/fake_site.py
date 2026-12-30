@@ -153,7 +153,7 @@ def build(tmp: Path) -> FakeSite:
         'rjeanty,2,,,,%s,%s,%s,%s,%s\n' % (S.central_user_uuid, S.central_provider_uuid, S.site_user_uuid,
                                            S.site_person_uuid, S.site_provider_uuid))
     (tmp / 'settings.ini').write_text(
-        '[general]\nserver_timezone = America/Port-au-Prince\nacting_user = admin\nmerges = cange\n\n'
+        '[general]\nserver_timezone = America/New_York\nacting_user = admin\nmerges = cange\n\n'
         '[cange]\ncsv = cange.csv\nexports = export\nmerge_time = 2026-10-22T21:47Z\nfacility = Test Clinic\n')
 
     seed = """

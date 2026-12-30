@@ -20,7 +20,7 @@ SU = uid('site-user-1')
 OTHER = uid('other-user')
 SP = uid('site-prov-1')
 PERSON = uid('person-1')
-OFFSET = ZoneInfo('America/Port-au-Prince')
+OFFSET = ZoneInfo('America/New_York')
 T = '2026-03-01T15:00:00.000+0000'   # 10:00 local
 L = '2026-03-01 10:00:00'
 

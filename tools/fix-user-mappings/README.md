@@ -57,9 +57,9 @@ resolve against the settings file's folder. Use your own paths for `<archive>` a
 
 ```ini
 [general]
-; the server's time zone (default America/Port-au-Prince): database dates are server-local wall clock, and Haiti observes daylight saving
+; the server's time zone (default America/New_York; always use it for ZL Central): database dates are server-local wall clock, and it observes daylight saving
 ; time (UTC-4 in summer), so this is a zone name, never a fixed offset
-server_timezone = America/Port-au-Prince
+server_timezone = America/New_York
 ; the account (default admin) recorded as creator / changed_by / retired_by of everything the tool writes
 acting_user = admin
 ; every merge into ZL Central, in order, including merges with no section. Optional, but required when any case 2 row is

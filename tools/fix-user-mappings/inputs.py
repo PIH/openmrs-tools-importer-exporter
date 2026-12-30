@@ -80,7 +80,7 @@ def load_settings(path: Path) -> Settings:
     unknown = set(general) - GENERAL_KEYS
     if unknown:
         sys.exit('%s: [general] has unknown key(s): %s' % (path, ', '.join(sorted(unknown))))
-    zone_name = general.get('server_timezone', 'America/Port-au-Prince').strip()
+    zone_name = general.get('server_timezone', 'America/New_York').strip()
     try:
         server_timezone = ZoneInfo(zone_name)
     except Exception:  # unknown zone, bad key, or no tz database

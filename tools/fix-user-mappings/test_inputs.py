@@ -74,7 +74,7 @@ class SettingsTest(unittest.TestCase):
             p.write_text('[cange]\ncsv = c.csv\nexports = c.json\n'
                          'merge_time = 2026-10-22T21:47Z\nfacility = F1\n')
             s = inputs.load_settings(p)
-            self.assertEqual(s.server_timezone.key, 'America/Port-au-Prince')
+            self.assertEqual(s.server_timezone.key, 'America/New_York')
             self.assertEqual(s.acting_user, 'admin')
             self.assertEqual(s.merges, [])
 

@@ -131,7 +131,7 @@ class ActionsTest(unittest.TestCase):
 
 
     def test_merge_local_winter_and_summer(self):
-        tz = ZoneInfo('America/Port-au-Prince')
+        tz = ZoneInfo('America/New_York')
         self.assertEqual(actions.merge_local(datetime(2026, 12, 10, 2, 18, tzinfo=timezone.utc), tz),
                          '2026-12-09 21:18:00')   # UTC-5
         self.assertEqual(actions.merge_local(datetime(2026, 10, 22, 21, 47, tzinfo=timezone.utc), tz),

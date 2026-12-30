@@ -88,8 +88,8 @@ New accounts' passwords (decided): random, with a forced change at first login.
   - Per site, optional: `retired_log` (the merge's `logs/mapped-users-retired-on-target-<Site>.csv`, column
     `target_uuid`: the accounts the merge reactivated; Cange has none), `user_mappings` and `provider_mappings`
     (step 08's mapping files; needed for every site merged after a case 2 row's site).
-  - `[general]`: `server_timezone` (default `America/Port-au-Prince`; database dates are server-local wall clock,
-    and Haiti observes daylight saving time, so never a fixed offset), `acting_user` (default `admin`; recorded as
+  - `[general]`: `server_timezone` (default `America/New_York`, always used for ZL Central; database dates are server-local wall clock,
+    and the zone observes daylight saving time, so never a fixed offset), `acting_user` (default `admin`; recorded as
     creator / changed_by / retired_by of everything the tool writes), `merges` (every merge into ZL Central, in
     order, including merges with no section; required for case 2).
   - An unknown key, in a site section or in `[general]`, stops the run.
