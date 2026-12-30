@@ -181,5 +181,20 @@ class CaseTwoGroupsTest(unittest.TestCase):
         self.assertEqual(checks.case2_group_problems(inputs.build_groups([row('cange'), other], st)), [])
 
 
+
+
+class UsernameSimilarityTest(unittest.TestCase):
+    def test_similar_usernames(self):
+        from checks import SIMILAR_USERNAME, username_similarity
+        self.assertGreaterEqual(username_similarity('rjeanty', 'rojeanty'), SIMILAR_USERNAME)
+        self.assertEqual(username_similarity('RJeanty', 'rjeanty2'), 1.0)
+        self.assertEqual(username_similarity('w.dorvil', 'wdorvil'), 1.0)
+
+    def test_different_usernames(self):
+        from checks import SIMILAR_USERNAME, username_similarity
+        self.assertLess(username_similarity('rjeanty', 'wdorvil'), SIMILAR_USERNAME)
+        self.assertEqual(username_similarity('rjeanty', ''), 0.0)
+
+
 if __name__ == '__main__':
     unittest.main()

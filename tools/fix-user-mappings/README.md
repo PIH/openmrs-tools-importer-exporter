@@ -37,6 +37,9 @@ Other columns:
 - `reuse_account_uuid`: case 1 only. An account someone already made by hand for the site person; records move to
   it and its provider (one is created on its person if it has none). Nothing new is created. Note that
   `check_user_mappings.py` still reports such rows (it reads the merge's mapping file); `--verify` is the check.
+  Sanity check: the reused account's username must look like the row's `username` (letters and digits, letter
+  case ignored: one contains the other, or a similarity of at least 0.6, e.g. `rjeanty` and `rojeanty`);
+  otherwise the checks stop with a problem, which usually means the wrong uuid was pasted.
 - `same_person_as`: the site (lowercase, e.g. `hsn`) where the same person has a row for the same ZL Central
   account. The rows form one group: the earliest merge's run creates (or reuses) the account and the later site's
   run moves its own records to it. Linked rows must have the same `case`, `same_person_as` must name another site,

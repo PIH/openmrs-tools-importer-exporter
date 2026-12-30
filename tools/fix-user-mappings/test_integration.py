@@ -240,7 +240,15 @@ class ChecksTest(IntegrationBase):
             'rjeanty,2,,,', 'rjeanty,1,,%s,' % fake_site.uid('no-such-account')))
         self.assertEqual(self.problems(), ['cange rjeanty: reuse_account_uuid not found on the target'])
 
+    def test_reuse_username_not_similar(self):
+        # the reused account (wdorvil) does not look like the row's login (rjeanty): probably the wrong uuid
+        self.site.csv_path.write_text(self.site.csv_path.read_text().replace(
+            'rjeanty,2,,,', 'rjeanty,1,,%s,' % self.site.wilner_uuid))
+        self.assertEqual(len(self.problems()), 1)
+        self.assertIn("reuse_account_uuid's username does not look like", self.problems()[0])
+
     def test_reuse_state(self):
+        self.db.run("update users set username = 'rjeanty2' where user_id = 4;")  # a login like the row's
         self.site.csv_path.write_text(self.site.csv_path.read_text().replace(
             'rjeanty,2,,,', 'rjeanty,1,,%s,' % self.site.wilner_uuid))
         self.assertEqual(self.problems(), [])

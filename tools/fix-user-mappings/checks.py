@@ -5,6 +5,7 @@ One batched query per kind of fact (`WHERE ... IN (...)`), never one per row. Pr
 Values from the CSVs are checked for shape (uuid, username characters) before they reach SQL.
 """
 import csv
+import difflib
 import json
 import re
 from dataclasses import dataclass
@@ -77,6 +78,21 @@ class _Facts:
     logins: Dict[int, int]                       # user_id -> lastLoginTimestamp (epoch ms)
     person_provider: Dict[int, int]              # person_id -> a provider_id (reuse accounts)
     max_user_id: int
+
+
+SIMILAR_USERNAME = 0.6  # reuse sanity check: lowest username similarity accepted
+
+
+def username_similarity(a: str, b: str) -> float:
+    """How alike two usernames are, 0..1: letters and digits only, letter case ignored; 1.0 when one contains the
+    other (e.g. 'rjeanty' and 'rjeanty2'), else difflib's ratio ('rjeanty' / 'rojeanty' = 0.93)."""
+    x = ''.join(c for c in a.lower() if c.isalnum())
+    y = ''.join(c for c in b.lower() if c.isalnum())
+    if not x or not y:
+        return 0.0
+    if x in y or y in x:
+        return 1.0
+    return difflib.SequenceMatcher(None, x, y).ratio()
 
 
 def _name_ok(v: str) -> bool:
@@ -361,6 +377,12 @@ def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Option
                     add(r, 'the -central username is already taken on the target')
             if r.reuse_account_uuid and r.reuse_account_uuid not in f.users:
                 add(r, 'reuse_account_uuid not found on the target')
+            elif r.reuse_account_uuid:
+                # sanity check: the reused account should be the same person's, so its login should look like theirs
+                score = username_similarity(r.username, f.users[r.reuse_account_uuid].username or '')
+                if score < SIMILAR_USERNAME:
+                    add(r, "reuse_account_uuid's username does not look like this row's username (similarity %.2f, "
+                           "needs %.2f); check the uuid" % (score, SIMILAR_USERNAME))
             if r.case == '2' and r is o and not swap_done and cu is not None and cu.no_password:
                 # the swap copies X's password and salt to the site person's account
                 add(r, 'case 2 but the ZL Central account has no password (already wiped?); fix by hand or mark manual')
