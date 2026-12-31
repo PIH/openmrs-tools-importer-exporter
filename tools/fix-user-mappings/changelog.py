@@ -26,7 +26,10 @@ KEPT_REASON = 'HAI-1349 undo: account kept, still referenced'
 # its names and phone)
 DEPENDENT_TABLES = {'person_name': 'person', 'person_attribute': 'person'}
 _IDENT = re.compile(r'^[A-Za-z0-9_]{1,64}$')
-_RUN_ID = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+# A run id: at most 40 characters, so '<run id>-undo-YYYYMMDD-HHMMSS' (21 more) fits run_id VARCHAR(64)
+RUN_ID_MAX = 40
+UNDO_MARK = '-undo-'
+_RUN_ID = re.compile(r'^[A-Za-z0-9_-]{1,%d}$' % RUN_ID_MAX)
 _INSERT = ('INSERT INTO %s (run_id, grp, action, tbl, pk1_col, pk1_val, pk2_col, pk2_val, row_uuid, col, old_value, '
            'new_value, logged_at) SELECT DISTINCT @fix_run, ' % LOG_TABLE)
 
@@ -118,8 +121,8 @@ class ChangeLog:
 
 
 def valid_run_id(run_id: str) -> bool:
-    """A run id is letters, digits, '-' and '_' (the time stamp and site; an undo's adds '-undo-<time>'), at most
-    64 characters."""
+    """A run id is letters, digits, '-' and '_' (the time stamp and site), at most RUN_ID_MAX (40) characters: an
+    undo's run id adds '-undo-<time>' (21 characters) and run_id holds 64."""
     return bool(_RUN_ID.match(run_id or ''))
 
 

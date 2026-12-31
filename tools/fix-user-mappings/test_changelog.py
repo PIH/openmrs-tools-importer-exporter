@@ -264,9 +264,23 @@ class ReadTest(unittest.TestCase):
 
     def test_run_id_checked(self):
         self.assertTrue(changelog.valid_run_id('20261230-101500-cange'))
-        self.assertTrue(changelog.valid_run_id('20261230-101500-cange-undo-20261231-090000'))
-        for bad in ("x'y", '', 'a' * 65, 'a b'):
+        self.assertTrue(changelog.valid_run_id('a' * 40))
+        # at most 40: the undo adds '-undo-<time>' (21 characters) and run_id is VARCHAR(64)
+        for bad in ("x'y", '', 'a' * 41, 'a b', '20261230-101500-cange-undo-20261231-090000'):
             self.assertFalse(changelog.valid_run_id(bad))
+
+    def test_write_undo_refuses_an_undo_run_id(self):
+        import contextlib
+        import io
+        import fix_user_mappings
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            fix_user_mappings.main(['--settings', 'x.ini', '--mysql', 'false', '--write-undo', '20261230-101500-undo-x'])
+        self.assertEqual(cm.exception.code, 2)
+        self.assertIn("an undo's own run", err.getvalue())
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            fix_user_mappings.main(['--settings', 'x.ini', '--mysql', 'false', '--write-undo', 'a' * 41])
+        self.assertEqual(cm.exception.code, 2)
 
 
 if __name__ == '__main__':

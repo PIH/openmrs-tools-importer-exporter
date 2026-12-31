@@ -290,7 +290,11 @@ def main(argv=None) -> int:
         if args.apply or args.verify or args.include_case2 or args.lock_users or args.unlock_users:
             ap.error('--write-undo does not go with --apply, --verify, --include-case2 or --lock-users / --unlock-users')
         if not changelog.valid_run_id(args.write_undo):
-            ap.error('--write-undo needs a run id as shown by the run (letters, digits, - and _)')
+            ap.error('--write-undo needs a run id as shown by the run (letters, digits, - and _, at most %d)'
+                     % changelog.RUN_ID_MAX)
+        if changelog.UNDO_MARK in args.write_undo:
+            ap.error("--write-undo: %s is an undo's own run id (it contains %r); an undo is not undone by a script"
+                     % (args.write_undo, changelog.UNDO_MARK))
     out_dir = args.out or args.settings.resolve().parent
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     state: Dict[str, bool] = {}
@@ -338,6 +342,8 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     mid = '-%s' % args.site if args.site else ''
     run_id = stamp + mid   # the change log's run_id
+    if not args.verify and not args.write_undo and not changelog.valid_run_id(run_id):
+        ap.error('the run id %s would be longer than %d characters (site name too long)' % (run_id, changelog.RUN_ID_MAX))
 
     def name(kind: str, ext: str = 'csv', suffix: str = '') -> Path:
         if kind == 'passwords':
@@ -537,11 +543,12 @@ def _lock(args, settings) -> int:
     if args.confirm_db != database:
         print('--confirm-db does not match the connected database; nothing was changed.')
         return 2
+    schema = db.discover_schema(mysql)   # the ON UPDATE CURRENT_TIMESTAMP columns of users stay as they are
     try:
         if args.unlock_users:
-            print('%d user(s) unlocked' % lock.unlock_users(mysql))
+            print('%d user(s) unlocked' % lock.unlock_users(mysql, schema))
             return 0
-        retired, left = lock.lock_users(mysql, settings.acting_user, args.keep)
+        retired, left = lock.lock_users(mysql, settings.acting_user, args.keep, schema)
     except lock.LockError as e:
         print('nothing was changed: %s' % e)
         return 1
