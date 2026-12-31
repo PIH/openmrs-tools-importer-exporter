@@ -33,20 +33,25 @@ SECOND_FACTOR_PROPERTIES = ('authentication.secondaryType', 'authentication.totp
 SWAP_PROPERTIES = SECOND_FACTOR_PROPERTIES + ('allowedVisitLocations', 'defaultLocale', 'forcePassword')
 # Account tables the since-merge moves leave alone (the swap handles the accounts themselves)
 ACCOUNT_TABLES = {'users', 'user_property', 'user_role', 'provider'}
-# Case 2 since-merge moves: the provider columns that say the provider DID something (allowlist). Every other
-# provider foreign key is reported with a SKIP line and never moved. Checked against the provider foreign keys of
-# openmrs-core (2.7 schema snapshot and updates) and the appointmentscheduling, appointments (Bahmni), queue and
-# fhir2 modules:
+# Case 2 since-merge moves: the provider columns that say the provider DID something, or was booked for it
+# (allowlist). Every other provider foreign key is reported with a SKIP line and never moved. Checked against the
+# provider foreign keys of openmrs-core (2.7 schema snapshot and updates) and the appointmentscheduling,
+# appointments (Bahmni), queue and fhir2 modules:
 #   moved: encounter_provider.provider_id (took part in the encounter), orders.orderer (ordered),
 #     medication_dispense.dispenser (dispensed), fhir_diagnostic_report_performers.provider_id (performed),
-#     appointmentscheduling_appointment_request.requested_by (requested);
-#   reported only (whom the row is for or belongs to): provider_attribute.provider_id,
-#     appointmentscheduling_appointment_block.provider_id, appointmentscheduling_provider_schedule.provider_id,
-#     appointmentscheduling_appointment_request.provider_id, patient_appointment.provider_id,
-#     patient_appointment_provider.provider_id, queue_entry.provider_waiting_for, room_provider_map.provider_id.
+#     appointmentscheduling_appointment_request.requested_by (requested), and appointments booked since the merge
+#     (user ruling 2026-12-30): patient_appointment.provider_id, patient_appointment_provider.provider_id,
+#     appointmentscheduling_appointment_request.provider_id, appointmentscheduling_appointment_block.provider_id;
+#   reported only (whom the row belongs to, standing set-up): provider_attribute.provider_id,
+#     appointmentscheduling_provider_schedule.provider_id, appointment_unavailability.provider_id,
+#     queue_entry.provider_waiting_for, room_provider_map.provider_id.
+# A moved table without date_created on the target is reported (NODATE), never moved.
 PROVIDER_ACT_COLUMNS = {('encounter_provider', 'provider_id'), ('orders', 'orderer'),
                         ('medication_dispense', 'dispenser'), ('fhir_diagnostic_report_performers', 'provider_id'),
-                        ('appointmentscheduling_appointment_request', 'requested_by')}
+                        ('appointmentscheduling_appointment_request', 'requested_by'),
+                        ('patient_appointment', 'provider_id'), ('patient_appointment_provider', 'provider_id'),
+                        ('appointmentscheduling_appointment_request', 'provider_id'),
+                        ('appointmentscheduling_appointment_block', 'provider_id')}
 # Login state wiped from X by the swap, besides the second factor
 X_WIPED_PROPERTIES = ('forcePassword', 'loginAttempts', 'lockoutTimestamp')
 EXCLUDE_SUFFIX = ':exclude'  # fix_entry group of the records later sites imported under X / P
@@ -218,6 +223,26 @@ def record_match(table: str) -> Tuple[str, str]:
         return ('encounter k JOIN encounter_provider t ON t.encounter_id = k.encounter_id '
                 'JOIN encounter_role r ON r.encounter_role_id = t.encounter_role_id', 'k.uuid = e.k1 AND r.uuid = e.k3')
     return '%s t' % table, 't.uuid = e.k1'
+
+
+def ep_report_sql(label: str, schema: Schema, p_id, merge_at: str) -> str:
+    """Encounter provider reports of a label's entries (run before the moves, while the rows still hold p_id;
+    counts only, not errors). Changing an encounter's provider in OpenMRS voids the old row and inserts a new one.
+    SELECT 'EPCHANGED', label, COUNT: imported rows (p_id, created within the window) voided on ZL Central after
+    the merge; they still move (their history is the site person's), the replacement row was created after the
+    window and stays. SELECT 'EPAMBIG', label, COUNT: encounters with more than one non-voided row of the entry's
+    role on p_id created within the window (all of them move). '' without encounter_provider.provider_id."""
+    if ('encounter_provider', 'provider_id') not in set(schema.provider_columns):
+        return ''
+    frm = ('fix_entry e JOIN encounter k ON k.uuid = e.k1 JOIN encounter_provider t ON t.encounter_id = k.encounter_id '
+           'JOIN encounter_role r ON r.encounter_role_id = t.encounter_role_id AND r.uuid = e.k3')
+    where = ("e.grp = %s AND e.tbl = 'encounter_provider' AND e.col = 'provider_id' AND t.provider_id = %s%s"
+             % (_s(label), p_id, date_match('encounter_provider', 'date_created', merge_at)))
+    return ("SELECT 'EPCHANGED', %s, COUNT(DISTINCT t.encounter_provider_id) FROM %s WHERE %s AND t.voided = 1 "
+            "AND t.date_voided > %s;\n" % (_s(label), frm, where, _s(merge_at))
+            + "SELECT 'EPAMBIG', %s, COUNT(DISTINCT a.encounter_id) FROM (SELECT t.encounter_id FROM %s WHERE %s "
+              "AND t.voided = 0 GROUP BY t.encounter_id, t.encounter_role_id "
+              "HAVING COUNT(DISTINCT t.encounter_provider_id) > 1) a;\n" % (_s(label), frm, where))
 
 
 def clinical_left_sql(label: str, schema: Schema, p_id, merge_at: str) -> str:
@@ -673,6 +698,7 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                 raise ValueError('%s %s: site user export file not found' % (o.site, o.username))
             plan.sql += create_account_sql(o, owner_site, export_user, acting, username, password, salt,
                                            luhn_system_id(next(next_user_id)), lock_reason, export_provider, key)
+        plan.sql += ep_report_sql(key, schema, p, merge_at(o.site))
         plan.sql += export_moves_sql(key, schema, x, p, own, merge_at(o.site))
         if o.case != '2' or state.swap_done:
             plan.sql += clinical_left_sql(key, schema, p, merge_at(o.site))
@@ -709,6 +735,7 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                      + 'SET @row_p = (SELECT provider_id FROM provider WHERE uuid = %s);\n'
                      % _s(r.central_provider_uuid)
                      + _guard('@row_x IS NULL OR @row_p IS NULL'))
+        plan.sql += ep_report_sql(label, schema, '@row_p', merge_at(r.site))
         plan.sql += export_moves_sql(label, schema, '@row_x', '@row_p', own, merge_at(r.site))
         plan.sql += clinical_left_sql(label, schema, '@row_p', merge_at(r.site))
     if o.case == '1' and state.retired_before_merge and not x_has_case2:
@@ -771,15 +798,18 @@ class Details:
     """The other lines of a run, per group key: encounter_locations ('ENCLOC': location name or '(none)',
     encounters the since-merge moves), later_sites ('LATER': site, entries excluded), reports ('SKIP', 'NODATE', 'NOFK': tag, table,
     column, rows not moved). clinical_left, per label (group key or row_label): ('CLINLEFT': table, column,
-    export entries still on the wrong provider)."""
+    export entries still on the wrong provider); ep_changed ('EPCHANGED') and ep_ambiguous ('EPAMBIG'), per label:
+    the counts of ep_report_sql."""
     encounter_locations: Dict[str, List[Tuple[str, int]]]
     later_sites: Dict[str, List[Tuple[str, int]]]
     reports: Dict[str, List[Tuple[str, str, str, int]]]
     clinical_left: Dict[str, List[Tuple[str, str, int]]] = field(default_factory=dict)
+    ep_changed: Dict[str, int] = field(default_factory=dict)
+    ep_ambiguous: Dict[str, int] = field(default_factory=dict)
 
 
 def parse_details(rows: List[List[Optional[str]]]) -> Details:
-    """The ENCLOC, LATER, SKIP, NODATE, NOFK and CLINLEFT lines of run_script's output."""
+    """The ENCLOC, LATER, SKIP, NODATE, NOFK, CLINLEFT, EPCHANGED and EPAMBIG lines of run_script's output."""
     d = Details({}, {}, {})
     for r in rows:
         if not r:
@@ -792,4 +822,6 @@ def parse_details(rows: List[List[Optional[str]]]) -> Details:
             d.reports.setdefault(r[1], []).append((r[0], r[2], r[3], int(r[4])))
         elif r[0] == 'CLINLEFT' and len(r) == 5:
             d.clinical_left.setdefault(r[1], []).append((r[2], r[3], int(r[4])))
+        elif r[0] in ('EPCHANGED', 'EPAMBIG') and len(r) == 3:
+            (d.ep_changed if r[0] == 'EPCHANGED' else d.ep_ambiguous)[r[1]] = int(r[2])
     return d

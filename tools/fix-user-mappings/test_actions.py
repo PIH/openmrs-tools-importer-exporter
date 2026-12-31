@@ -109,6 +109,26 @@ class ActionsTest(unittest.TestCase):
                           for l in sql.split('\n') if l], ['encounter_provider', 'orders', 'medication_dispense'])
         self.assertIn('t.dispenser = @row_p', sql)
 
+    def test_encounter_provider_reports(self):
+        """EPCHANGED: imported encounter provider rows (P, window) voided after the merge; EPAMBIG: encounters with
+        more than one non-voided row of the same role on P in the window. Only when the schema has the column."""
+        sql = actions.ep_report_sql(GRP, schema(), 7, MERGE_AT)
+        changed, ambig = [l for l in sql.split('\n') if l]
+        window = "t.date_created <= DATE_ADD('%s', INTERVAL 2 DAY)" % MERGE_AT
+        self.assertTrue(changed.startswith("SELECT 'EPCHANGED', '%s', COUNT(DISTINCT t.encounter_provider_id) "
+                                           "FROM fix_entry e " % GRP), changed)
+        for part in ("e.grp = '%s'" % GRP, "e.tbl = 'encounter_provider'", "e.col = 'provider_id'",
+                     't.provider_id = 7', window, 't.voided = 1', "t.date_voided > '%s'" % MERGE_AT,
+                     'r.uuid = e.k3', 'k.uuid = e.k1'):
+            self.assertIn(part, changed)
+        self.assertTrue(ambig.startswith("SELECT 'EPAMBIG', '%s', COUNT(DISTINCT a.encounter_id) FROM (" % GRP), ambig)
+        for part in ('t.provider_id = 7', window, 't.voided = 0', 'GROUP BY t.encounter_id, t.encounter_role_id',
+                     'HAVING COUNT(DISTINCT t.encounter_provider_id) > 1'):
+            self.assertIn(part, ambig)
+        s = schema()
+        s.provider_columns = [('orders', 'orderer')]
+        self.assertEqual(actions.ep_report_sql(GRP, s, 7, MERGE_AT), '')
+
     def test_unknown_column_is_skipped_and_reported(self):
         sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry('visit', ('v1',))], MERGE_AT)
         self.assertNotIn('STRAIGHT_JOIN visit', sql)
@@ -221,26 +241,38 @@ class SinceMergeTest(unittest.TestCase):
 
     def test_since_merge_moves_only_allowlisted_provider_columns(self):
         s = account_schema()
-        s.provider_columns += [('provider_attribute', 'provider_id'), ('patient_appointment', 'provider_id'),
-                               ('queue_entry', 'provider_waiting_for'), ('medication_dispense', 'dispenser'),
-                               ('appointmentscheduling_appointment_request', 'requested_by'),
-                               ('appointmentscheduling_appointment_request', 'provider_id'),
-                               ('mod_thing', 'provider_id')]
-        s.has_date_created |= {'provider_attribute', 'patient_appointment', 'queue_entry', 'medication_dispense',
-                               'appointmentscheduling_appointment_request'}
+        moved = [('medication_dispense', 'dispenser'), ('appointmentscheduling_appointment_request', 'requested_by'),
+                 ('patient_appointment', 'provider_id'), ('patient_appointment_provider', 'provider_id'),
+                 ('appointmentscheduling_appointment_request', 'provider_id'),
+                 ('appointmentscheduling_appointment_block', 'provider_id')]
+        reported = [('provider_attribute', 'provider_id'), ('queue_entry', 'provider_waiting_for'),
+                    ('appointmentscheduling_provider_schedule', 'provider_id'),
+                    ('appointment_unavailability', 'provider_id'), ('room_provider_map', 'provider_id')]
+        s.provider_columns += moved + reported + [('mod_thing', 'provider_id')]
+        s.has_date_created |= {t for t, _ in moved + reported}
         sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE, EXCL)
-        for table, column in (('provider_attribute', 'provider_id'), ('patient_appointment', 'provider_id'),
-                              ('queue_entry', 'provider_waiting_for'),
-                              ('appointmentscheduling_appointment_request', 'provider_id')):
+        for table, column in reported:
             self.assertNotIn('UPDATE %s t SET t.%s ' % (table, column), sql)
             self.assertIn("SELECT 'SKIP', '%s', '%s', '%s', COUNT(*) FROM %s WHERE %s = 7 AND date_created > '%s';"
                           % (GRP, table, column, table, column, MERGE), sql)
         # not on the allowlist and no date_created: reported (all of P's rows), never moved
         self.assertIn("SELECT 'SKIP', '%s', 'mod_thing', 'provider_id', COUNT(*) FROM mod_thing WHERE provider_id = 7;"
                       % GRP, sql)
-        for table, column in (('encounter_provider', 'provider_id'), ('medication_dispense', 'dispenser'),
-                              ('appointmentscheduling_appointment_request', 'requested_by')):
-            self.assertIn('UPDATE %s t SET t.%s = @new_provider' % (table, column), sql)
+        for table, column in [('encounter_provider', 'provider_id')] + moved:
+            line = [l for l in sql.split('\n') if l.startswith('UPDATE %s t SET t.%s = @new_provider' % (table, column))]
+            self.assertEqual(len(line), 1, (table, column))
+            self.assertIn("WHERE t.%s = 7 AND t.date_created > '%s'" % (column, MERGE), line[0])
+        # appointments are not in the export layout: no later-site exclusion
+        self.assertNotIn('NOT EXISTS', [l for l in sql.split('\n')
+                                        if l.startswith('UPDATE patient_appointment t SET')][0])
+        self.assertTrue({c for c in moved if c[0].startswith(('patient_appointment', 'appointmentscheduling'))}
+                        <= actions.PROVIDER_ACT_COLUMNS)
+        # an allowlisted table without date_created on the target: reported NODATE, never moved
+        s.has_date_created.discard('patient_appointment_provider')
+        sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE, EXCL)
+        self.assertNotIn('UPDATE patient_appointment_provider', sql)
+        self.assertIn("SELECT 'NODATE', '%s', 'patient_appointment_provider', 'provider_id', COUNT(*) "
+                      "FROM patient_appointment_provider WHERE provider_id = 7;" % GRP, sql)
 
     def test_since_merge_reports_encounters_by_location_first(self):
         sql = actions.since_merge_moves_sql(GRP, account_schema(), 3, 7, MERGE, EXCL)
@@ -390,6 +422,9 @@ class PlanTest(unittest.TestCase):
         self.assertLess(sql.rindex("'since-merge'"), clin)
         self.assertLess(clin, sql.index("SET username = 'rjeanty-central'"))
         self.assertEqual(sql.count("SELECT 'CLINLEFT'"), 2)   # encounter_provider and orders in the test schema
+        # the encounter provider reports come before the export moves
+        self.assertLess(sql.index("SELECT 'EPCHANGED', '%s'" % key), sql.index('UPDATE fix_entry e STRAIGHT_JOIN'))
+        self.assertLess(sql.index("SELECT 'EPAMBIG', '%s'" % key), sql.index('UPDATE fix_entry e STRAIGHT_JOIN'))
         self.assertIn("DATE_ADD('2026-10-22 17:47:00', INTERVAL 2 DAY)", sql[clin:])
         self.assertIn("'rjeanty-fixtmp'", sql)
         self.assertIn("'%s'" % passwords.luhn_system_id(7), sql)
@@ -479,6 +514,8 @@ class PlanTest(unittest.TestCase):
         self.assertIn("DATE_ADD('2026-12-09 21:18:00', INTERVAL 2 DAY)", moves)
         self.assertNotIn('2026-10-22 17:47:00', moves)
         self.assertIn("SELECT 'CLINLEFT', '%s', 'encounter_provider'" % label, moves)
+        self.assertLess(moves.index("SELECT 'EPCHANGED', '%s'" % label), moves.index('UPDATE fix_entry e'))
+        self.assertIn('t.provider_id = @row_p', moves[moves.index("SELECT 'EPCHANGED'"):moves.index('UPDATE fix_entry')])
         self.assertIn("INTERVAL 2 DAY) AND t.provider_id = @row_p);", moves[moves.index("SELECT 'CLINLEFT'"):])
 
     def test_both_rows_one_plan(self):
@@ -545,6 +582,11 @@ class RunScriptTest(unittest.TestCase):
         self.assertEqual(actions.parse_details(rows).clinical_left,
                          {'k1': [('encounter_provider', 'provider_id', 0), ('orders', 'orderer', 2)],
                           'k1:hsn': [('medication_dispense', 'dispenser', 1)]})
+
+    def test_parse_encounter_provider_reports(self):
+        d = actions.parse_details([['EPCHANGED', 'k1', '2'], ['EPAMBIG', 'k1', '0'], ['EPCHANGED', 'k1:hsn', '1']])
+        self.assertEqual(d.ep_changed, {'k1': 2, 'k1:hsn': 1})
+        self.assertEqual(d.ep_ambiguous, {'k1': 0})
 
 
 if __name__ == '__main__':

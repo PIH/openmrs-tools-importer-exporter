@@ -123,15 +123,17 @@ def plan_lines(plans, counts) -> List[list]:
     return out
 
 
-def summary_rows(plans, counts, clinical_left=None) -> List[list]:
+def summary_rows(plans, counts, details: Optional[actions.Details] = None) -> List[list]:
     """One line per row: site, username, case, then per kind <kind>_export and <kind>_since_merge (case 2 only),
-    then per CLINICAL_LEFT column the row's export entries still on the wrong provider after its moves (blank when
-    the run reported none for it, e.g. the column is not in the schema). clinical_left: Details.clinical_left.
-    Case 2 rows first."""
+    then the EP_REPORTS counts (EPCHANGED, EPAMBIG), then per CLINICAL_LEFT column the row's export entries still
+    on the wrong provider after its moves (blank when the run reported none, e.g. the column is not in the schema).
+    details: parse_details of the run. Case 2 rows first."""
+    details = details or actions.Details({}, {}, {})
     out = []
     for plan in plans:
         for row in plan.rows:
-            left = {(t, c): n for t, c, n in (clinical_left or {}).get(_label(plan, row), [])}
+            label = _label(plan, row)
+            left = {(t, c): n for t, c, n in details.clinical_left.get(label, [])}
             export, since = Counter(), Counter()
             for table, column, source, n in counts.get(_label(plan, row), []):
                 kind = _kind(table, column)
@@ -142,6 +144,7 @@ def summary_rows(plans, counts, clinical_left=None) -> List[list]:
             line = [row.site, row.username, row.case]
             for k in KIND_NAMES:
                 line += [export[k], since[k] if row.case == '2' else '']
+            line += [details.ep_changed.get(label, ''), details.ep_ambiguous.get(label, '')]
             line += [left.get(tc, '') for tc in actions.CLINICAL_COLUMNS]
             out.append(line)
     out.sort(key=lambda l: l[2] != '2')   # stable: case 2 first
@@ -151,13 +154,22 @@ def summary_rows(plans, counts, clinical_left=None) -> List[list]:
 # CLINLEFT per actions.CLINICAL_COLUMNS: the clinical provider references of the row's site export still on the
 # wrong provider after the run (should be 0)
 CLINICAL_LEFT = ['clinical_left_encounter_provider', 'clinical_left_orderer', 'clinical_left_dispenser']
+# EPCHANGED / EPAMBIG (actions.ep_report_sql): imported encounter provider rows voided on ZL Central since the
+# merge (moved with their history), and encounters with more than one matching provider row (all moved)
+EP_REPORTS = ['encounter_providers_voided_since_merge', 'encounters_with_several_provider_rows']
 SUMMARY_HEADER = (['site', 'username', 'case'] + [c for k in KIND_NAMES for c in (k + '_export', k + '_since_merge')]
-                  + CLINICAL_LEFT)
+                  + EP_REPORTS + CLINICAL_LEFT)
 
 
 def clinical_left_total(summary: List[list]) -> int:
     """The sum of the CLINICAL_LEFT columns of summary_rows."""
     return sum(v for l in summary for v in l[-len(CLINICAL_LEFT):] if v != '')
+
+
+def ep_report_totals(summary: List[list]) -> Tuple[int, int]:
+    """The sums of the EP_REPORTS columns of summary_rows."""
+    i = len(SUMMARY_HEADER) - len(CLINICAL_LEFT) - len(EP_REPORTS)
+    return tuple(sum(l[i + j] for l in summary if l[i + j] != '') for j in range(len(EP_REPORTS)))
 
 
 def case2_rows(plans, states, details, skipped: List[inputs.Group]) -> List[list]:
@@ -401,7 +413,7 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
         for p in plans for grp, e in p.entries))
     write_text(name('plan', 'sql'), sql_text)
     write_csv(name('plan'), PLAN_COLUMNS, plan_lines(finished, counts))
-    summary = summary_rows(finished, counts, details.clinical_left)
+    summary = summary_rows(finished, counts, details)
     write_csv(name('summary'), SUMMARY_HEADER, summary)
     c2 = case2_rows(finished, states, details, skipped)
     if c2:
@@ -424,6 +436,9 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     _print_summary(summary, finished, sum(1 for r in rows if r.case == 'manual'))
     if skipped:
         print('%d case 2 group(s) skipped (use --include-case2 to run them)' % len(skipped))
+    voided, several = ep_report_totals(summary)
+    print('encounter providers: %d voided on ZL Central since the merge (moved with their history), '
+          '%d encounter(s) with more than one matching provider row' % (voided, several))
     clinical_left = clinical_left_total(summary)
     if clinical_left:
         print('WARNING: %d clinical provider reference(s) from the site exports are still on the wrong provider '

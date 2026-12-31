@@ -460,6 +460,52 @@ create table relationship (
   constraint fk_relationship_person_b foreign key (person_b) references person (person_id)
 ) engine=InnoDB default charset=utf8;
 
+create table patient_appointment (
+  patient_appointment_id int not null auto_increment,
+  provider_id int null,
+  appointment_number varchar(50) not null,
+  patient_id int not null,
+  start_date_time datetime null, end_date_time datetime null,
+  appointment_service_id int null, appointment_service_type_id int null,
+  status varchar(45) not null,
+  location_id int null,
+  appointment_kind varchar(45) not null,
+  comments varchar(255) null,
+  related_appointment_id int null,
+  priority varchar(45) null,
+  creator int not null, date_created datetime not null,
+  changed_by int null, date_changed datetime null,
+  voided tinyint(1) not null default 0, voided_by int null, date_voided datetime null, void_reason varchar(255) null,
+  uuid char(38) not null,
+  primary key (patient_appointment_id),
+  unique key patient_appointment_uuid (uuid),
+  constraint fk_patient_appointment_provider foreign key (provider_id) references provider (provider_id),
+  constraint fk_patient_appointment_patient foreign key (patient_id) references patient (patient_id),
+  constraint fk_patient_appointment_location foreign key (location_id) references location (location_id),
+  constraint fk_patient_appointment_creator foreign key (creator) references users (user_id),
+  constraint fk_patient_appointment_changed_by foreign key (changed_by) references users (user_id),
+  constraint fk_patient_appointment_voided_by foreign key (voided_by) references users (user_id)
+) engine=InnoDB default charset=utf8;
+
+create table patient_appointment_provider (
+  patient_appointment_provider_id int not null auto_increment,
+  patient_appointment_id int not null,
+  provider_id int not null,
+  response varchar(45) not null,
+  comments varchar(255) null,
+  creator int not null, date_created datetime not null,
+  changed_by int null, date_changed datetime null,
+  voided tinyint(1) not null default 0, voided_by int null, date_voided datetime null, void_reason varchar(255) null,
+  uuid char(38) not null,
+  primary key (patient_appointment_provider_id),
+  unique key patient_appointment_provider_uuid (uuid),
+  constraint fk_pap_appointment foreign key (patient_appointment_id) references patient_appointment (patient_appointment_id),
+  constraint fk_pap_provider foreign key (provider_id) references provider (provider_id),
+  constraint fk_pap_creator foreign key (creator) references users (user_id),
+  constraint fk_pap_changed_by foreign key (changed_by) references users (user_id),
+  constraint fk_pap_voided_by foreign key (voided_by) references users (user_id)
+) engine=InnoDB default charset=utf8;
+
 create table global_property (
   property varchar(255) not null,
   property_value text null,

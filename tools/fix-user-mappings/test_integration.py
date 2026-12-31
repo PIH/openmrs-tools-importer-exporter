@@ -616,6 +616,30 @@ class Case2Test(CaseBase):
         self.assertEqual(set(self.full_counts(again).values()), {0})
         self.assertEqual(col('creator', 'encounter', fake_site.uid('enc-after-swap')), 3)
 
+    def test_appointments_booked_since_the_merge_move(self):
+        """Case 2: appointments (Bahmni patient_appointment and its providers) booked for P after the merge are the
+        site person's and move; one booked before the merge stays on P."""
+        S = fake_site.FakeSite
+        self.db.run("insert into patient_appointment (patient_appointment_id, provider_id, appointment_number, "
+                    "patient_id, start_date_time, status, appointment_kind, creator, date_created, uuid) values "
+                    "(1, 1, '0001', 5, '%(later)s', 'Scheduled', 'Scheduled', 3, '%(later)s', '%(a1)s'), "
+                    "(2, 1, '0002', 5, '%(t)s', 'Completed', 'Scheduled', 1, '%(t)s', '%(a2)s');"
+                    "insert into patient_appointment_provider (patient_appointment_id, provider_id, response, "
+                    "creator, date_created, uuid) values (1, 1, 'ACCEPTED', 3, '%(later)s', '%(p1)s'), "
+                    "(2, 1, 'ACCEPTED', 1, '%(t)s', '%(p2)s');"
+                    % dict(later=fake_site.LATER, t=fake_site.LOCAL_T, a1=fake_site.uid('appt-late'),
+                           a2=fake_site.uid('appt-before'), p1=fake_site.uid('appt-prov-late'),
+                           p2=fake_site.uid('appt-prov-before')))
+        out = self.apply(True)
+        new_prov = int(self.one("select provider_id from provider where uuid = '%s';" % S.site_provider_uuid))
+        self.assertEqual(self.db.run("select patient_appointment_id, provider_id from patient_appointment "
+                                     "order by 1;"), [['1', str(new_prov)], ['2', '1']])
+        self.assertEqual(self.db.run("select patient_appointment_id, provider_id from patient_appointment_provider "
+                                     "order by 1;"), [['1', str(new_prov)], ['2', '1']])
+        c = self.full_counts(out)
+        self.assertEqual(c[('patient_appointment', 'provider_id', 'since-merge')], 1)
+        self.assertEqual(c[('patient_appointment_provider', 'provider_id', 'since-merge')], 1)
+
     def test_later_site_record_excluded_when_its_date_drifted(self):
         """The SSPE import's encounter stays on X even when its date_created drifted (still after the merge): the
         exclusion matches a creator by uuid alone."""
@@ -1009,6 +1033,45 @@ class CliTest(CliBase):
         self.assertEqual(self.db.run("select orderer from orders where uuid = '%s';" % fake_site.FakeSite.order_uuid),
                          [['1']])
         self.assertNoSecrets()
+
+    def test_cli_encounter_provider_changed_on_central(self):
+        """Case 1: Central changed an imported encounter's provider after the merge (OpenMRS voids the old row and
+        adds a new one). The voided imported row is the site person's history and moves to the new provider; the
+        new row (made after the window) stays on P. EPCHANGED counts the voided row; a second non-voided row of the
+        same role on P inside the window shows in EPAMBIG. Counts only on screen; not an error."""
+        S = fake_site.FakeSite
+        csv = self.site.csv_path
+        csv.write_text(csv.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        ep1, replacement = fake_site.uid('ep-1'), fake_site.uid('ep-replacement')
+        self.db.run("update encounter_provider set voided = 1, voided_by = 1, date_voided = '%(later)s', "
+                    "void_reason = 'changed', changed_by = 1, date_changed = '%(later)s' where uuid = '%(ep1)s';"
+                    "insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, "
+                    "date_created, uuid) values (1, 1, 1, 1, '%(later)s', '%(new)s');"
+                    % dict(later=fake_site.LATER, ep1=ep1, new=replacement))
+        self.assertEqual(self.run_cli(apply=True, confirm=self.database), 0, self.stdout)
+        new_prov = self.db.run("select provider_id from provider where uuid = '%s';" % S.site_provider_uuid)[0][0]
+        ep = dict(self.db.run("select uuid, provider_id from encounter_provider;"))
+        self.assertEqual(ep[ep1], new_prov)
+        self.assertEqual(ep[replacement], '1')
+        self.assertEqual(ep[S.late_ep_uuid], '1')
+        summary = self.read_csv(self.files('fix-summary-')[0])[0]
+        self.assertEqual((summary['encounter_providers_voided_since_merge'],
+                          summary['encounters_with_several_provider_rows']), ('1', '0'))
+        self.assertIn('encounter providers: 1 voided on ZL Central since the merge (moved with their history), '
+                      '0 encounter(s) with more than one matching provider row', self.stdout)
+        self.assertNoSecrets()
+        # EPAMBIG: two non-voided imported rows of the same role on P (the report SQL alone)
+        self.db.run("update encounter_provider set provider_id = 1, voided = 0 where uuid = '%s';"
+                    "insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, "
+                    "date_created, uuid) values (1, 1, 1, 3, '%s', '%s');"
+                    % (ep1, fake_site.LOCAL_T, fake_site.uid('ep-twin')))
+        st = inputs.load_settings(self.site.settings_path)
+        entries = exports.collect_entries(st.sites['cange'].exports, {S.site_user_uuid}, {S.site_provider_uuid},
+                                          st.server_timezone)
+        out = self.db.run(actions.load_entries_sql(entries, 'k')
+                          + actions.ep_report_sql('k', db.discover_schema(self.db), 1, '2026-10-22 17:47:00'))
+        self.assertEqual(db.tagged(out, 'EPAMBIG'), [['k', '1']])
+        self.assertEqual(db.tagged(out, 'EPCHANGED'), [['k', '0']])
 
     def test_cli_case2_file(self):
         self.db.run(fake_site.add_sspe(self.site))
