@@ -2447,6 +2447,30 @@ class RetireTest(CliBase):
         self.refused('X has logged in since the merge; retiring it would lock that person out (decide case 2 or '
                      'manual)')
 
+    def test_retire_without_provider_uuids(self):
+        """A retire row with no provider uuids (the site person had no provider record): dry run, apply and verify
+        run (no provider checks), X retired and wiped."""
+        fake_site.add_retire_hsn(self.site, no_provider=True)
+        self.assertEqual(self.run_cli(), 0, self.stdout)
+        self.assertIn('retire rows (X retired and wiped only, nothing moved): 1', self.stdout)
+        import time
+        time.sleep(1.1)   # output files carry the second; never overwritten
+        self.assertGreater(len(self.apply()), 5)
+        self.assertEqual(self.x(), ['1', actions.REACTIVATED_REASON, '1', '1', '1', '1'])
+        checks_ = self.verify_rows()
+        self.assertEqual(checks_, {('hsn', 'no_site_account'): ('yes', 'none'),
+                                   ('hsn', 'retired_and_wiped'): ('yes', 'retired and wiped')})
+
+    def test_refused_without_provider_uuids_when_the_site_person_has_a_provider(self):
+        S = fake_site.FakeSite
+        fake_site.add_retire_hsn(self.site, no_provider=True)
+        path = self.site.export_dir.parent / 'export-hsn' / 'mapped_to_existing' / (S.hsn_provider_uuid
+                                                                                   + '_provider.json')
+        path.write_text(json.dumps({'uuid': S.hsn_provider_uuid, 'person': {'uuid': S.hsn_person_uuid}}))
+        exports.mapped_index.cache_clear()
+        self.refused('the site person has a provider in provider_mappings; fill site_provider_uuid / '
+                     'central_provider_uuid')
+
     def test_case1_on_the_same_x_retires_it_once(self):
         """Cange case 1 (its merge reactivated X too) and the HSN retire row on X: the case 1 group retires and
         wipes X; the retire group adds nothing (no log rows) and still counts as a retire row."""

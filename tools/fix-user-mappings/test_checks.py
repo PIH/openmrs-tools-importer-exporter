@@ -322,8 +322,19 @@ class ProviderSetTest(unittest.TestCase):
                     self.PERSON, self.S1)
         self.assertEqual(checks.provider_set_problems([wrong], self.st),
                          ['cange rjeanty: ' + checks.PROVIDER_NOT_MAPPED])
-        # without provider uuids: an empty set
+        # without provider uuids: refused while the site person has a provider in provider_mappings (S2 here)
         bare = Row('cange', 'rjeanty', 'retire', '', '', '', X, '', SITE_CANGE, self.PERSON, '')
+        self.assertEqual(checks.provider_set_problems([bare], self.st),
+                         ['cange rjeanty: ' + checks.RETIRE_PROVIDER_MISSING])
+        self.assertEqual(checks.provider_set_problems([bare], self.st, site='hsn'), [])
+        # a central_provider_uuid alone does not help: site_provider_uuid is what names the person's provider
+        half = Row('cange', 'rjeanty', 'retire', '', '', '', X, self.P, SITE_CANGE, self.PERSON, '')
+        # (S1, mapped onto P with no _provider.json, is the usual other-provider problem too)
+        self.assertEqual(checks.provider_set_problems([half], self.st),
+                         ['cange rjeanty: ' + checks.RETIRE_PROVIDER_MISSING,
+                          'cange rjeanty: ' + checks.OTHER_PROVIDER_MAPPED])
+        # no provider of the site person (S2 another person's, S1 without a file): an empty set, no problem
+        self.provider_file(self.OTHER)
         self.assertEqual(checks.provider_set_problems([bare], self.st), [])
         self.assertEqual(checks.row_providers(bare), set())
 

@@ -558,7 +558,11 @@ def load_retired_log(path):
 
 
 def fix_exports():
-    """The fix tool's exports module (tools/fix-user-mappings/exports.py), loaded from its file."""
+    """The fix tool's exports module (tools/fix-user-mappings/exports.py), loaded from its file. Exits with a message
+    when the file is not there."""
+    if not FIX_EXPORTS.is_file():
+        sys.exit(f'{FIX_EXPORTS} not found: site_export_records needs the fix-user-mappings folder next to this one '
+                 '(tools/fix-user-mappings)')
     spec = importlib.util.spec_from_file_location('fix_user_mappings_exports', FIX_EXPORTS)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -574,7 +578,8 @@ def export_person(path):
             person = json.load(f).get('person')
     except (OSError, ValueError, AttributeError):
         return None
-    return person.get('uuid') if isinstance(person, dict) else None
+    uuid = person.get('uuid') if isinstance(person, dict) else None
+    return uuid.lower() if isinstance(uuid, str) and uuid else None
 
 
 def export_record_counts(export_dirs, user_people, provider_people, tz):
@@ -604,7 +609,8 @@ def check(site, mapping_files, files, target_users, target_providers, meta=None,
           retired_before=None, site_locations=None, utc_offset=-5, other_merge_times=(), other_mappings=None,
           export_dirs=None, tz=None):
     """The review rows. With export_dirs (and tz), user rows get site_export_records (export_record_counts; the
-    providers are those of the provider mapping file, by their export's person)."""
+    providers are those of the provider mapping file, by their export's person). The uuids of that count are
+    lowercased, as fix-user-mappings reads its CSVs and mapping files."""
     rows = []
     records = None
     if export_dirs is not None:
@@ -615,9 +621,9 @@ def check(site, mapping_files, files, target_users, target_providers, meta=None,
             for s_uuid, label, _t in load_mapping_file(mapping_file):
                 person = export_person(files.get(f'{s_uuid}_{kind}.json'))
                 if kind == 'user':
-                    user_people[s_uuid] = person
+                    user_people[s_uuid.lower()] = person
                 elif label != 'UnknownProvider' and person:
-                    provider_people[s_uuid] = person
+                    provider_people[s_uuid.lower()] = person
         records = export_record_counts(export_dirs, user_people, provider_people, tz)
     # accounts the merges themselves imported keep their source uuids: never a "new account"
     exported_users = {name[:-len('_user.json')] for name in files if name.endswith('_user.json')}
@@ -666,7 +672,7 @@ def check(site, mapping_files, files, target_users, target_providers, meta=None,
                         src, target_users, merge_time, exported_users | {t_uuid}, other_merge_times,
                         site_locations, (meta or {}).get('encounters') or None, utc_offset)
             if kind == 'user' and records is not None:
-                row['site_export_records'] = records.get(s_uuid, 0)
+                row['site_export_records'] = records.get(s_uuid.lower(), 0)
             also = (other_mappings or {}).get(kind, {}).get(t_uuid)
             if also and row['verdict'] != 'SYSTEM':
                 row['also_mapped_from'] = '; '.join(also)

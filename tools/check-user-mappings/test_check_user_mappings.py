@@ -472,6 +472,22 @@ class ExportRecordsTest(unittest.TestCase):
         self.assertEqual(counts['su1'], len(ex.pick_entries(entries, {'su1'}, set())))
         self.assertEqual(c.FIX_EXPORTS.parent.name, 'fix-user-mappings')
 
+    def test_upper_case_uuids_in_the_mapping_files(self):
+        """Mapping files are read case-insensitively for the count, as fix-user-mappings reads them."""
+        (self.d / 'user_mappings.csv').write_text('su1 rjeanty,tu1\nSU2 wdorvil,tu2\n')
+        (self.d / 'provider_mappings.csv').write_text('SP1 wdorvil,tp1\n')
+        mte = self.d / 'exports' / 'mapped_to_existing'
+        (mte / 'SU2_user.json').write_text((mte / 'su2_user.json').read_text().replace('"su2-p"', '"SU2-P"'))
+        (mte / 'SP1_provider.json').write_text((mte / 'sp1_provider.json').read_text())
+        self.assertEqual(self.run_main()[('user', 'SU2')], '1')
+
+    def test_missing_fix_tool_exits_with_a_message(self):
+        from unittest import mock
+        with mock.patch.object(c, 'FIX_EXPORTS', self.d / 'nowhere' / 'exports.py'):
+            with self.assertRaises(SystemExit) as e:
+                c.fix_exports()
+        self.assertIn('fix-user-mappings', str(e.exception.code))
+
     def test_bad_server_timezone(self):
         with self.assertRaises(SystemExit), contextlib_quiet():
             c.main(['--site', 'test', '--user-mappings', str(self.d / 'user_mappings.csv'), '--exports',

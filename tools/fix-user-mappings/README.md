@@ -66,7 +66,10 @@ the same input) when:
 - X is not in the `retired_log` of the row's own site (a site with `retired_log = none` reactivated nobody): "X was
   not reactivated by this merge; nothing to retire (mark manual)";
 - X has logged in since the merge (its `lastLoginTimestamp` is after the merge of the row's group owner's site):
-  "X has logged in since the merge; retiring it would lock that person out (decide case 2 or manual)".
+  "X has logged in since the merge; retiring it would lock that person out (decide case 2 or manual)";
+- the row has no `site_provider_uuid` but the site's `provider_mappings` has a provider whose
+  `mapped_to_existing/<uuid>_provider.json` is the row's site person (its records would be missed by the first
+  rule): "the site person has a provider in provider_mappings; fill site_provider_uuid / central_provider_uuid".
 
 **X shared with other rows.** X is retired and wiped once per run. A `retire` row adds nothing when X has a case 2
 row (the swap decides X, as for case 1 rows), when a case 1 row of the same run retires X (X in its own site's
@@ -233,9 +236,10 @@ other sites' CSVs are still read for the cross-site checks.
    `export_entries_moved`, `nothing_left_on_x`, `clinical_left_on_p` (no export entry of the encounter provider,
    orderer or dispenser still holds P, encounter providers matched by the same window as the apply; the detail
    has the counts per table), `since_merge_moved` (case 2) and `retired_and_wiped`. A `retire` row has only
-   `no_site_account` (no account has the site user uuid) and `retired_and_wiped` (X retired, password, salt and
+   `no_site_account` (no account has the site user uuid); `retired_and_wiped` (X retired, password, salt and
    secret question and answer empty, no second-factor properties; `decided by case 2` / `pending case 2` when X has
-   a case 2 row). Run it soon after the apply: once the person changes their password (`forcePassword` goes away) or
+   a case 2 row) is checked once per group, on its first selected row (as for the other cases): of `retire` rows linked by
+   `same_person_as`, only the earliest site's row shows it, or with `--site` that site's row. Run it soon after the apply: once the person changes their password (`forcePassword` goes away) or
    either account is edited again, some checks fail for good reasons. A case 2 row that has not run shows `case 2
    not applied yet` in every check and counts as passed: **exit 0 does not mean case 2 ran**. Read the screen line
    "N row(s): case 2 not applied yet".

@@ -242,6 +242,8 @@ OTHER_PROVIDER_MAPPED = ('another site provider is mapped onto the same Central 
                          'mapping')
 PROVIDER_NOT_MAPPED = ('provider_mappings does not map site_provider_uuid onto central_provider_uuid; check both '
                        'uuids in the CSV')
+RETIRE_PROVIDER_MISSING = ('the site person has a provider in provider_mappings; fill site_provider_uuid / '
+                           'central_provider_uuid')
 
 
 def provider_set_problems(rows: List[Row], settings: Settings, site: Optional[str] = None) -> List[str]:
@@ -254,7 +256,9 @@ def provider_set_problems(rows: List[Row], settings: Settings, site: Optional[st
     _provider.json says so; it joins the row's provider set and its records move like site_provider_uuid's), or
     else (another person, or no _provider.json) a problem for the row. `rows`: every CSV row (manual rows too);
     with `site`, only that site's problems are returned (every row's set is still found). A site whose
-    provider_mappings file is missing is one problem '<site>: provider_mappings not found'."""
+    provider_mappings file is missing is one problem '<site>: provider_mappings not found'. A retire row without
+    site_provider_uuid is a problem (RETIRE_PROVIDER_MISSING) when any provider of its site's provider_mappings has
+    a _provider.json of the row's site person: its records would be missed by the "no export records" refusal."""
     problems: List[str] = []
     site_providers: Dict[str, Set[str]] = {}
     for r in rows:
@@ -273,6 +277,13 @@ def provider_set_problems(rows: List[Row], settings: Settings, site: Optional[st
                 problems.append('%s: provider_mappings not found' % r.site)
         if maps[r.site] is None:
             continue
+        if r.case == 'retire' and not r.site_provider_uuid:
+            for prov in sorted({src for src, _ in maps[r.site]}):
+                path = mapped_file(s.exports, '%s_provider.json' % prov)
+                if path is not None and _export_person(path) == r.site_person_uuid:
+                    if site in (None, r.site):
+                        problems.append('%s %s: %s' % (r.site, r.username, RETIRE_PROVIDER_MISSING))
+                    break
         mapped = sorted({src for src, tgt in maps[r.site] if tgt == r.central_provider_uuid})
         if r.site_provider_uuid and r.site_provider_uuid not in mapped:
             if site in (None, r.site):
@@ -454,7 +465,7 @@ def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Option
             prov = f.providers.get(r.central_provider_uuid)
             if prov is None and (r.case != 'retire' or r.central_provider_uuid):
                 add(r, 'ZL Central provider not found on the target')
-            elif cu is not None and prov[1] != cu.person_id:
+            elif prov is not None and cu is not None and prov[1] != cu.person_id:
                 add(r, 'ZL Central provider belongs to another person than the user')
             # the export index is built once per site (exports.mapped_index), not walked per row
             user_file = site_user_file(settings.sites[r.site].exports, r.site_user_uuid)
