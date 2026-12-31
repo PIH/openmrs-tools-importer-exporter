@@ -147,8 +147,9 @@ password goes depends on where `mysql` runs, because an exported variable stays 
 - ssh: `MYSQL_PWD` does **not** reach the remote `mysql`. Keep the password in `~/.my.cnf` (mode 600) on the remote
   host, or use `--defaults-extra-file=<path on the remote host>`.
 
-The database user needs SELECT, INSERT, UPDATE and DELETE on the OpenMRS tables and **CREATE TEMPORARY TABLES**
-(the export entries go into a session temporary table; verify needs it too). Every run first prints
+The database user needs SELECT, INSERT, UPDATE and DELETE on the OpenMRS tables, **CREATE TEMPORARY TABLES**
+(the export entries go into a session temporary table; verify needs it too) and, for `--apply`, **CREATE** (the
+first apply creates the change log table, below). Every run first prints
 `connected database: <name>`: check it is the one you mean.
 
 ### One site at a time
@@ -284,6 +285,56 @@ A case 2 swap changes who owns an account that people use today, so it is slow t
 - verify counts an export entry as still on P only when no row of it was moved, while CLINLEFT counts any row
   inside the window still on P; after an apply the two agree, because the move takes every such row.
 
+## Change log and undo
+
+Every row the fix changes is recorded in the table `fix_user_mappings_log` on ZL Central, in the same transaction
+as the change: a group's log rows commit or roll back with it. A backup taken just before is still the safest undo;
+the log is for finding out later what changed, and for undoing one run.
+
+| Column | Holds |
+| --- | --- |
+| `log_id` | Order of the changes |
+| `run_id` | The run: its time stamp as in the file names, plus `-<site>` with `--site` (shown on screen as `run id:`) |
+| `grp` | The COUNT label: the group key (owner's site user uuid), or `<key>:<site>` for a later `same_person_as` row |
+| `action` | `update`, `insert` or `delete` |
+| `tbl`, `pk1_col`, `pk1_val`, `pk2_col`, `pk2_val` | The row, by its primary key (two columns for `user_property` and `user_role`) |
+| `row_uuid` | The row's uuid, where the table has one |
+| `col`, `old_value`, `new_value` | update: one log row per changed column, with the value before and after (only where they differ). delete: the deleted `user_property` value. insert: `NULL` for a whole row (person, name, attribute, user, role, provider); a `user_property` insert has its value |
+| `logged_at` | The group's time (`@fix_now`), which is also what the changed rows get as `date_created` / `date_changed` / `date_retired` |
+
+An update or delete is logged just before it, by `INSERT ... SELECT` with the same `FROM` / `WHERE`, so the old
+values are the ones it replaced; an insert is logged just after it, by the new row's key. The run uses REPEATABLE
+READ so the rows read for the log stay locked until the change. A table the fix would change with no primary key,
+or one of more than two columns, stops the plan (`stopped: ValueError`). Values are stored as text (dates as
+`YYYY-MM-DD HH:MM:SS`) in utf8mb4.
+
+A dry run writes the same rows into a temporary table, so it leaves nothing behind; the screen shows
+`change log: N row(s) would be written` and the summary's `log_rows` column has them per row. After an `--apply`
+(also after a failure or Ctrl-C part way, for the groups that committed) the run's rows are read back and written to:
+
+- `fix-log-<time>.csv`: all columns, with `old_value` / `new_value` shown as `(secret)` for `users.password`,
+  `salt`, `secret_question`, `secret_answer` and user properties named `authentication.*`. The table keeps the real
+  values (the undo needs them).
+- `fix-undo-<time>.sql`: the undo script (holds password hashes: do not share).
+
+`--write-undo <run id>` writes both again for any earlier run, from the table (read-only, like `--verify`;
+`--confirm-db` is checked if given): `fix-log-of-<run id>-<time>.csv` and `fix-undo-of-<run id>-<time>.sql`.
+
+**Undo a run**: run the undo file with the same `--mysql` command, `<mysql command> -N -B < fix-undo-<time>.sql`.
+It is one transaction, in reverse log order, and ends in `ROLLBACK`, so the first run changes nothing: read its
+lines, then change the last line to `COMMIT;` and run it again. Each statement changes a row back only if it still
+holds what the run left there (an update: the column still has the new value; an insert: the row is still there
+with its uuid and value; a delete: no row has taken its key); otherwise the row is skipped. After each statement a
+line `UNDO <first log_id> <last log_id> <action> <table> <column> <rows expected> <rows changed>`; fewer rows
+changed than expected means rows were skipped (changed since the run). The last line is
+`UNDO-TOTAL <expected> <changed>`. Values are written as hex literals. A row the run inserted that is used now (for
+example the new account has logged in, which adds user properties, or recorded data) stops the script with a
+foreign key error, and nothing changes: deal with those rows by hand first. Undo runs from newest to oldest: undo
+a later run (or a later site) before an earlier one. The undo itself is not logged. Restart OpenMRS afterwards.
+
+Not logged: `--lock-users` / `--unlock-users` (their own reversible pair: the lock reason marks exactly the users
+they retired), the session temporary table `fix_entry`, and the log table itself.
+
 ## Output files
 
 All written to `--out` (default: the settings file's folder), mode 600, never overwritten (a name that exists
@@ -295,13 +346,15 @@ is in the name (`fix-plan-cange-<time>.csv`).
 | `fix-problems-<time>.txt` | What stopped the run, as `<site> <username>: <reason>` (names, no passwords) | staff names: keep local |
 | `fix-plan-<time>.csv` | Per account and table: columns `site, username, case, group, table, column, source, rows` (counts, no uuids) | staff names: keep local |
 | `fix-changes-<time>.csv` | The same, for what an `--apply` committed | staff names: keep local |
-| `fix-summary-<time>.csv` | Per row: records moved per kind (patients, visits, encounters, obs, ...), from the export and since the merge; encounter providers voided since the merge and encounters with several provider rows; clinical references left on the wrong provider (`clinical_left_*`, should be 0) | staff names: keep local |
+| `fix-summary-<time>.csv` | Per row: records moved per kind (patients, visits, encounters, obs, ...), from the export and since the merge; encounter providers voided since the merge and encounters with several provider rows; clinical references left on the wrong provider (`clinical_left_*`, should be 0); `log_rows`, the change log rows of the row (the account's own changes are on the owner's row) | staff names: keep local |
 | `fix-case2-<time>.csv` | Case 2 details (above) | staff names: keep local |
 | `fix-plan-<time>.sql` | The exact SQL, **with password hashes and salts** | **do not share** |
 | `fix-plan-<time>-entries.tsv` | The export entries the SQL loads (uuids and dates from patient exports) | **do not share** |
 | `new-passwords-<time>.csv` | `username, temporary_password, status`, **plain-text passwords** | **do not share** |
 | `fix-verify-<time>.csv` | `site, username, check, ok, detail` (counts and states) | staff names: keep local |
 | `fix-error-<time>.txt` | A Python traceback after an unexpected error | keep local |
+| `fix-log-<time>.csv` | After an `--apply`: the run's change log (above), secrets shown as `(secret)`; usernames, uuids and ids of the changed rows | staff names: keep local |
+| `fix-undo-<time>.sql` | After an `--apply`: the undo script, **with password hashes and salts** | **do not share** |
 
 The new-passwords file is written (status `pending`) before the script runs, then replaced atomically with
 `committed` or `not committed` per account. After a mysql failure or a Ctrl-C during the run the tool asks the

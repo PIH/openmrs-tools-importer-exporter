@@ -310,6 +310,7 @@ order.
   committed`. After a mysql failure or a Ctrl-C the tool asks the database which planned new accounts exist (by
   the site user uuid; an account and its password change commit together), so a commit whose DONE line was lost
   still shows `committed`; if the database cannot be asked, `not confirmed`. Passwords are never printed.
+- `--apply`, also `fix-log-<time>.csv` and `fix-undo-<time>.sql` (the change log and its undo, below).
 - `fix-problems-<time>.txt` (what stopped the run, `<site> <username>: <reason>`), `fix-error-<time>.txt` (a
   traceback after an unexpected error).
 - CSVs are UTF-8 with a BOM (for Excel). Output files are created new (never overwritten), mode 600.
@@ -318,6 +319,25 @@ order.
   check failed; 2 bad command line or wrong
   `--confirm-db`; 3 failed or interrupted part way (finished groups are committed); 4 database or unexpected error,
   or an output file exists; 130 interrupted before anything was written.
+
+### Change log and undo (Task 14, user's request 2026-12-30)
+
+Every data-changing statement writes its rows to `fix_user_mappings_log` in the same transaction (log_id, run_id,
+grp, action, tbl, two primary key columns and values, row_uuid, col, old_value, new_value, logged_at): updates and
+deletes just before, by `INSERT ... SELECT` with the same `FROM` / `WHERE` (one row per changed column, only where
+old and new differ, compared as utf8mb4 bytes); inserts just after, by the new row's key (ids from
+`LAST_INSERT_ID()` taken before the log insert changes it, uuids, or the new user's id; the role copy is logged
+before as the keys that do not exist yet, then inserted with a plain INSERT of exactly those). Changes use
+`@fix_now` (set once per group) instead of `NOW()`, so the log holds the exact values. The run uses REPEATABLE
+READ. Primary keys come from `information_schema` (`Schema.primary_keys`); a changed table without one, or with
+more than two columns, stops the plan. `--apply` creates the table (before the first transaction: DDL commits);
+a dry run uses a TEMPORARY table, counts its rows per label (`LOGROWS`: screen and summary `log_rows`) and leaves
+nothing. After an apply (also a failed or interrupted one) the run's rows go to `fix-log-<time>.csv` (secrets
+redacted: `users.password`, `salt`, `secret_question`, `secret_answer`, `authentication.*` properties) and
+`fix-undo-<time>.sql`: one transaction in reverse log order, values as hex literals, each statement guarded so a
+row changed since is skipped and reported (`UNDO` lines, `UNDO-TOTAL`), ending in `ROLLBACK` until the reader
+changes it to `COMMIT`. `--write-undo <run id>` rewrites both from the table (read-only). Lock / unlock are not
+logged (their own reversible pair).
 
 ### Lock and unlock users (user's request, 2026-12-29)
 
