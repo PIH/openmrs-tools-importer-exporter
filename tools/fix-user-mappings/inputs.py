@@ -21,7 +21,9 @@ ID_COLUMNS = ['reuse_account_uuid', 'central_user_uuid', 'central_provider_uuid'
 REQUIRED_IDS = {'central_user_uuid', 'central_provider_uuid', 'site_user_uuid',
                 'site_person_uuid', 'site_provider_uuid'}  # needed on every case 1 and 2 row
 SITE_KEYS = {'csv', 'exports', 'merge_time', 'facility', 'retired_log', 'user_mappings', 'provider_mappings'}
-REQUIRED_SITE_KEYS = ['csv', 'exports', 'merge_time', 'facility']
+# provider_mappings: each row's other site providers mapped onto its Central provider are moved too
+# (checks.provider_set_problems)
+REQUIRED_SITE_KEYS = ['csv', 'exports', 'merge_time', 'facility', 'provider_mappings']
 GENERAL_KEYS = {'server_timezone', 'acting_user', 'merges'}
 
 
@@ -34,7 +36,7 @@ class Site:
     facility: str
     retired_log: Optional[Path]
     user_mappings: Optional[Path] = None      # the merge's user_mappings.csv (migration step 08)
-    provider_mappings: Optional[Path] = None  # the merge's provider_mappings.csv (migration step 08)
+    provider_mappings: Optional[Path] = None  # the merge's provider_mappings.csv (step 08; required in the settings)
 
 
 @dataclass
@@ -60,6 +62,9 @@ class Row:
     site_user_uuid: str
     site_person_uuid: str
     site_provider_uuid: str
+    # the row's other site providers that its site's provider_mappings map onto central_provider_uuid, all of the
+    # site person (set by checks.provider_set_problems; None until then, and for manual rows)
+    other_providers: Optional[Tuple[str, ...]] = None
 
 
 @dataclass
@@ -173,6 +178,7 @@ def offline_problems(rows: List[Row], settings: Settings) -> List[str]:
     def add(r, reason):
         problems.append('%s %s: %s' % (r.site, r.username, reason))
 
+    central_users = {r.central_user_uuid for r in rows if r.central_user_uuid}
     for r in rows:
         if not r.case:
             add(r, 'case is empty')
@@ -186,6 +192,9 @@ def offline_problems(rows: List[Row], settings: Settings) -> List[str]:
                 add(r, '%s is not a uuid' % col)
         if r.reuse_account_uuid and r.case != '1':
             add(r, 'reuse only for case 1')
+        if r.reuse_account_uuid and r.reuse_account_uuid in central_users:
+            # the fix may retire and wipe X: the account meant for the site person would lose its login
+            add(r, 'reuse_account_uuid is a ZL Central account of a CSV row (X); check the uuid')
         if r.case == '1' and not r.new_username and not r.reuse_account_uuid:
             add(r, 'new_username is empty (case 1 without reuse_account_uuid)')
         if r.same_person_as == r.site:

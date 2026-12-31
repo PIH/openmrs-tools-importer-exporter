@@ -1,7 +1,7 @@
 """A made-up site for the integration tests: export files, settings, reviewed CSV and the target seed SQL.
 
-Story: at the site, user `rjeanty` (Rosemie Jean; the username matches Central by chance, the person differs) did the work. In the merge she was wrongly mapped
-to Central `rjeanty`, so on the target her records say creator = rjeanty. The seed holds that state,
+Story: at the site, user `rjeanty` (Rosa Jeantyfake, a made-up person; the username matches Central's Rosaline
+Jeanty by chance, the person differs) did the work. In the merge she was wrongly mapped to Central `rjeanty`, so on the target her records say creator = rjeanty. The seed holds that state,
 plus things that must NOT move (a concept made by the real Central rjeanty, post-merge changes).
 Server local time is UTC-5 in March, so export 15:00Z is 10:00 local.
 """
@@ -89,6 +89,13 @@ class FakeSite:
     hsn_enc_uuid = uid('enc-hsn')
     hsn_ep_uuid = uid('enc-hsn-prov')
     late_location_uuid = uid('loc-late')      # case2_seed_sql: where enc-late happened
+    # add_second_provider: a second provider of the site person, mapped onto P too (not in the CSV)
+    second_provider_uuid = uid('site-rosaline-prov-2')
+    second_enc_uuid = uid('enc-prov-2')
+    second_ep_uuid = uid('enc-prov-2-ep')
+    second_order_uuid = uid('order-prov-2')
+    # add_other_person_provider: another person's provider at the same site, mapped onto P (not in the CSV)
+    stranger_provider_uuid = uid('site-stranger-prov')
 
 
 def _ref(u):
@@ -116,7 +123,7 @@ def build(tmp: Path) -> FakeSite:
            {'uuid': S.site_user_uuid, 'username': 'rjeanty', 'roles': [_ref(S.provider_user_role_uuid)],
             'userProperties': {'defaultLocale': 'fr', 'lastLoginTimestamp': '1'},
             'person': {'uuid': S.site_person_uuid, 'gender': 'F', 'names': [
-                {'uuid': S.site_name_uuid, 'preferred': True, 'givenName': 'Rosemie', 'familyName': 'Jean'}],
+                {'uuid': S.site_name_uuid, 'preferred': True, 'givenName': 'Rosa', 'familyName': 'Jeantyfake'}],
                 'attributes': [{'uuid': S.site_phone_uuid, 'value': '37123456',
                                 'attributeType': _ref(S.phone_type_uuid)}]},
             **_audit(S.wilner_uuid)})
@@ -152,9 +159,12 @@ def build(tmp: Path) -> FakeSite:
         'site_user_uuid,site_person_uuid,site_provider_uuid\n'
         'rjeanty,2,,,,%s,%s,%s,%s,%s\n' % (S.central_user_uuid, S.central_provider_uuid, S.site_user_uuid,
                                            S.site_person_uuid, S.site_provider_uuid))
+    (tmp / 'cange_provider_mappings.csv').write_text('%s rjeanty,%s\n' % (S.site_provider_uuid,
+                                                                         S.central_provider_uuid))
     (tmp / 'settings.ini').write_text(
         '[general]\nserver_timezone = America/New_York\nacting_user = admin\nmerges = cange\n\n'
-        '[cange]\ncsv = cange.csv\nexports = export\nmerge_time = 2026-10-22T21:47Z\nfacility = Test Clinic\n')
+        '[cange]\ncsv = cange.csv\nexports = export\nmerge_time = 2026-10-22T21:47Z\nfacility = Test Clinic\n'
+        'provider_mappings = cange_provider_mappings.csv\n')
 
     seed = """
 set foreign_key_checks = 0;
@@ -239,6 +249,47 @@ def _add_merge(site: FakeSite, name: str):
     ini.write_text('\n'.join(l + ',' + name if l.startswith('merges = ') else l for l in lines))
 
 
+def add_second_provider(site: FakeSite) -> str:
+    """The Cange site person had a second provider record (not in the CSV), which step 08 mapped onto P too: its
+    _provider.json (same person), a line in cange_provider_mappings.csv, and an export encounter (encounter
+    provider of that provider) and order (orderer). Returns the seed SQL of those records on the target, as the
+    import left them (creator X, provider / orderer P, the export's dates)."""
+    S = FakeSite
+    mapped = site.export_dir / 'mapped_to_existing'
+    _write(mapped / (S.second_provider_uuid + '_provider.json'),
+           {'uuid': S.second_provider_uuid, 'identifier': 'rjeanty2', 'person': {'uuid': S.site_person_uuid},
+            **_audit(S.site_user_uuid)})
+    _write(site.export_dir / 'p2_patient.json', {
+        'patient': {'uuid': S.patient_uuid, **_audit(S.wilner_uuid)},
+        'encounters': [{'uuid': S.second_enc_uuid, **_audit(S.site_user_uuid),
+                        'encounterProviders': [{'provider': _ref(S.second_provider_uuid),
+                                                'encounterRole': _ref(S.role_uuid), **_audit(S.site_user_uuid)}],
+                        'obs': []}],
+        'drugOrders': [{'uuid': S.second_order_uuid, 'orderer': _ref(S.second_provider_uuid),
+                        **_audit(S.wilner_uuid)}]})
+    with open(site.settings_path.parent / 'cange_provider_mappings.csv', 'a') as f:
+        f.write('%s rjeanty2,%s\n' % (S.second_provider_uuid, S.central_provider_uuid))
+    return """
+insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, date_created, uuid)
+  values (9, 5, 1, '%(t)s', 3, '%(t)s', '%(enc)s');
+insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, date_created, uuid)
+  values (9, 1, 1, 3, '%(t)s', '%(ep)s');
+insert into orders (concept_id, orderer, patient_id, encounter_id, creator, date_created, uuid)
+  values (1, 1, 5, 9, 4, '%(t)s', '%(order)s');
+""" % dict(t=LOCAL_T, enc=S.second_enc_uuid, ep=S.second_ep_uuid, order=S.second_order_uuid)
+
+
+def add_other_person_provider(site: FakeSite):
+    """Another person's provider at Cange (no CSV row), mapped onto P in cange_provider_mappings.csv: the Cange row
+    must be refused."""
+    S = FakeSite
+    _write(site.export_dir / 'mapped_to_existing' / (S.stranger_provider_uuid + '_provider.json'),
+           {'uuid': S.stranger_provider_uuid, 'person': {'uuid': uid('site-stranger-person')},
+            **_audit(S.site_user_uuid)})
+    with open(site.settings_path.parent / 'cange_provider_mappings.csv', 'a') as f:
+        f.write('%s other,%s\n' % (S.stranger_provider_uuid, S.central_provider_uuid))
+
+
 HSN_EXPORT_T = '2026-11-20T15:00:00.000+0000'   # 10:00 local (UTC-5): after the Cange merge, before HSN's
 HSN_LOCAL_T = '2026-11-20 10:00:00'
 
@@ -312,6 +363,20 @@ insert into obs (person_id, concept_id, encounter_id, obs_datetime, creator, dat
 """ % dict(r3=S.clerk_role_uuid, hash=SITE_PASSWORD_HASH, salt=SITE_PASSWORD_SALT, locs=X_LOCATIONS,
            central_t=CENTRAL_ENC_T, later=LATER, central_enc=S.central_enc_uuid, late_enc=S.late_enc_uuid,
            late_enc_ep=S.late_enc_ep_uuid, late_obs=S.late_obs_uuid, late_loc=S.late_location_uuid)
+
+
+def since_merge_extras_sql() -> str:
+    """For the full log / undo checks of case 2: an appointment (Bahmni patient_appointment and its provider) booked
+    for P by X after the merge, and the site's imported encounter provider ep-1 with its date_created shifted by an
+    hour by the import (it still moves by the window)."""
+    return """
+insert into patient_appointment (patient_appointment_id, provider_id, appointment_number, patient_id, start_date_time,
+                                 status, appointment_kind, creator, date_created, uuid)
+  values (11, 1, '0011', 5, '%(later)s', 'Scheduled', 'Scheduled', 3, '%(later)s', '%(appt)s');
+insert into patient_appointment_provider (patient_appointment_id, provider_id, response, creator, date_created, uuid)
+  values (11, 1, 'ACCEPTED', 3, '%(later)s', '%(appt_prov)s');
+update encounter_provider set date_created = date_add(date_created, interval 1 hour) where uuid = '%(ep1)s';
+""" % dict(later=LATER, appt=uid('appt-since-merge'), appt_prov=uid('appt-prov-since-merge'), ep1=uid('ep-1'))
 
 
 SSPE_EXPORT_T = '2026-12-01T15:00:00.000+0000'   # 10:00 local: after the Cange merge, before SSPE's

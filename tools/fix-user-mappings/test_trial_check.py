@@ -119,6 +119,35 @@ class RowSetTest(unittest.TestCase):
         empty = trial_check.snapshot_sql('obs', 'fixcheck_before_obs', ['obs_id'], [], [])
         self.assertNotIn('INSERT', empty)
 
+    def test_estimate_sql_counts_only(self):
+        """snapshot estimate: one SELECT COUNT(*) of the keys the before snapshot would copy, and the table's size
+        per row from information_schema; read-only (no CREATE, INSERT, UPDATE, DELETE, DROP)."""
+        sql = trial_check.estimate_sql('user_property', ['user_id', 'property'], ['`user_id` IN (3)',
+                                                                                 '`user_id` IN (7)'])
+        self.assertIn("SELECT 'E', 'user_property', COUNT(*) FROM (SELECT `user_id`, `property` FROM `user_property` "
+                      "WHERE `user_id` IN (3)\nUNION SELECT `user_id`, `property` FROM `user_property` WHERE "
+                      "`user_id` IN (7)) k;", sql)
+        self.assertIn("SELECT 'S', 'user_property', IFNULL(table_rows, 0), IFNULL(data_length, 0) + "
+                      "IFNULL(index_length, 0) FROM information_schema.tables WHERE table_schema = DATABASE() "
+                      "AND table_name = 'user_property';", sql)
+        for word in ('CREATE', 'INSERT', 'UPDATE', 'DELETE', 'DROP'):
+            self.assertNotIn(word, sql)
+        self.assertEqual(trial_check.estimate_sql('obs', ['obs_id'], []), '')
+
+    def test_estimate_report(self):
+        """Counts and a rough size per table (bytes per row from the table's own size), only tables with rows."""
+        rows = [['E', 'obs', '1000'], ['S', 'obs', '4000', '8192000'], ['E', 'users', '0'],
+                ['S', 'users', '10', '16384'], ['E', 'person', '2'], ['S', 'person', '0', '16384']]
+        lines, total_rows, total_bytes = trial_check.estimate_lines(rows)
+        self.assertEqual(lines, [('obs', 1000, 2048000), ('person', 2, 0)])
+        self.assertEqual((total_rows, total_bytes), (1002, 2048000))
+
+    def test_estimate_needs_no_run_id(self):
+        code, out, sql = run_main(['snapshot', 'estimate', 'x.ini', '--mysql', 'm', '--confirm-db', 'x_trial',
+                                   '--run', 'r1'], [['x_trial']])
+        self.assertEqual(code, 2, out)   # --run does not go with estimate
+        self.assertEqual(sql, [])
+
     def test_snap_name_fits(self):
         self.assertEqual(trial_check.snap_name('before', 'obs'), 'fixcheck_before_obs')
         long = trial_check.snap_name('before', 'a' * 64)

@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from db import Mysql, tagged
-from exports import site_user_file
-from inputs import Group, Row, Settings, select_site
+from exports import mapped_file, site_user_file
+from inputs import Group, Row, Settings, load_mapping_file, select_site
 
 UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 NAME_RE = re.compile(r'[A-Za-z0-9._@-]+')
@@ -229,6 +229,64 @@ def _export_person(path: Path) -> Optional[str]:
     if not isinstance(person, dict):
         return None
     return str(person.get('uuid') or '').lower() or None
+
+
+OTHER_PROVIDER_MAPPED = ('another site provider is mapped onto the same Central provider; mark manual or fix the '
+                         'mapping')
+
+
+def provider_set_problems(rows: List[Row], settings: Settings, site: Optional[str] = None) -> List[str]:
+    """Find each case 1 / 2 row's other site providers (Row.other_providers) and the rows that cannot run.
+
+    Step 08 mapped every provider of a site person onto the target provider, so a site person with two providers
+    has both imported onto P. For each row, every provider its own site's provider_mappings maps onto
+    central_provider_uuid, besides site_provider_uuid, is either the site_provider_uuid of another CSV row of the
+    site (any case; that row decides about it), or of the row's own site person (its mapped_to_existing
+    _provider.json says so; it joins the row's provider set and its records move like site_provider_uuid's), or
+    else (another person, or no _provider.json) a problem for the row. `rows`: every CSV row (manual rows too);
+    with `site`, only that site's problems are returned (every row's set is still found). A site whose
+    provider_mappings file is missing is one problem '<site>: provider_mappings not found'."""
+    problems: List[str] = []
+    site_providers: Dict[str, Set[str]] = {}
+    for r in rows:
+        if r.site_provider_uuid:
+            site_providers.setdefault(r.site, set()).add(r.site_provider_uuid)
+    maps: Dict[str, Optional[List[Tuple[str, str]]]] = {}
+    for r in rows:
+        if r.case not in ('1', '2') or r.site not in settings.sites:
+            continue
+        r.other_providers = ()
+        s = settings.sites[r.site]
+        if r.site not in maps:
+            path = s.provider_mappings
+            maps[r.site] = load_mapping_file(path) if path is not None and path.is_file() else None
+            if maps[r.site] is None and site in (None, r.site):
+                problems.append('%s: provider_mappings not found' % r.site)
+        if maps[r.site] is None:
+            continue
+        mapped = sorted({src for src, tgt in maps[r.site] if tgt == r.central_provider_uuid})
+        mine = []
+        for prov in mapped:
+            if prov == r.site_provider_uuid or prov in site_providers.get(r.site, ()):
+                continue
+            path = mapped_file(s.exports, '%s_provider.json' % prov)
+            if path is not None and _export_person(path) == r.site_person_uuid:
+                mine.append(prov)
+            elif site in (None, r.site):
+                p = '%s %s: %s' % (r.site, r.username, OTHER_PROVIDER_MAPPED)
+                if p not in problems:
+                    problems.append(p)
+        r.other_providers = tuple(mine)
+    return problems
+
+
+def row_providers(row: Row) -> Set[str]:
+    """The row's provider set: site_provider_uuid and its other_providers (ValueError if they were not looked up
+    with provider_set_problems)."""
+    if row.other_providers is None:
+        raise ValueError('%s %s: the site providers mapped onto the Central provider were not looked up'
+                         % (row.site, row.username))
+    return {row.site_provider_uuid} | set(row.other_providers)
 
 
 def later_site_problems(groups: List[Group], settings: Settings, site: Optional[str] = None) -> List[str]:

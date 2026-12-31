@@ -2,6 +2,7 @@
 """trial_check (HAI-1349): prove, on a trial copy of ZL Central, that the change log of fix_user_mappings.py holds
 exactly what the apply changed and that the undo script gives back exactly the before state.
 
+    trial_check.py snapshot estimate <settings.ini> --mysql "<cmd>" --confirm-db zl_fix_trial   (read-only)
     trial_check.py snapshot before  <settings.ini> --mysql "<cmd>" --confirm-db zl_fix_trial
     fix_user_mappings.py --settings <settings.ini> --mysql "<cmd>" --apply --confirm-db zl_fix_trial ...
     trial_check.py snapshot after   <settings.ini> --mysql "<cmd>" --confirm-db zl_fix_trial --run <run id>
@@ -184,6 +185,50 @@ def snapshot_sql(table: str, snap: str, pk: List[str], branches: List[str], key_
         sql += ('INSERT INTO %s SELECT t.* FROM (%s) k STRAIGHT_JOIN %s t ON %s;\n'
                 % (_q(snap), '\nUNION '.join(parts), _q(table), _on(pk, 't', 'k')))
     return sql
+
+
+def estimate_sql(table: str, pk: List[str], branches: List[str]) -> str:
+    """snapshot estimate, one table (read-only): SELECT 'E', table, COUNT(*) of the keys the before snapshot would
+    copy (the same UNION as snapshot_sql), and SELECT 'S', table, table_rows, data_length + index_length from
+    information_schema.tables. '' without branches."""
+    if not branches:
+        return ''
+    cols = ', '.join(_q(c) for c in pk)
+    parts = ['SELECT %s FROM %s WHERE %s' % (cols, _q(table), b) for b in branches]
+    return ("SELECT 'E', %s, COUNT(*) FROM (%s) k;\n" % (_s(table), '\nUNION '.join(parts))
+            + "SELECT 'S', %s, IFNULL(table_rows, 0), IFNULL(data_length, 0) + IFNULL(index_length, 0) FROM "
+              "information_schema.tables WHERE table_schema = DATABASE() AND table_name = %s;\n" % (_s(table), _s(table)))
+
+
+def estimate_lines(rows: List[List[str]]) -> Tuple[List[Tuple[str, int, int]], int, int]:
+    """From estimate_sql's output: (table, rows, rough bytes) for tables with rows to copy, in table order, and the
+    totals. Bytes = rows x the table's size (data and indexes) per row; information_schema's table_rows is itself
+    an estimate for InnoDB, so this is rough."""
+    sizes = {r[1]: (int(r[2]), int(r[3])) for r in rows if r and r[0] == 'S'}
+    lines = []
+    for r in rows:
+        if r and r[0] == 'E' and int(r[2]) > 0:
+            n_table, size = sizes.get(r[1], (0, 0))
+            lines.append((r[1], int(r[2]), int(r[2]) * size // n_table if n_table else 0))
+    return lines, sum(l[1] for l in lines), sum(l[2] for l in lines)
+
+
+def estimate(mysql: db.Mysql, schema: db.Schema, settings_path: Path) -> int:
+    """snapshot estimate: read-only counts per table of the rows `snapshot before` would copy, and a rough size;
+    table names and numbers only. Writes nothing."""
+    settings, rows = _rows_of(settings_path)
+    branches = row_branches(schema, resolve_ids(mysql, rows, settings))
+    sql = ''.join(estimate_sql(t, schema.primary_keys[t], b) for t, b in sorted(branches.items())
+                  if schema.primary_keys.get(t))
+    lines, total_rows, total_bytes = estimate_lines(mysql.run(sql) if sql else [])
+    mb = lambda b: '%.1f' % (b / 1048576.0)
+    print('table\trows\tMB')
+    for t, n, b in lines:
+        print('%s\t%d\t%s' % (t, n, mb(b)))
+    print('TOTAL\t%d\t%s' % (total_rows, mb(total_bytes)))
+    print('snapshot estimate: about %s MB per snapshot, about %s MB for before, after and undone (rough: from '
+          'information_schema sizes; nothing was written)' % (mb(total_bytes), mb(3 * total_bytes)))
+    return 0
 
 
 # ---- table facts and catalog ----
@@ -709,8 +754,9 @@ def _parser() -> argparse.ArgumentParser:
                                              'copy (HAI-1349).')
     sub = ap.add_subparsers(dest='command')
     settings = dict(nargs='?', type=Path, help='the settings file of fix_user_mappings.py')
-    sp = sub.add_parser('snapshot', parents=[common], help='take a snapshot: before, after or undone')
-    sp.add_argument('kind', choices=KINDS)
+    sp = sub.add_parser('snapshot', parents=[common], help='take a snapshot: before, after or undone; or estimate '
+                                                          "the before snapshot's rows and size (read-only)")
+    sp.add_argument('kind', choices=KINDS + ('estimate',))
     sp.add_argument('settings', **settings)
     for name, text in (('compare-log', 'after = before + exactly the log, both ways'),
                        ('compare-undo', 'undone = before, except rows the undo kept'),
@@ -729,9 +775,12 @@ def _args(argv) -> argparse.Namespace:
     args.settings = args.settings or args.settings_opt
     if args.command != 'drop' and not args.settings:
         ap.error('the settings file is needed')
-    needs_run = args.command in ('compare-log', 'compare-undo') or (args.command == 'snapshot' and args.kind != 'before')
+    needs_run = args.command in ('compare-log', 'compare-undo') or (args.command == 'snapshot'
+                                                                    and args.kind not in ('before', 'estimate'))
     if needs_run and not args.run:
         ap.error('--run <run id> is needed')
+    if args.command == 'snapshot' and args.kind == 'estimate' and args.run:
+        ap.error('--run does not go with snapshot estimate')
     if args.run is not None and not changelog.valid_run_id(args.run):
         ap.error('--run needs a run id as shown by the apply (letters, digits, - and _)')
     return args
@@ -750,6 +799,8 @@ def main(argv=None) -> int:
         if args.command == 'drop':
             return drop(mysql)
         schema = db.discover_schema(mysql)
+        if args.command == 'snapshot' and args.kind == 'estimate':
+            return estimate(mysql, schema, args.settings)
         if args.command == 'snapshot':
             return snapshot(args.kind, mysql, schema, args.settings, args.run)
         counts = compare(args.command, mysql, schema, args.run)

@@ -267,7 +267,7 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv=None) -> int:
-    """Exit codes: 0 done, 1 problems found or clinical references left on the wrong provider, 2 usage / wrong --confirm-db, 3 failed part way (or interrupted),
+    """Exit codes: 0 done, 1 problems found or clinical references left on the wrong provider (CLINLEFT or EPLATE), 2 usage / wrong --confirm-db, 3 failed part way (or interrupted),
     4 could not talk to the database, an output file exists, or an unexpected error (details in fix-error-<time>.txt)."""
     ap = _parser()
     args = ap.parse_args(argv)
@@ -378,6 +378,8 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
                            write_csv, write_text, written)
     rows = [r for s in settings.sites.values() for r in inputs.load_rows(s)]
     problems = inputs.offline_problems(rows, settings)
+    # every site provider mapped onto a row's P: the row's own (same person) or a problem; sets Row.other_providers
+    problems += checks.provider_set_problems(rows, settings, site=args.site)
     groups = inputs.build_groups([r for r in rows if r.central_user_uuid], settings)
     mysql = db.Mysql(args.mysql)
     schema = db.discover_schema(mysql)
@@ -487,12 +489,6 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     voided, several, late = ep_report_totals(summary)
     print('encounter providers: %d voided on ZL Central since the merge (moved with their history), '
           '%d encounter(s) with more than one matching provider row' % (voided, several))
-    if late:
-        i = SUMMARY_HEADER.index('encounter_providers_after_window')
-        sites = sorted({l[0] for l in summary if l[i] not in ('', 0)}, key=list(settings.sites).index)
-        print('NOTE: %d encounter provider(s) from the site exports are on the wrong provider but were created '
-              'after the merge window; check merge_time for %s and whether its import finished within 2 days of '
-              'it (see README)' % (late, ', '.join(sites)))
     if not args.apply:
         print('change log: %d row(s) would be written (dry run, rolled back; run id %s)'
               % (sum(_column_sums(summary, ['log_rows'])), run_id))
@@ -509,10 +505,17 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     if clinical_left:
         print('WARNING: %d clinical provider reference(s) from the site exports are still on the wrong provider '
               '(encounter provider, orderer or dispenser); see %s' % (clinical_left, name('summary').name))
+    if late:
+        # clinical too: an encounter provider of the export left on P (wrong merge_time or a slow import)
+        i = SUMMARY_HEADER.index('encounter_providers_after_window')
+        sites = sorted({l[0] for l in summary if l[i] not in ('', 0)}, key=list(settings.sites).index)
+        print('WARNING: %d encounter provider(s) from the site exports are still on the wrong provider because their '
+              'row was created after the merge window; check merge_time for %s and whether its import finished '
+              'within 2 days of it (see README)' % (late, ', '.join(sites)))
     print('files: %s' % ', '.join(written))
     for label, secs in timings.items():
         print('%s: %.1f s' % (label, secs))
-    return 3 if error is not None or interrupted else 1 if clinical_left else 0
+    return 3 if error is not None or interrupted else 1 if clinical_left or late else 0
 
 
 def _write_undo(run_id: str, mysql: db.Mysql, confirm_db: Optional[str], acting_user: str, paths, write_csv,

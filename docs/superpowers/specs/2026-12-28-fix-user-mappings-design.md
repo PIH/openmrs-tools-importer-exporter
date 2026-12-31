@@ -397,3 +397,30 @@ line per check, and exits non-zero on any failure. Then rerun `check_user_mappin
 - Left for the trial run on the copy: `SHOW INDEX FROM users` (unique `username`, `system_id`), whether ZL Central
   allows login by `users.email` (the swap does not move it), the allowlisted provider columns present on ZL
   Central, and records the importers dated after the merge.
+
+## Added in Tasks 13 to 15 and the final reviews
+
+The tool's README is the reference for these; in short:
+
+- **Encounter provider window** (Task 13): encounter providers have no uuid in the export, so they match by encounter,
+  role and a window (created no later than the row's site `merge_time` + 2 days, server-local), not by the export's
+  date. A date the import shifted still moves; a provider ZL Central added later stays. Case 2's exclusion of later
+  sites' records uses each later site's own cutoff.
+- **Clinical counts** (Task 13): after each row's moves, `CLINLEFT` counts the export's encounter providers, orderers
+  and dispensers still on P (should be 0), `EPLATE` the export encounter providers whose only row on P is after the
+  window; either above 0 is a `WARNING` and exit 1. `EPCHANGED` / `EPAMBIG` are reports. `--verify` has
+  `clinical_left_on_p`.
+- **A row's provider set** (final review 2): every site provider that the row's own site's `provider_mappings`
+  maps onto P and that belongs to the row's site person moves like `site_provider_uuid`, and the clinical counts and
+  verify cover all of them; another person's provider mapped onto P (not another CSV row's) refuses the row.
+  `provider_mappings` is required for every site. A `reuse_account_uuid` equal to any row's X is refused.
+- **Appointments** (user ruling 2026-12-30): case 2 also moves the appointments booked for P since the merge
+  (`patient_appointment`, `patient_appointment_provider`, `appointmentscheduling_appointment_request.provider_id`,
+  `appointmentscheduling_appointment_block.provider_id`).
+- **Change log and undo** (Task 14): see above; run ids are at most 40 characters, so `<run id>-undo-<time>` fits
+  the log's `run_id`. `ON UPDATE CURRENT_TIMESTAMP` columns are set to themselves by the fix, the undo and
+  lock / unlock.
+- **Trial check** (Task 15): `trial_check.py` on a trial copy (database name with the word `trial` or `test`) takes
+  before / after / undone snapshots into `fixcheck_*` tables (`snapshot estimate` first, read-only), and proves
+  after = before + exactly the log (`compare-log`) and undone = before except accounts the undo kept
+  (`compare-undo`). `db.discover_schema` ignores `fixcheck_` tables, so the fix never moves rows in them.

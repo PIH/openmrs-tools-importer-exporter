@@ -183,6 +183,76 @@ class CaseTwoGroupsTest(unittest.TestCase):
 
 
 
+class ProviderSetTest(unittest.TestCase):
+    """provider_set_problems: every site provider mapped onto a row's Central provider (the row's own site's
+    provider_mappings) is the row's (same person, from its _provider.json) or makes the row a problem."""
+    P = '44444444-0000-0000-0000-00000000000a'
+    S1 = '44444444-0000-0000-0000-000000000001'    # the row's site_provider_uuid
+    S2 = '44444444-0000-0000-0000-000000000002'    # a second provider mapped onto P
+    PERSON = '44444444-0000-0000-0000-000000000003'
+    OTHER = '44444444-0000-0000-0000-000000000004'
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__('shutil').rmtree(self.dir))
+        (self.dir / 'export' / 'mapped_to_existing').mkdir(parents=True)
+        self.maps = self.dir / 'provider_mappings.csv'
+        self.maps.write_text('%s a,%s\n%s b,%s\n%s c,%s\n' % (self.S1, self.P, self.S2, self.P.upper(), 'z' * 36,
+                                                              '55555555-0000-0000-0000-000000000000'))
+        import exports
+        exports.mapped_index.cache_clear()
+        site = inputs.Site('cange', Path('c.csv'), [self.dir / 'export'], datetime(2026, 10, 1, tzinfo=timezone.utc),
+                           'F', None, provider_mappings=self.maps)
+        hsn = inputs.Site('hsn', Path('h.csv'), [self.dir / 'export'], datetime(2026, 11, 1, tzinfo=timezone.utc),
+                          'F', None, provider_mappings=self.dir / 'missing.csv')
+        self.st = inputs.Settings({'cange': site, 'hsn': hsn}, None, 'admin', ['cange', 'hsn'])
+        self.row = Row('cange', 'rjeanty', '1', 'rjeanty-x', '', '', X, self.P, SITE_CANGE, self.PERSON, self.S1)
+
+    def provider_file(self, person):
+        import exports
+        (self.dir / 'export' / 'mapped_to_existing' / ('%s_provider.json' % self.S2)).write_text(
+            '{"uuid": "%s", "person": {"uuid": "%s"}}' % (self.S2, person))
+        exports.mapped_index.cache_clear()
+
+    def test_second_provider_of_the_same_person_joins_the_set(self):
+        self.provider_file(self.PERSON.upper())
+        self.assertEqual(checks.provider_set_problems([self.row], self.st), [])
+        self.assertEqual(self.row.other_providers, (self.S2,))
+        self.assertEqual(checks.row_providers(self.row), {self.S1, self.S2})
+
+    def test_provider_of_another_person_is_a_problem(self):
+        self.provider_file(self.OTHER)
+        self.assertEqual(checks.provider_set_problems([self.row], self.st),
+                         ['cange rjeanty: ' + checks.OTHER_PROVIDER_MAPPED])
+        self.assertEqual(self.row.other_providers, ())
+
+    def test_provider_without_export_file_is_a_problem(self):
+        self.assertEqual(checks.provider_set_problems([self.row], self.st),
+                         ['cange rjeanty: ' + checks.OTHER_PROVIDER_MAPPED])
+
+    def test_provider_of_another_csv_row_of_the_site_is_left_to_that_row(self):
+        self.provider_file(self.OTHER)
+        other = Row('cange', 'wdorvil', 'manual', '', '', '', X, self.P, '44444444-0000-0000-0000-000000000005',
+                    self.OTHER, self.S2)
+        self.assertEqual(checks.provider_set_problems([self.row, other], self.st), [])
+        self.assertEqual(self.row.other_providers, ())
+        self.assertIsNone(other.other_providers)   # manual rows are not planned
+
+    def test_missing_mapping_file_and_site_filter(self):
+        hsn = Row('hsn', 'rjeanty', '1', 'rjeanty-h', '', '', X, self.P, '44444444-0000-0000-0000-000000000006',
+                  self.PERSON, '44444444-0000-0000-0000-000000000007')
+        self.provider_file(self.PERSON)
+        self.assertEqual(checks.provider_set_problems([self.row, hsn], self.st), ['hsn: provider_mappings not found'])
+        self.assertEqual(checks.provider_set_problems([self.row, hsn], self.st, site='cange'), [])
+        self.st.sites['cange'].provider_mappings = None
+        self.assertEqual(checks.provider_set_problems([self.row], self.st, site='cange'),
+                         ['cange: provider_mappings not found'])
+
+    def test_row_providers_needs_the_lookup(self):
+        with self.assertRaises(ValueError):
+            checks.row_providers(self.row)
+
+
 class UsernameSimilarityTest(unittest.TestCase):
     def test_similar_usernames(self):
         from checks import SIMILAR_USERNAME, username_similarity

@@ -12,7 +12,9 @@ Checks per row (names used in the CSV):
   usernames            owner row: case 1 the account is new_username; case 2 the account has the original name
                        and X '<name>-central'
   force_password       a new case 1 account; X when case 2 reset it
-  export_entries_moved the row's export entries: moved / changed after the merge / still on X / not found
+  export_entries_moved the row's export entries (its site user's and its whole provider set: site_provider_uuid and
+                       the site person's other providers mapped onto P, checks.row_providers): moved / changed after
+                       the merge / still on X / not found
   nothing_left_on_x    no export entry still holds X or P with the export's date (encounter_provider: within the
                        merge window, see actions.date_match)
   clinical_left_on_p   no export entry of a clinical provider column (actions.CLINICAL_COLUMNS: encounter provider,
@@ -58,8 +60,9 @@ def export_sql(label: str, schema: Schema, entries: List[Entry], merge_at: str) 
     whatever its date, so a creator move apply missed is a failure, never 'changed after the merge'), a provider
     column by record. encounter_provider (provider_id and creator) matches date_created by the window, as apply:
     at or before merge_at (the row's site merge time, server-local) + actions.EP_WINDOW_DAYS. Moved: the column
-    holds the new account, or any provider of its person. An entry with a moved row counts as moved even if another
-    of its rows is still on X / P (unlike actions.clinical_left_sql, which counts any row still on P)."""
+    holds the new account, or any provider of its person. An entry with any row still on X / P counts as still, even
+    if another of its rows was moved (like actions.clinical_left_sql, which counts any row still on P); it counts as
+    moved only when none of its rows is still on X / P and one holds the new account or provider."""
     users, providers = set(schema.user_columns), set(schema.provider_columns)
     sql = ''
     skipped = 0

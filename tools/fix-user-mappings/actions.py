@@ -23,7 +23,7 @@ from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 from changelog import ChangeLog, table_sql as log_table_sql, LOG_TABLE
-from checks import TargetState
+from checks import TargetState, row_providers
 from db import Schema
 from exports import Entry, collect_entries, layout_columns, mapped_file
 from inputs import Group, Row, Settings, Site, load_mapping_file
@@ -271,8 +271,9 @@ def ep_late_sql(label: str, schema: Schema, p_id, merge_at: str) -> str:
     """SELECT 'EPLATE', label, COUNT(*): the label's encounter_provider entries with a row of the entry's role on
     p_id created after the window and none inside it on p_id or @new_provider (where the moves put the in-window
     row). Such references may be the site's but are left because their date falls after merge + EP_WINDOW_DAYS
-    (the import did not finish within the window, or merge_time is wrong), or are a later edit on ZL Central. Report only; run after
-    the moves, with clinical_left_sql. '' without encounter_provider.provider_id."""
+    (the import did not finish within the window, or merge_time is wrong), or are a later edit on ZL Central. Not an
+    error in the script; the CLI warns and exits 1, as for CLINLEFT. Run after the moves, with clinical_left_sql.
+    '' without encounter_provider.provider_id."""
     if ('encounter_provider', 'provider_id') not in set(schema.provider_columns):
         return ''
     frm, key = record_match('encounter_provider')
@@ -709,9 +710,11 @@ def _pick(entries: Iterable[Entry], users: Set[str], providers: Set[str]) -> Lis
 
 
 def _row_entries(entries_by_site: Dict[str, List[Entry]], row: Row) -> List[Entry]:
+    """The row's export entries: its site user's and those of every provider in its provider set
+    (checks.row_providers: site_provider_uuid and the site person's other providers mapped onto P)."""
     if row.site not in entries_by_site:
         raise ValueError('%s: no entries collected for this site' % row.site)
-    return _pick(entries_by_site[row.site], {row.site_user_uuid}, {row.site_provider_uuid})
+    return _pick(entries_by_site[row.site], {row.site_user_uuid}, row_providers(row))
 
 
 def _mapped_json(export_dirs: List[Path], uuid: str, suffix: str) -> Optional[dict]:
@@ -722,8 +725,8 @@ def _mapped_json(export_dirs: List[Path], uuid: str, suffix: str) -> Optional[di
 
 def entry_sources(selected: List[Tuple[Group, List[Row]]], settings: Settings,
                   states: Optional[Dict[str, TargetState]] = None) -> Dict[str, Tuple[Set[str], Set[str]]]:
-    """Per site, the site users and providers whose export entries the plans need: each selected row's own,
-    and for a selected case 2 owner row whose swap is not done (per `states`, if given) the later sites' users
+    """Per site, the site users and providers whose export entries the plans need: each selected row's own (its
+    site user and its provider set, checks.row_providers), and for a selected case 2 owner row whose swap is not done (per `states`, if given) the later sites' users
     and providers mapped onto X / P (its since-merge exclusion), also for sites not selected by --site."""
     out: Dict[str, Tuple[Set[str], Set[str]]] = {}
     cache: Dict[Path, List[Tuple[str, str]]] = {}
@@ -735,7 +738,7 @@ def entry_sources(selected: List[Tuple[Group, List[Row]]], settings: Settings,
 
     for g, rows in selected:
         for r in rows:
-            add(r.site, {r.site_user_uuid}, {r.site_provider_uuid})
+            add(r.site, {r.site_user_uuid}, row_providers(r))
         o = g.owner
         state = (states or {}).get(o.site_user_uuid)
         if any(r is o for r in rows) and o.case == '2' and not (state and state.swap_done):

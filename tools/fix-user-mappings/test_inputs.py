@@ -37,11 +37,11 @@ class SettingsTest(unittest.TestCase):
             p.write_text(
                 '[general]\nserver_timezone = America/New_York\n\n'
                 '[sspe]\ncsv = sspe.csv\nexports = a.json, b.json\n'
-                'merge_time = 2026-12-21T23:54Z\nfacility = F3\n\n'
+                'merge_time = 2026-12-21T23:54Z\nfacility = F3\nprovider_mappings = p.csv\n\n'
                 '[cange]\ncsv = cange.csv\nexports = c.json\n'
-                'merge_time = 2026-10-22T21:47Z\nfacility = F1\nretired_log = r.log\n\n'
+                'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\nretired_log = r.log\n\n'
                 '[hsn]\ncsv = hsn.csv\nexports = h.json\n'
-                'merge_time = 2026-12-10T02:18Z\nfacility = F2\n')
+                'merge_time = 2026-12-10T02:18Z\nfacility = F2\nprovider_mappings = p.csv\n')
             s = inputs.load_settings(p)
             self.assertEqual(list(s.sites), ['cange', 'hsn', 'sspe'])
             self.assertEqual(s.sites['hsn'].merge_time,
@@ -58,12 +58,12 @@ class SettingsTest(unittest.TestCase):
             p = Path(d) / 's.ini'
             p.write_text('[cange]\ncsv = c.csv\nexports = c.json\nmerge_time = 2026-10-22T21:47Z\nfacility = F1\n'
                          'user_mappings = maps/user_mappings.csv\nprovider_mappings = maps/p.csv\n\n'
-                         '[hsn]\ncsv = h.csv\nexports = h.json\nmerge_time = 2026-12-10T02:18Z\nfacility = F2\n')
+                         '[hsn]\ncsv = h.csv\nexports = h.json\nmerge_time = 2026-12-10T02:18Z\nfacility = F2\nprovider_mappings = p.csv\n')
             s = inputs.load_settings(p)
             self.assertEqual(s.sites['cange'].user_mappings, Path(d) / 'maps' / 'user_mappings.csv')
             self.assertIsNone(s.sites['hsn'].user_mappings)
             self.assertEqual(s.sites['cange'].provider_mappings, Path(d) / 'maps' / 'p.csv')
-            self.assertIsNone(s.sites['hsn'].provider_mappings)
+            self.assertEqual(s.sites['hsn'].provider_mappings, Path(d) / 'p.csv')
             m = Path(d) / 'm.csv'
             m.write_text('# comment\n\n%s rjeanty,%s\n%s,%s extra\nno comma\n' % (U[1], U[2].upper(), U[3], U[4]))
             self.assertEqual(inputs.load_mapping_file(m), [(U[1], U[2]), (U[3], U[4])])
@@ -72,14 +72,14 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
             p.write_text('[cange]\ncsv = c.csv\nexports = c.json\n'
-                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\n')
+                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\n')
             s = inputs.load_settings(p)
             self.assertEqual(s.server_timezone.key, 'America/New_York')
             self.assertEqual(s.acting_user, 'admin')
             self.assertEqual(s.merges, [])
 
     def test_merges(self):
-        site = '[%s]\ncsv = c.csv\nexports = c.json\nmerge_time = %s\nfacility = F1\n\n'
+        site = '[%s]\ncsv = c.csv\nexports = c.json\nmerge_time = %s\nfacility = F1\nprovider_mappings = p.csv\n\n'
         body = site % ('cange', '2026-10-22T21:47Z') + site % ('sspe', '2026-12-21T23:54Z')
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
@@ -95,7 +95,7 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
             p.write_text('[general]\nmerge = cange\n\n[cange]\ncsv = c.csv\nexports = c.json\n'
-                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\n')
+                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\n')
             with self.assertRaises(SystemExit) as cm:
                 inputs.load_settings(p)
             self.assertIn('[general] has unknown key(s): merge', str(cm.exception))
@@ -104,15 +104,24 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
             p.write_text('[general]\nserver_timezone = Mars/Olympus\n\n[cange]\ncsv = c.csv\nexports = c.json\n'
-                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\n')
+                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\n')
             with self.assertRaises(SystemExit):
                 inputs.load_settings(p)
+
+    def test_provider_mappings_required_for_every_site(self):
+        """Every site needs its provider_mappings: the fix finds each row's other site providers mapped onto P."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 's.ini'
+            p.write_text('[cange]\ncsv = c.csv\nexports = c.json\nmerge_time = 2026-10-22T21:47Z\nfacility = F1\n')
+            with self.assertRaises(SystemExit) as cm:
+                inputs.load_settings(p)
+            self.assertIn('section [cange] is missing provider_mappings', str(cm.exception))
 
     def test_unknown_key_is_an_error(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
             p.write_text('[cange]\ncsv = c.csv\nexports = c.json\nbogus = 1\n'
-                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\n')
+                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\n')
             with self.assertRaises(SystemExit):
                 inputs.load_settings(p)
 
@@ -186,6 +195,15 @@ class OfflineProblemsTest(unittest.TestCase):
 
     def test_reuse_satisfies_new_username(self):
         self.assertEqual(self.problems([valid(new_username='', reuse=U[5])]), [])
+
+    def test_reuse_of_a_central_account_of_any_row_is_refused(self):
+        """reuse_account_uuid equal to a row's central_user_uuid (its own, or another row's, manual rows too) would
+        retire and wipe the account meant for the site person: refused before any change."""
+        self.one([valid(new_username='', reuse=U[0])], 'reuse_account_uuid is a ZL Central account of a CSV row')
+        other = row(site='hsn', username='wdorvil', case='manual', new_username='', central=U[6])
+        p = self.problems([valid(new_username='', reuse=U[6]), other])
+        self.assertEqual(p, ['cange rjeanty: reuse_account_uuid is a ZL Central account of a CSV row (X); '
+                             'check the uuid'])
 
     def test_case_1_and_case_2_groups_on_one_account(self):
         # unlinked: a case 2 group and case 1 groups may share the ZL Central account (checks refuse two case 2)

@@ -429,7 +429,9 @@ class PlanTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.site = fake_site.build(Path(self.tmp.name))
 
-    def load(self, add_hsn=False, add_sspe=False, csv=None):
+    def load(self, add_hsn=False, add_sspe=False, csv=None, second_provider=False):
+        if second_provider:
+            fake_site.add_second_provider(self.site)
         if add_hsn:
             fake_site.add_hsn(self.site)
         if add_sspe:
@@ -438,6 +440,7 @@ class PlanTest(unittest.TestCase):
             self.site.csv_path.write_text(self.site.csv_path.read_text().replace(*csv))
         self.st = inputs.load_settings(self.site.settings_path)
         rows = [r for s in self.st.sites.values() for r in inputs.load_rows(s)]
+        self.assertEqual(checks.provider_set_problems(rows, self.st), [])
         self.groups = inputs.build_groups(rows, self.st)
         sources = actions.entry_sources(inputs.select_site(self.groups, None), self.st)
         self.entries = actions.collect_by_site(self.st, sources)
@@ -447,6 +450,27 @@ class PlanTest(unittest.TestCase):
         s = checks.TargetState(**dict(STATE, **state))
         self.ids = iter([7, 8])
         return actions.plan_group(group, s, self.st, schema(), self.entries, self.ids, rows=rows)
+
+    def test_second_provider_of_the_site_person_moves_too(self):
+        """A second provider of the site person mapped onto P (not in the CSV): its export entries (encounter
+        provider, orderer) are loaded under the row's group, so they move, and CLINLEFT / EPLATE cover them."""
+        S = fake_site.FakeSite
+        g = self.load(second_provider=True, csv=('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        self.assertEqual(g.owner.other_providers, (S.second_provider_uuid,))
+        plan = self.plan(g)
+        values = {(e.table, e.column, e.site_value) for _, e in plan.entries}
+        self.assertIn(('encounter_provider', 'provider_id', S.second_provider_uuid), values)
+        self.assertIn(('orders', 'orderer', S.second_provider_uuid), values)
+        self.assertIn(('orders', 'orderer', S.site_provider_uuid), values)
+        self.assertEqual({grp for grp, _ in plan.entries}, {plan.key})
+
+    def test_rows_need_their_provider_set(self):
+        g = self.load()
+        g.owner.other_providers = None
+        with self.assertRaises(ValueError):
+            self.plan(g)
+        with self.assertRaises(ValueError):
+            actions.entry_sources([(g, g.rows)], self.st)
 
     def test_case2_order_and_passwords(self):
         g = self.load(add_hsn=True, add_sspe=True)

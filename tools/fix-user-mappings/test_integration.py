@@ -158,7 +158,7 @@ class ChecksTest(IntegrationBase):
         fake_site.add_hsn(self.site)
         self.assertEqual(self.problems(), [])
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('provider_mappings = hsn_provider_mappings.csv\n', ''))
+        ini.write_text(ini.read_text().replace('user_mappings = hsn_user_mappings.csv\n', ''))
         self.assertEqual(self.problems(), ['cange rjeanty: case 2 needs user_mappings, provider_mappings and '
                                            'exports for later site hsn'])
 
@@ -366,7 +366,7 @@ class Case1Test(CaseBase):
         person = self.db.run("select p.uuid, p.gender, n.uuid, n.given_name, a.uuid, a.value from person p "
                              "join person_name n on n.person_id = p.person_id "
                              "join person_attribute a on a.person_id = p.person_id where p.person_id = %s;" % u[4])
-        self.assertEqual(person, [[self.site.site_person_uuid, 'F', self.site.site_name_uuid, 'Rosemie',
+        self.assertEqual(person, [[self.site.site_person_uuid, 'F', self.site.site_name_uuid, 'Rosa',
                                    self.site.site_phone_uuid, '37123456']])
         prov = self.db.run("select provider_id, person_id, identifier, provider_role_id from provider "
                            "where uuid = '%s';" % self.site.site_provider_uuid)[0]
@@ -721,6 +721,7 @@ class TransactionTest(IntegrationBase):
     def load(self):
         st = inputs.load_settings(self.site.settings_path)
         rows = [r for s in st.sites.values() for r in inputs.load_rows(s)]
+        self.assertEqual(checks.provider_set_problems(rows, st), [])
         return st, inputs.build_groups(rows, st)
 
     def fix(self, site=None, apply=True, fault=None):
@@ -991,7 +992,7 @@ class CliBase(IntegrationBase):
             return list(csv.DictReader(f))
 
     def assertNoSecrets(self, *extra):
-        for word in ('rjeanty', 'Rosaline', 'wdorvil', 'Wilner') + extra:
+        for word in ('rjeanty', 'Rosaline', 'Jeanty', 'wdorvil', 'Wilner') + extra:
             self.assertNotIn(word, self.stdout)
 
     def as_case1_with_hsn(self):
@@ -1091,7 +1092,7 @@ class CliTest(CliBase):
         self.assertIn('encounter providers: 1 voided on ZL Central since the merge (moved with their history), '
                       '0 encounter(s) with more than one matching provider row', self.stdout)
         self.assertEqual(summary['encounter_providers_after_window'], '0')   # ep-1 was in the window
-        self.assertNotIn('NOTE:', self.stdout)
+        self.assertNotIn('WARNING', self.stdout)
         self.assertNoSecrets()
         # EPAMBIG: two non-voided imported rows of the same role on P (the report SQL alone)
         self.db.run("update encounter_provider set provider_id = 1, voided = 0 where uuid = '%s';"
@@ -1106,18 +1107,21 @@ class CliTest(CliBase):
         self.assertEqual(db.tagged(out, 'EPAMBIG'), [['k', '1']])
         self.assertEqual(db.tagged(out, 'EPCHANGED'), [['k', '0']])
 
-    def test_cli_encounter_provider_after_window_note(self):
+    def test_cli_encounter_provider_after_window_warning(self):
         """Case 1 dry run: the imported encounter provider's row was created 3 days after the merge (outside the
-        window): it is left on P, EPLATE goes to the summary and a NOTE to the screen; the exit code stays 0."""
+        window): it is left on P, EPLATE goes to the summary and a WARNING to the screen (after the clinical one),
+        and the run exits 1 like CLINLEFT."""
         csv = self.site.csv_path
         csv.write_text(csv.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
         self.db.run("update encounter_provider set date_created = '2026-10-25 18:00:00' where uuid = '%s';"
                     % fake_site.uid('ep-1'))
-        self.assertEqual(self.run_cli(), 0, self.stdout)
+        self.assertEqual(self.run_cli(), 1, self.stdout)
         self.assertEqual(self.read_csv(self.files('fix-summary-')[0])[0]['encounter_providers_after_window'], '1')
-        self.assertIn('NOTE: 1 encounter provider(s) from the site exports are on the wrong provider but were created '
-                      'after the merge window; check merge_time for cange and whether its import finished within '
-                      '2 days of it (see README)', self.stdout)
+        self.assertIn('WARNING: 1 encounter provider(s) from the site exports are still on the wrong provider because '
+                      'their row was created after the merge window; check merge_time for cange and whether its '
+                      'import finished within 2 days of it (see README)', self.stdout)
+        self.assertNotIn('NOTE:', self.stdout)
+        self.assertIn('dry run: 1 group(s) rolled back', self.stdout)
         self.assertNoSecrets()
 
     def test_cli_case2_file(self):
@@ -1155,6 +1159,21 @@ class CliTest(CliBase):
         self.assertIn('cange rjeanty: new_username is empty', problems[0].read_text())
         self.assertEqual(self.files('fix-plan-'), [])
         self.assertNoSecrets()
+
+    def test_cli_other_persons_provider_mapped_onto_p_stops_the_row(self):
+        """Another person's site provider mapped onto P (not a CSV row of the site): the row is a problem, and
+        nothing runs (dry run and --apply)."""
+        fake_site.add_other_person_provider(self.site)
+        tables = [t for (t,) in self.db.run('show tables;')]
+        before = self.db.run('checksum table %s;' % ', '.join(tables))
+        for kw in ({}, dict(apply=True, confirm=self.database, include_case2=True)):
+            self.assertEqual(self.run_cli(**kw), 1, self.stdout)
+            self.assertEqual(self.db.run('checksum table %s;' % ', '.join(tables)), before)
+            problems = self.files('fix-problems-')
+            self.assertEqual([f.read_text() for f in problems], ['cange rjeanty: %s\n' % checks.OTHER_PROVIDER_MAPPED])
+            self.assertEqual(self.files('fix-plan-'), [])
+            self.assertNoSecrets()
+            problems[0].unlink()
 
     def test_cli_non_row_problem_written_as_is(self):
         ini = self.site.settings_path
@@ -1390,6 +1409,30 @@ class VerifyTest(CliBase):
         self.assertIn('reset', checks_[('cange', 'retired_and_wiped')][1])
         self.assertIn('passed', self.stdout)
 
+    def test_second_provider_of_the_site_person_moves_and_verifies(self):
+        """The site person had two providers, both mapped onto P (only one in the CSV). Case 2 apply: the second
+        provider's encounter provider and order (dated before the merge, so the since-merge moves would miss them)
+        move to the new provider with the first one's; CLINLEFT is 0 and every verify check passes. Put back on P,
+        verify's clinical_left_on_p sees the second provider's order."""
+        S = fake_site.FakeSite
+        self.db.run(fake_site.add_second_provider(self.site))
+        self.apply()
+        new_prov = self.db.run("select provider_id from provider where uuid = '%s';" % S.site_provider_uuid)[0][0]
+        self.assertEqual(self.db.run("select provider_id from encounter_provider where uuid in ('%s', '%s');"
+                                     % (S.second_ep_uuid, fake_site.uid('ep-1'))), [[new_prov], [new_prov]])
+        self.assertEqual(self.db.run("select orderer from orders where uuid in ('%s', '%s');"
+                                     % (S.second_order_uuid, S.order_uuid)), [[new_prov], [new_prov]])
+        summary = self.read_csv(self.files('fix-summary-')[0])[0]
+        self.assertEqual([summary[c] for c in ('clinical_left_encounter_provider', 'clinical_left_orderer',
+                                               'clinical_left_dispenser', 'encounter_providers_after_window')],
+                         ['0', '0', '0', '0'])
+        checks_ = self.verify_rows()
+        self.assertEqual({k: v for k, v in checks_.items() if v[0] != 'yes'}, {})
+        self.db.run("update orders set orderer = 1 where uuid = '%s';" % S.second_order_uuid)
+        checks_ = self.verify_rows(code=1)
+        self.assertEqual(checks_[('cange', 'clinical_left_on_p')],
+                         ('no', 'encounter_provider=0 orders=1 medication_dispense=0'))
+
     def test_verify_later_site_encounter_provider_shifted(self):
         """verify's since_merge_moved uses the same exclusion: a later site's encounter provider whose date the
         import shifted stays on P and is not counted as left on P."""
@@ -1608,7 +1651,9 @@ class VerifyTest(CliBase):
         command = ' '.join(shlex.quote(w) for w in words[:-1] + ['--init-command=SET autocommit=0', words[-1]])
         self.assertEqual(db.Mysql(command).run('select @@autocommit;'), [['0']])
         st = inputs.load_settings(self.site.settings_path)
-        groups = inputs.build_groups([r for s_ in st.sites.values() for r in inputs.load_rows(s_)], st)
+        all_rows = [r for s_ in st.sites.values() for r in inputs.load_rows(s_)]
+        self.assertEqual(checks.provider_set_problems(all_rows, st), [])
+        groups = inputs.build_groups(all_rows, st)
         selected = inputs.select_site(groups, None)
         entries = actions.collect_by_site(st, actions.entry_sources(selected, st))
         real = verify_mod._group_sql
@@ -1640,7 +1685,7 @@ class VerifyTest(CliBase):
     def test_verify_later_site_settings_problem(self):
         self.db.run(fake_site.add_hsn(self.site))
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('provider_mappings = hsn_provider_mappings.csv\n', ''))
+        ini.write_text(ini.read_text().replace('user_mappings = hsn_user_mappings.csv\n', ''))
         self.assertEqual(self.run_cli('--verify'), 1, self.stdout)
         self.assertIn('case 2 needs user_mappings, provider_mappings and exports for later site hsn',
                       self.files('fix-problems-')[0].read_text())
@@ -1886,12 +1931,19 @@ class ChangeLogTest(CliBase):
         self.assertNotIn('retired', {r.col for r in rows if r.tbl == 'users'})   # X not reactivated: not retired
 
     def test_case2_with_swap_log_matches_and_undo_restores(self):
-        self.db.run(fake_site.add_sspe(self.site)
+        """Also an appointment booked since the merge and an encounter provider whose date the import shifted:
+        both move, are logged, replay exactly and are undone."""
+        self.db.run(fake_site.add_sspe(self.site) + fake_site.since_merge_extras_sql()
                     + "insert into user_property values (3, 'loginAttempts', '4');")
         rows = self.check_run(include_case2=True,
                               actions_expected=[('update', 'users'), ('delete', 'user_property'),
                                                 ('insert', 'user_role'), ('insert', 'user_property'),
-                                                ('update', 'encounter')])
+                                                ('update', 'encounter'), ('update', 'patient_appointment'),
+                                                ('update', 'patient_appointment_provider')])
+        logged = {(r.tbl, r.col, (r.row_uuid or b'').decode()) for r in rows}
+        self.assertIn(('patient_appointment', 'provider_id', fake_site.uid('appt-since-merge')), logged)
+        self.assertIn(('patient_appointment_provider', 'provider_id', fake_site.uid('appt-prov-since-merge')), logged)
+        self.assertIn(('encounter_provider', 'provider_id', fake_site.uid('ep-1')), logged)
         self.assertTrue({'username', 'password', 'salt', 'secret_answer'} <= {r.col for r in rows if r.tbl == 'users'})
         self.assertIn('since-merge', self.files('fix-changes-')[0].read_text(encoding='utf-8-sig'))
 
@@ -2096,8 +2148,17 @@ class TrialCheckTest(CliBase):
         """before, apply, after, compare-log (0); a moved row tampered with: 1 unexplained difference (1); put
         back; undo with COMMIT, undone, compare-undo (0)."""
         S = fake_site.FakeSite
+        import re
+        # estimate: read-only counts of what `before` copies (no fixcheck_ table), the same total as `before`
+        self.assertEqual(self.tc('snapshot', 'estimate', run=False), 0, self.tc_out)
+        self.assertEqual(self.fixcheck_tables(), [])
+        self.assertNoValues()
+        estimated = int(re.search(r'^TOTAL\t(\d+)\t', self.tc_out, re.M).group(1))
+        self.assertGreater(estimated, 10)
+        self.assertIn('nothing was written', self.tc_out)
         self.assertEqual(self.tc('snapshot', 'before'), 0, self.tc_out)
         self.assertIn('snapshot before:', self.tc_out)
+        self.assertEqual(int(re.search(r'table\(s\), (\d+) row\(s\)', self.tc_out).group(1)), estimated)
         self.apply(include_case2)
         self.assertEqual(self.tc('snapshot', 'after'), 0, self.tc_out)
         self.assertEqual(self.tc('compare-log'), 0, self.tc_out)
@@ -2144,7 +2205,9 @@ class TrialCheckTest(CliBase):
         self.drop_all()
 
     def test_case2_with_swap(self):
-        self.db.run(fake_site.add_sspe(self.site) + "insert into user_property values (3, 'loginAttempts', '4');")
+        """With an appointment booked since the merge and an encounter provider whose date the import shifted."""
+        self.db.run(fake_site.add_sspe(self.site) + fake_site.since_merge_extras_sql()
+                    + "insert into user_property values (3, 'loginAttempts', '4');")
         self.cycle(include_case2=True)
         self.drop_all()
 

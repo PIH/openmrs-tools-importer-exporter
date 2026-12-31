@@ -39,7 +39,9 @@ Other columns:
   `check_user_mappings.py` still reports such rows (it reads the merge's mapping file); `--verify` is the check.
   Sanity check: the reused account's username must look like the row's `username` (letters and digits, letter
   case ignored: one contains the other, or a similarity of at least 0.6, e.g. `rjeanty` and `rojeanty`);
-  otherwise the checks stop with a problem, which usually means the wrong uuid was pasted.
+  otherwise the checks stop with a problem, which usually means the wrong uuid was pasted. A
+  `reuse_account_uuid` that is the `central_user_uuid` (X) of any row is refused before anything runs: the fix may
+  retire and wipe X, which would take the login away from the account meant for the site person.
 - `same_person_as`: the site (lowercase, e.g. `hsn`) where the same person has a row for the same ZL Central
   account. The rows form one group: the earliest merge's run creates (or reuses) the account and the later site's
   run moves its own records to it. Linked rows must have the same `case`, `same_person_as` must name another site,
@@ -53,18 +55,33 @@ Other columns:
 Records move only where the site's export files say so. Nothing moves by name, and nothing moves by date except
 what a case 2 account did after the merge.
 
+**A row's provider set.** Step 08 mapped every provider of a site person onto P, so a site person with two provider
+records had both imported onto P, and only one of them is the row's `site_provider_uuid`. For each row the tool
+reads its own site's `provider_mappings` and finds every site provider mapped onto the row's
+`central_provider_uuid`:
+
+- one whose `mapped_to_existing/<uuid>_provider.json` names the row's `site_person_uuid` joins the row's provider
+  set: its encounter providers, orders and dispenses move to the new provider exactly like `site_provider_uuid`'s,
+  are logged, and are counted by `CLINLEFT`, `EPLATE`, `EPAMBIG` and `--verify`;
+- one that is the `site_provider_uuid` of another CSV row of the same site (any case, `manual` too) is left to that
+  row;
+- any other (another person, or no `_provider.json`) stops the run with the problem "another site provider is
+  mapped onto the same Central provider; mark manual or fix the mapping".
+
 The clinical references matter most: the provider on an encounter, the orderer on an order, the dispenser on a
 dispense. After each row's moves the run counts the export's clinical references still on the wrong provider
-(`CLINLEFT`; encounter providers inside the window only). They should be 0: any other number goes into the summary
+(`CLINLEFT`; encounter providers inside the window only), for every provider of the row's provider set (above), so 0
+means none is left on P from any site provider mapped onto it. They should be 0: any other number goes into the summary
 file (`clinical_left_*` columns), the screen shows a `WARNING` with the count, and the run exits 1 (the other groups
 still run). It also counts, before the moves, imported encounter providers voided on ZL Central since the merge
 (`EPCHANGED`, moved with their history) and encounters with more than one matching provider row of the role inside
 the window (`EPAMBIG`, all moved; should be about 0): summary columns `encounter_providers_voided_since_merge` and
 `encounters_with_several_provider_rows`, and one screen line. Neither is an error. After the moves it counts the
 export's encounter providers left on P because their only row on P was created after the window (`EPLATE`,
-summary column `encounter_providers_after_window`, and a `NOTE` naming the sites when above 0; the exit code is
-unchanged). These may be the site's: above 0 means that site's import did not finish within 2 days of its
-`merge_time`, or `merge_time` is wrong (below); otherwise ZL Central added them later.
+summary column `encounter_providers_after_window`). Above 0 is treated like `CLINLEFT`: a `WARNING` naming the sites
+(printed after the `CLINLEFT` one) and exit 1. These are almost always the site's: that site's import did not finish
+within 2 days of its `merge_time`, or `merge_time` is wrong (below); only rarely did ZL Central add them later (a
+change on ZL Central leaves the voided imported row inside the window, which moves).
 
 CLINLEFT = 0 means the moves did what they were told, not that attribution is right: the real coverage check is
 `--verify` (`export_entries_moved` with its `not_found` / `changed_after_merge` counts) together with `EPLATE`.
@@ -117,12 +134,13 @@ provider_mappings = <archive>/sspe/mappings/provider_mappings.csv
   `YYYY-MM-DDTHH:MMZ`; the time the merge imported the users, also the "since the merge" boundary for case 2.
   Encounter providers match only when created no later than `merge_time` + 2 days, so the site's whole import must
   finish within that window; the real merges each took under 8 hours, so it covers them), `facility` (the site's facility location uuid; the new account gets it as its allowed visit
-  location). Optional: `retired_log`, `user_mappings`, `provider_mappings`. An unknown key stops the run.
+  location), `provider_mappings` (below). Optional: `retired_log`, `user_mappings`. An unknown key stops the run.
 - `retired_log`: the merge's `logs/mapped-users-retired-on-target-<Site>.csv` (needs a `target_uuid` column). It
   says which accounts the merge reactivated. Cange has none (it ran before HAI-1321).
-- `user_mappings` and `provider_mappings`: step 08's files with the `*.manual.csv` lines merged in. They are needed
-  for **every site merged after a case 2 row's site**, as are that site's `exports`: case 2 must not move the
-  records a later site imported under X / P.
+- `user_mappings` and `provider_mappings`: step 08's files with the `*.manual.csv` lines merged in.
+  `provider_mappings` is required for every site: it gives each row's provider set (above); a file that is missing
+  is the problem `<site>: provider_mappings not found`. Both are needed for **every site merged after a case 2 row's
+  site**, as are that site's `exports`: case 2 must not move the records a later site imported under X / P.
 - `[general] merges` must list every site section, in merge order. `[general]` knows only `server_timezone`,
   `acting_user` and `merges`; an unknown key stops the run.
 - A value with a backslash (in a CSV, an export or the settings) stops the run before anything changes
@@ -279,11 +297,13 @@ A case 2 swap changes who owns an account that people use today, so it is slow t
 ## Limits
 
 - Two site providers that were both mapped onto P, on the same encounter and role, cannot be told apart on ZL
-  Central: both rows move to the row's new provider (very rare; such encounters are counted in `EPAMBIG`).
+  Central: both rows move to the row's new provider (very rare; such encounters are counted in `EPAMBIG`). The
+  providers of a row's provider set all move to the one new provider (`site_provider_uuid`).
 - A replacement encounter provider that ZL Central added within 2 days of the merge falls inside the window and
   moves with the imported row.
-- verify counts an export entry as still on P only when no row of it was moved, while CLINLEFT counts any row
-  inside the window still on P; after an apply the two agree, because the move takes every such row.
+- verify, like CLINLEFT, counts an export entry as still on X / P when any row of it inside the window still holds
+  X / P, even if another of its rows was moved; it counts it as moved only when none is left and one holds the new
+  account or provider.
 
 ## Change log and undo
 
@@ -319,6 +339,25 @@ A dry run writes the same rows into a temporary table, so it leaves nothing behi
   values (the undo needs them).
 - `fix-undo-<time>.sql`: the undo script (holds password hashes: do not share).
 
+**Who can read the log table, and for how long.** `fix_user_mappings_log` holds, as old or new values, the password
+hashes and salts the case 2 swap copied, the secret questions and answers, and the wiped `authentication.*`
+properties (TOTP secrets), besides usernames and patient record uuids. Anyone who can `SELECT` from the ZL Central
+database can read it: in practice the database admins and the OpenMRS application's database account (which usually
+has every privilege on the database). Keep it that way: give no reporting or read-only account (for example PETL or
+an analyst) access to this table. Once the undo window has passed (the fix is accepted and no undo will be run),
+remove the secrets, which also makes those rows impossible to undo:
+
+```sql
+UPDATE fix_user_mappings_log SET old_value = NULL, new_value = NULL
+ WHERE (tbl = 'users' AND col IN ('password', 'salt', 'secret_question', 'secret_answer'))
+    OR (tbl = 'user_property' AND pk2_val LIKE 'authentication.%');
+```
+
+or drop the table (`DROP TABLE fix_user_mappings_log;`) once nobody needs the record of what changed. Copies stay
+elsewhere: the binary log (if enabled, until it is purged), every backup taken since the apply, and any replica or
+change-data-capture consumer of the database. Let those expire under their normal retention, or purge them, and do
+not restore such a backup anywhere it would be read by people who should not see the values.
+
 `--write-undo <run id>` writes both again for any earlier run, from the table (read-only, like `--verify`;
 `--confirm-db` is checked if given): `fix-log-of-<run id>-<time>.csv` and `fix-undo-of-<run id>-<time>.sql`.
 After an apply that failed or was interrupted, the screen says to run it again later: groups may still commit
@@ -347,6 +386,11 @@ The undo records its own changes in `fix_user_mappings_log` in the same transact
 changed. Undo runs from newest to oldest: undo a later run (or a later site) before an earlier one. Restart OpenMRS
 afterwards.
 
+**Undo after an unlock.** When X was locked (`--lock-users`) during the apply, the run logged X's lock reason as
+the old `retire_reason`, so the undo puts X back retired with the lock reason. If `--unlock-users` ran before the
+undo, X is then still retired: run `--unlock-users` again after the undo (it un-retires only the users with the lock
+reason).
+
 Not logged: `--lock-users` / `--unlock-users` (their own reversible pair: the lock reason marks exactly the users
 they retired), the session temporary table `fix_entry`, and the log table itself.
 
@@ -364,6 +408,7 @@ and that the undo gives back exactly the before state. It refuses (exit 2) unles
 tables, named `fixcheck_*`, in that database (`drop` removes them); the fix itself ignores them.
 
 ```
+./trial_check.py snapshot estimate settings.ini --mysql "..." --confirm-db zl_fix_trial   # read-only: rows, size
 ./trial_check.py snapshot before settings.ini --mysql "..." --confirm-db zl_fix_trial
 ./fix_user_mappings.py --settings settings.ini --mysql "..." --apply --confirm-db zl_fix_trial ...   # note "run id:"
 ./trial_check.py snapshot after  settings.ini --mysql "..." --confirm-db zl_fix_trial --run <run id>
@@ -376,6 +421,17 @@ tables, named `fixcheck_*`, in that database (`drop` removes them); the fix itse
 
 (`--settings settings.ini` works too.) One apply between `before` and `after`: a second run needs a new `before`
 (`drop`, then start again; `snapshot before` never overwrites one).
+
+**Locking on the trial copy.** `--lock-users` / `--unlock-users` change `users.retired*` without logging, so they
+must not run between `snapshot before` and `compare-undo`: compare-log would report their changes as unexplained,
+and a locked X's lock reason as `log: old value does not match`. Either do not lock on the trial copy at all
+(simplest; the trial then checks the log and undo without the lock), or, to rehearse production exactly, lock
+**before** `snapshot before` and unlock only **after** `compare-undo`. After the undo, a locked X is back to its lock
+reason (see "Undo after an unlock" above), so the unlock afterwards covers it.
+
+Before `snapshot before`, run `snapshot estimate`: read-only, it counts per table the rows the before snapshot would
+copy and prints a rough size (from `information_schema` sizes per row, data and indexes), per snapshot and for all
+three. Table names and numbers only; it writes nothing. Use it to know the time and disk the copy needs.
 
 What each step does and proves:
 
@@ -426,14 +482,14 @@ is in the name (`fix-plan-cange-<time>.csv`).
 | `fix-problems-<time>.txt` | What stopped the run, as `<site> <username>: <reason>` (names, no passwords) | staff names: keep local |
 | `fix-plan-<time>.csv` | Per account and table: columns `site, username, case, group, table, column, source, rows` (counts, no uuids) | staff names: keep local |
 | `fix-changes-<time>.csv` | The same, for what an `--apply` committed | staff names: keep local |
-| `fix-summary-<time>.csv` | Per row: records moved per kind (patients, visits, encounters, obs, ...), from the export and since the merge; encounter providers voided since the merge and encounters with several provider rows; clinical references left on the wrong provider (`clinical_left_*`, should be 0); `log_rows`, the change log rows of the row (the account's own changes are on the owner's row) | staff names: keep local |
+| `fix-summary-<time>.csv` | Per row: records moved per kind (patients, visits, encounters, obs, ...), from the export and since the merge; encounter providers voided since the merge and encounters with several provider rows; encounter providers left on P after the window (`encounter_providers_after_window`, should be 0); clinical references left on the wrong provider (`clinical_left_*`, should be 0); `log_rows`, the change log rows of the row (the account's own changes are on the owner's row) | staff names: keep local |
 | `fix-case2-<time>.csv` | Case 2 details (above) | staff names: keep local |
 | `fix-plan-<time>.sql` | The exact SQL, **with password hashes and salts** | **do not share** |
 | `fix-plan-<time>-entries.tsv` | The export entries the SQL loads (uuids and dates from patient exports) | **do not share** |
 | `new-passwords-<time>.csv` | `username, temporary_password, status`, **plain-text passwords** | **do not share** |
 | `fix-verify-<time>.csv` | `site, username, check, ok, detail` (counts and states) | staff names: keep local |
 | `fix-error-<time>.txt` | A Python traceback after an unexpected error | keep local |
-| `fix-log-<time>.csv` | After an `--apply`: the run's change log (above), secrets shown as `(secret)`; usernames, uuids and ids of the changed rows | staff names: keep local |
+| `fix-log-<time>.csv` | After an `--apply`: the run's change log (above), secrets shown as `(secret)`; usernames, uuids and ids of the changed rows (encounters, obs, orders, patients) | **do not share** (patient record uuids, usernames) |
 | `fix-undo-<time>.sql` | After an `--apply`: the undo script, **with password hashes and salts** | **do not share** |
 | `trial-check-<kind>-<time>.csv` | `trial_check.py` only: table, key and column of each problem or kept row (no values) | keep local |
 
@@ -451,7 +507,7 @@ person by a private channel and delete the file afterwards.
 | Code | Meaning |
 | --- | --- |
 | 0 | Done (dry run, apply, verify with every check passed, lock, unlock) |
-| 1 | Problems found, nothing changed (see the problems file), or clinical references left on the wrong provider after a dry run or apply (`WARNING` on screen, `clinical_left_*` in the summary; every group still ran, and an apply committed them). The two look the same to a script: a problems file with no summary file means nothing changed, a summary file with the `WARNING` means the run finished. Also used when a `--verify` check failed, and for a lock problem (bad name, unknown acting user, users left unlocked) |
+| 1 | Problems found, nothing changed (see the problems file), or clinical references left on the wrong provider after a dry run or apply (`WARNING` on screen; `clinical_left_*` or `encounter_providers_after_window` in the summary; every group still ran, and an apply committed them). The two look the same to a script: a problems file with no summary file means nothing changed, a summary file with the `WARNING` means the run finished. Also used when a `--verify` check failed, and for a lock problem (bad name, unknown acting user, users left unlocked) |
 | 2 | Bad command line, or `--confirm-db` is not the connected database |
 | 3 | The mysql command failed part way or the run was interrupted after the passwords file existed: groups that finished are committed (see the problems file and the passwords file's `status`) |
 | 4 | Database or unexpected error, or an output file exists already (`fix-error-<time>.txt` has the details) |
