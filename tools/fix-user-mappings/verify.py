@@ -13,7 +13,10 @@ Checks per row (names used in the CSV):
                        and X '<name>-central'
   force_password       a new case 1 account; X when case 2 reset it
   export_entries_moved the row's export entries: moved / changed after the merge / still on X / not found
-  nothing_left_on_x    no export entry still holds X or P with the export's date
+  nothing_left_on_x    no export entry still holds X or P with the export's date (encounter_provider: within the
+                       merge window, see actions.date_match)
+  clinical_left_on_p   no export entry of a clinical provider column (actions.CLINICAL_COLUMNS: encounter provider,
+                       orderer, dispenser) still holds P; detail: counts per table
   since_merge_moved    case 2 owner: nothing X / P did between the merge and the swap is still on X / P
   retired_and_wiped    where the apply rules require it (see _retired_check)
 
@@ -25,7 +28,7 @@ from typing import Dict, List, Optional, Tuple
 
 import actions
 import checks
-from actions import _s, TOLERANCE_S
+from actions import _s
 from db import Mysql, Schema
 from exports import Entry
 from inputs import Group, Row, Settings
@@ -45,22 +48,7 @@ class Check:
     detail: str
 
 
-def _match(table: str) -> Tuple[str, str]:
-    """(FROM, WHERE) finding the target rows (alias t) of a fix_entry row (alias e): the record keys of
-    actions._join (uuid; person uuid for patient and person_address, with the address's date_created; encounter
-    uuid and role for encounter_provider)."""
-    if table == 'patient':
-        return 'person k JOIN patient t ON t.patient_id = k.person_id', 'k.uuid = e.k1'
-    if table == 'person_address':
-        return ('person k JOIN person_address t ON t.person_id = k.person_id',
-                'k.uuid = e.k1 AND ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.k2)) <= %d' % TOLERANCE_S)
-    if table == 'encounter_provider':
-        return ('encounter k JOIN encounter_provider t ON t.encounter_id = k.encounter_id '
-                'JOIN encounter_role r ON r.encounter_role_id = t.encounter_role_id', 'k.uuid = e.k1 AND r.uuid = e.k3')
-    return '%s t' % table, 't.uuid = e.k1'
-
-
-def export_sql(label: str, schema: Schema, entries: List[Entry]) -> str:
+def export_sql(label: str, schema: Schema, entries: List[Entry], merge_at: str) -> str:
     """Per (table, column) of the entries: SELECT 'EXP', label, table, column, entries, moved, still on X,
     changed after the merge (found, neither), and SELECT 'EXPSKIP', label, entries for pairs apply does not move.
 
@@ -68,23 +56,23 @@ def export_sql(label: str, schema: Schema, entries: List[Entry]) -> str:
     Still on X / P matches as export_moves_sql moves: a user column by record and, where actions.match_date says so,
     its paired date equal to the entry's (within a second; creator on a uuid-keyed table or patient is still on X
     whatever its date, so a creator move apply missed is a failure, never 'changed after the merge'), a provider
-    column by record (encounter_provider also by date_created). Moved: the column holds the
-    new account, or any provider of its person."""
+    column by record. encounter_provider (provider_id and creator) matches date_created by the window, as apply:
+    at or before merge_at (the row's site merge time, server-local) + actions.EP_WINDOW_DAYS. Moved: the column
+    holds the new account, or any provider of its person."""
     users, providers = set(schema.user_columns), set(schema.provider_columns)
     sql = ''
     skipped = 0
     for table, column in dict.fromkeys((e.table, e.column) for e in entries):
         on = 'e.grp = %s AND e.tbl = %s AND e.col = %s' % (_s(label), _s(table), _s(column))
-        frm, key = _match(table)
+        frm, key = actions.record_match(table)
         if (table, column) in providers:
             if table == 'encounter_provider':
-                key += ' AND ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.dt)) <= %d' % TOLERANCE_S
+                key += actions.date_match(table, 'date_created', merge_at)
             old, new, still_date = '@v_p', 'IN (SELECT provider_id FROM provider WHERE person_id = @v_person)', ''
         elif (table, column) in users and (table, column) in schema.date_pairs:
             old, new, still_date = '@v_x', '= @v_user', ''
             if actions.match_date(table, column):
-                still_date = ' AND ABS(TIMESTAMPDIFF(SECOND, t.%s, e.dt)) <= %d' % (schema.date_pairs[(table, column)],
-                                                                                     TOLERANCE_S)
+                still_date = actions.date_match(table, schema.date_pairs[(table, column)], merge_at)
         else:
             skipped += sum(1 for e in entries if (e.table, e.column) == (table, column))
             continue
@@ -168,7 +156,8 @@ def _group_sql(group: Group, rows: List[Row], state: Optional[checks.TargetState
         sql += ('SET @v_x = (SELECT user_id FROM users WHERE uuid = %s);\n' % _s(r.central_user_uuid)
                 + 'SET @v_p = (SELECT provider_id FROM provider WHERE uuid = %s);\n' % _s(r.central_provider_uuid)
                 + "SELECT 'RX', %s, @v_x IS NULL, @v_p IS NULL;\n" % _s(label)
-                + export_sql(label, schema, entries))
+                + export_sql(label, schema, entries,
+                             actions.merge_local(settings.sites[r.site].merge_time, settings.server_timezone)))
         load += actions.load_entries_sql(entries, label)
     if (o.case == '2' and any(r is o for r in rows) and state is not None and state.swap_done
             and state.central_provider_id is not None):
@@ -242,6 +231,8 @@ def verify(groups: List[Tuple[Group, List[Row]]], settings: Settings, schema: Sc
     acc = {r[1]: r[2:] for r in out if r and r[0] == 'ACC'}
     xs = {r[1]: r[2:] for r in out if r and r[0] == 'X'}
     exp: Dict[str, List[Tuple[int, int, int, int]]] = {}
+    clinical: Dict[str, Dict[Tuple[str, str], int]] = {}   # label -> (table, column) -> entries still on P
+    clinical_present = [c for c in actions.CLINICAL_COLUMNS if c in set(schema.provider_columns)]
     skipped: Dict[str, int] = {}
     since: Dict[str, List[int]] = {}
     row_x = {r[1]: (r[2] == '1', r[3] == '1') for r in out if r and r[0] == 'RX'}
@@ -249,6 +240,8 @@ def verify(groups: List[Tuple[Group, List[Row]]], settings: Settings, schema: Sc
     for r in out:
         if r and r[0] == 'EXP':
             exp.setdefault(r[1], []).append(tuple(int(v) for v in r[4:8]))
+            if (r[2], r[3]) in clinical_present:
+                clinical.setdefault(r[1], {})[(r[2], r[3])] = int(r[6])
         elif r and r[0] == 'EXPSKIP':
             skipped[r[1]] = int(r[2])
         elif r and r[0] == 'SINCE':
@@ -304,6 +297,7 @@ def verify(groups: List[Tuple[Group, List[Row]]], settings: Settings, schema: Sc
                 why = 'central %s not found' % ('user' if x_missing else 'provider')
                 add('export_entries_moved', False, why)
                 add('nothing_left_on_x', False, why)
+                add('clinical_left_on_p', False, why)
             else:
                 if total == 0 and n_skipped == 0:
                     add('export_entries_moved', True, NO_ENTRIES)
@@ -312,6 +306,9 @@ def verify(groups: List[Tuple[Group, List[Row]]], settings: Settings, schema: Sc
                         'moved=%d changed_after_merge=%d still_x=%d not_found=%d skipped=%d'
                         % (moved, changed, still, missing, n_skipped))
                 add('nothing_left_on_x', still == 0, 'still_x=%d' % still)
+                left = clinical.get(_label(g, r), {})
+                add('clinical_left_on_p', not any(left.values()),
+                    ' '.join('%s=%d' % (t, left.get((t, c), 0)) for t, c in clinical_present))
             if r is o and o.case == '2':
                 if partly:
                     add('since_merge_moved', False, 'case 2 partly applied')

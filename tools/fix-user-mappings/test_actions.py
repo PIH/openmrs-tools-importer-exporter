@@ -22,6 +22,7 @@ GRP = '11111111-2222-3333-4444-555555555555'
 SU = 'aaaaaaaa-0000-0000-0000-000000000001'
 SP = 'aaaaaaaa-0000-0000-0000-000000000002'
 L = '2026-03-01 10:00:00'
+MERGE_AT = '2026-10-22 17:47:00'   # Cange merge, server-local
 
 
 def schema():
@@ -40,7 +41,7 @@ def entry(table, key, column='creator', value=SU, date=L):
 class ActionsTest(unittest.TestCase):
     def test_export_moves_sql_only_touches_entry_tables(self):
         entries = [entry('encounter', ('e1',)), entry('obs', ('o1',)), entry('encounter', ('e1',), 'changed_by')]
-        sql = actions.export_moves_sql(GRP, schema(), 3, 1, entries)
+        sql = actions.export_moves_sql(GRP, schema(), 3, 1, entries, MERGE_AT)
         self.assertEqual(set(re.findall(r'STRAIGHT_JOIN (\w+) t ', sql)), {'encounter', 'obs'})
         self.assertEqual(sql.count('UPDATE fix_entry e STRAIGHT_JOIN'), 3)
         self.assertNotIn('concept', sql)
@@ -49,7 +50,7 @@ class ActionsTest(unittest.TestCase):
         self.assertIn('t.date_changed', sql)
 
     def test_moves_need_value_and_date(self):
-        sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry('obs', ('o1',), 'changed_by')])
+        sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry('obs', ('o1',), 'changed_by')], MERGE_AT)
         self.assertIn('t.changed_by = 3', sql)
         self.assertIn('ABS(TIMESTAMPDIFF(SECOND, t.date_changed, e.dt)) <= 1', sql)
         self.assertIn('SET t.changed_by = @new_user', sql)
@@ -59,27 +60,57 @@ class ActionsTest(unittest.TestCase):
         """creator never changes after the import inserts the row: a uuid-keyed record (and patient) moves by its
         key and creator = X alone; person_address and encounter_provider (no uuid in the export) keep the date."""
         for table, key in (('obs', ('o1',)), ('patient', ('person', 'p1'))):
-            sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry(table, key)])
+            sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry(table, key)], MERGE_AT)
             self.assertIn('t.creator = 3', sql)
             self.assertNotIn('TIMESTAMPDIFF(SECOND, t.date_created, e.dt)', sql, table)
-        for table, key in (('person_address', ('person', 'p1', L)), ('encounter_provider', ('encounter', 'e1', SP,
-                                                                                            'r1'))):
-            sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry(table, key)])
-            self.assertIn('ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.dt)) <= 1', sql, table)
+        sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry('person_address', ('person', 'p1', L))],
+                                       MERGE_AT)
+        self.assertIn('ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.dt)) <= 1', sql)
+        # encounter_provider: date_created within the window (merge + 2 days), not the export's date
+        sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry('encounter_provider', ('encounter', 'e1', SP,
+                                                                                          'r1'))], MERGE_AT)
+        self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 2 DAY)" % MERGE_AT, sql)
+        self.assertNotIn('TIMESTAMPDIFF(SECOND, t.date_created', sql)
 
     def test_provider_moves(self):
         entries = [entry('orders', ('o1',), 'orderer', SP),
                    entry('encounter_provider', ('encounter', 'e1', SP, 'r1'), 'provider_id', SP)]
-        sql = actions.export_moves_sql(GRP, schema(), 3, 7, entries)
+        sql = actions.export_moves_sql(GRP, schema(), 3, 7, entries, MERGE_AT)
         self.assertIn('SET t.orderer = @new_provider', sql)
         self.assertIn('t.orderer = 7', sql)
         self.assertIn('@new_provider IS NOT NULL', sql)
         ep = sql[sql.index('STRAIGHT_JOIN encounter_provider'):]
         self.assertIn('t.provider_id = 7', ep)
-        self.assertIn('ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.dt)) <= 1', ep)
+        self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 2 DAY)" % MERGE_AT, ep)
+        self.assertNotIn('TIMESTAMPDIFF', ep)
+        other = actions.export_moves_sql(GRP, schema(), 3, 7, entries, '2026-12-09 21:18:00')
+        self.assertIn("DATE_ADD('2026-12-09 21:18:00', INTERVAL 2 DAY)", other)
+        self.assertNotIn(MERGE_AT, other)
+
+    def test_clinical_left_lines(self):
+        """CLINLEFT: one line per clinical (table, column) in the schema's provider columns, counting the label's
+        entries whose record still holds the provider (encounter_provider: within the window)."""
+        sql = actions.clinical_left_sql(GRP, schema(), 7, MERGE_AT)
+        lines = [l for l in sql.split('\n') if l]
+        self.assertEqual(len(lines), 2)   # the test schema has no medication_dispense.dispenser
+        ep, orders = lines
+        self.assertTrue(ep.startswith("SELECT 'CLINLEFT', '%s', 'encounter_provider', 'provider_id', COUNT(*) "
+                                      "FROM fix_entry e WHERE e.grp = '%s'" % (GRP, GRP)), ep)
+        self.assertIn('t.provider_id = 7', ep)
+        self.assertIn("r.uuid = e.k3", ep)
+        self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 2 DAY)" % MERGE_AT, ep)
+        self.assertIn("'orders', 'orderer'", orders)
+        self.assertIn('t.uuid = e.k1 AND t.orderer = 7', orders)
+        s = schema()
+        s.provider_columns = s.provider_columns + [('medication_dispense', 'dispenser'),
+                                                   ('provider_attribute', 'provider_id')]
+        sql = actions.clinical_left_sql(GRP, s, '@row_p', MERGE_AT)
+        self.assertEqual([re.match(r"SELECT 'CLINLEFT', '[^']+', '(\w+)'", l).group(1)
+                          for l in sql.split('\n') if l], ['encounter_provider', 'orders', 'medication_dispense'])
+        self.assertIn('t.dispenser = @row_p', sql)
 
     def test_unknown_column_is_skipped_and_reported(self):
-        sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry('visit', ('v1',))])
+        sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry('visit', ('v1',))], MERGE_AT)
         self.assertNotIn('STRAIGHT_JOIN visit', sql)
         self.assertIn("SELECT 'SKIP', '%s', 'visit', 'creator'" % GRP, sql)
 
@@ -253,12 +284,27 @@ class VerifySqlTest(unittest.TestCase):
         """verify counts a creator entry still on X as 'still' whatever its date (apply moves it by record);
         changed_by still needs the date (a later change on ZL Central is 'changed after the merge')."""
         import verify
-        sql = verify.export_sql(GRP, schema(), [entry('obs', ('o1',)), entry('obs', ('o1',), 'changed_by')])
+        sql = verify.export_sql(GRP, schema(), [entry('obs', ('o1',)), entry('obs', ('o1',), 'changed_by')],
+                                MERGE_AT)
         creator, changed = [l for l in sql.split('\n') if l.startswith("SELECT 'EXP'")]
         self.assertIn("'creator'", creator)
         self.assertIn('t.creator = @v_x)', creator)
         self.assertNotIn('TIMESTAMPDIFF', creator)
         self.assertIn('t.changed_by = @v_x AND ABS(TIMESTAMPDIFF(SECOND, t.date_changed, e.dt)) <= 1', changed)
+
+    def test_encounter_provider_uses_the_window(self):
+        """verify finds encounter providers as apply moves them: date_created within the merge window."""
+        import verify
+        sql = verify.export_sql(GRP, schema(), [entry('encounter_provider', ('encounter', 'e1', SP, 'r1'),
+                                                      'provider_id', SP),
+                                                entry('encounter_provider', ('encounter', 'e1', SP, 'r1'))],
+                                MERGE_AT)
+        prov, creator = [l for l in sql.split('\n') if l.startswith("SELECT 'EXP'")]
+        for line in (prov, creator):
+            self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 2 DAY)" % MERGE_AT, line)
+            self.assertNotIn('TIMESTAMPDIFF', line)
+        sql = verify.export_sql(GRP, schema(), [entry('person_address', ('person', 'p1', L))], MERGE_AT)
+        self.assertIn('ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.k2)) <= 1', sql)
 
 
 class SwapTest(unittest.TestCase):
@@ -339,6 +385,12 @@ class PlanTest(unittest.TestCase):
                                         "SELECT 'LATER'", "SELECT 'ENCLOC'", "'since-merge'",
                                         "SET username = 'rjeanty-central'")]
         self.assertEqual(order, sorted(order))
+        # the clinical leftovers come after the since-merge moves, before the swap, with the Cange merge time
+        clin = sql.index("SELECT 'CLINLEFT', '%s'" % key)
+        self.assertLess(sql.rindex("'since-merge'"), clin)
+        self.assertLess(clin, sql.index("SET username = 'rjeanty-central'"))
+        self.assertEqual(sql.count("SELECT 'CLINLEFT'"), 2)   # encounter_provider and orders in the test schema
+        self.assertIn("DATE_ADD('2026-10-22 17:47:00', INTERVAL 2 DAY)", sql[clin:])
         self.assertIn("'rjeanty-fixtmp'", sql)
         self.assertIn("'%s'" % passwords.luhn_system_id(7), sql)
         self.assertEqual(next(self.ids), 8)
@@ -423,6 +475,11 @@ class PlanTest(unittest.TestCase):
         self.assertIn('t.creator = @row_x AND', moves)
         self.assertIn('t.provider_id = @row_p AND', moves)
         self.assertNotIn('t.provider_id = 1 AND', moves)
+        # the later row's own merge time (HSN, 2026-12-10T02:18Z = 2026-12-09 21:18 local) and provider
+        self.assertIn("DATE_ADD('2026-12-09 21:18:00', INTERVAL 2 DAY)", moves)
+        self.assertNotIn('2026-10-22 17:47:00', moves)
+        self.assertIn("SELECT 'CLINLEFT', '%s', 'encounter_provider'" % label, moves)
+        self.assertIn("INTERVAL 2 DAY) AND t.provider_id = @row_p);", moves[moves.index("SELECT 'CLINLEFT'"):])
 
     def test_both_rows_one_plan(self):
         g = self.load(add_hsn=True)
@@ -480,6 +537,14 @@ class RunScriptTest(unittest.TestCase):
         self.assertEqual(d.encounter_locations, {'k1': [('Test Clinic', 4), ('(none)', 1), ('(none)', 2)]})
         self.assertEqual(d.later_sites, {'k1': [('hsn', 3)]})
         self.assertEqual(d.reports, {'k1': [('SKIP', 'visit', 'creator', 2), ('NODATE', 'orders', 'orderer', 0)]})
+
+    def test_parse_clinical_left(self):
+        rows = [['CLINLEFT', 'k1', 'encounter_provider', 'provider_id', '0'], ['CLINLEFT', 'k1', 'orders',
+                                                                             'orderer', '2'],
+                ['CLINLEFT', 'k1:hsn', 'medication_dispense', 'dispenser', '1'], ['DONE', 'k1']]
+        self.assertEqual(actions.parse_details(rows).clinical_left,
+                         {'k1': [('encounter_provider', 'provider_id', 0), ('orders', 'orderer', 2)],
+                          'k1:hsn': [('medication_dispense', 'dispenser', 1)]})
 
 
 if __name__ == '__main__':

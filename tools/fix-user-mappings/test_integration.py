@@ -318,6 +318,7 @@ class CaseBase(IntegrationBase):
         self.entries = exports.collect_entries(self.cange.exports, {self.row.site_user_uuid},
                                                {self.row.site_provider_uuid}, self.st.server_timezone)
         self.key = self.row.site_user_uuid
+        self.merge_at = actions.merge_local(self.cange.merge_time, self.st.server_timezone)   # 2026-10-22 17:47:00
         mapped = self.site.export_dir / 'mapped_to_existing'
         self.export_user = json.loads((mapped / (self.row.site_user_uuid + '_user.json')).read_text())
         self.export_provider = json.loads((mapped / (self.row.site_provider_uuid + '_provider.json')).read_text())
@@ -330,7 +331,10 @@ class CaseBase(IntegrationBase):
 
     def moves(self):
         return (actions.load_entries_sql(self.entries, self.key)
-                + actions.export_moves_sql(self.key, self.schema, 3, 1, self.entries))
+                + actions.export_moves_sql(self.key, self.schema, 3, 1, self.entries, self.merge_at))
+
+    def clinical_left(self, out):
+        return {(t, c): int(n) for t, c, n in [r[1:] for r in db.tagged(out, 'CLINLEFT')]}
 
     def create(self, username='rjeanty-cange', lock_reason=None):
         self.password, self.salt = passwords.random_password(), passwords.new_salt()
@@ -409,6 +413,37 @@ class Case1Test(CaseBase):
         self.assertEqual(self.one("select creator from patient where patient_id = 5;"), new_id)
         self.assertEqual(self.one("select changed_by from encounter where uuid = '%s';" % S.enc2_uuid), '3')
 
+    def test_encounter_provider_moves_when_its_date_shifted(self):
+        """The clinical provider of an imported encounter moves even when the import shifted its date_created by
+        an hour (DST): encounter providers match by encounter, role and the merge window, not the export's date."""
+        S = fake_site.FakeSite
+        ep1 = fake_site.uid('ep-1')
+        self.db.run("update encounter_provider set date_created = date_add(date_created, interval 1 hour) "
+                    "where uuid = '%s';" % ep1)
+        out = self.db.run(self.create() + self.moves() + actions.clinical_left_sql(self.key, self.schema, 1,
+                                                                                  self.merge_at))
+        new_id = int(self.one("select user_id from users where uuid = '%s';" % S.site_user_uuid))
+        new_prov = int(self.one("select provider_id from provider where uuid = '%s';" % S.site_provider_uuid))
+        self.assertEqual(self.db.run("select provider_id, creator from encounter_provider where uuid = '%s';" % ep1),
+                         [[str(new_prov), str(new_id)]])
+        self.assertEqual(self.counts(out)[('encounter_provider', 'provider_id')], 1)
+        self.assertEqual(self.clinical_left(out), {('encounter_provider', 'provider_id'): 0, ('orders', 'orderer'): 0,
+                                                   ('medication_dispense', 'dispenser'): 0})
+
+    def test_encounter_provider_added_after_the_window_stays(self):
+        """A provider someone added on ZL Central to the same imported encounter and role after the window
+        (merge + 2 days) is the Central person's: it stays on P and is not counted as left behind."""
+        added = fake_site.uid('ep-added-on-central')
+        self.db.run("insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, "
+                    "date_created, uuid) values (1, 1, 1, 3, date_add('%s', interval 49 hour), '%s');"
+                    % (self.merge_at, added))
+        out = self.db.run(self.create() + self.moves() + actions.clinical_left_sql(self.key, self.schema, 1,
+                                                                                  self.merge_at))
+        self.assertEqual(self.db.run("select provider_id, creator from encounter_provider where uuid = '%s';"
+                                     % added), [['1', '3']])
+        self.assertEqual(self.counts(out)[('encounter_provider', 'provider_id')], 1)   # ep-1 only
+        self.assertEqual(set(self.clinical_left(out).values()), {0})
+
     def test_case1_locked(self):
         self.db.run(self.create(lock_reason='Temp - HAI-1349 user fix'))
         self.assertEqual(self.db.run("select retired, retire_reason, retired_by from users where uuid = '%s';"
@@ -450,7 +485,7 @@ class Case1Test(CaseBase):
 
     def test_moves_use_the_uuid_key(self):
         obs = [e for e in self.entries if e.table == 'obs' and e.column == 'creator']
-        update = actions.export_moves_sql(self.key, self.schema, 3, 1, obs).split(';\n')[0]
+        update = actions.export_moves_sql(self.key, self.schema, 3, 1, obs, self.merge_at).split(';\n')[0]
         out = self.db.run('set @new_user = 1;' + actions.load_entries_sql(obs, self.key) + 'EXPLAIN ' + update + ';')
         plan = {r[2]: r[3] for r in out if len(r) > 3}
         self.assertIn(plan['t'], ('eq_ref', 'const', 'ref'), plan)
@@ -940,6 +975,41 @@ class CliTest(CliBase):
         self.assertNotIn('INSERT INTO fix_entry', sql)
         self.assertNoSecrets()
 
+    def test_cli_clinical_left(self):
+        """CLINLEFT is 0 after a normal run. It is a safety net for clinical references the moves miss; with the
+        current SQL every export entry still on P is moved, so the test stands in a bug: the orders.orderer move
+        is dropped from export_moves_sql. The order's orderer then stays on P: the summary counts it, the screen
+        warns (counts only) and the run exits 1 (dry run and --apply), after finishing every group."""
+        from unittest import mock
+        self.assertEqual(self.run_cli(), 0, self.stdout)
+        summary = self.read_csv(self.files('fix-summary-')[0])[0]
+        self.assertEqual([summary[c] for c in ('clinical_left_encounter_provider', 'clinical_left_orderer',
+                                               'clinical_left_dispenser')], ['0', '0', '0'])
+        self.assertNotIn('WARNING', self.stdout)
+        real = actions.export_moves_sql
+
+        def without_orderer(*args, **kw):
+            return ''.join(l for l in real(*args, **kw).splitlines(True) if 'SET t.orderer' not in l)
+
+        for f in self.out.iterdir():
+            f.unlink()
+        with mock.patch('actions.export_moves_sql', without_orderer):
+            self.assertEqual(self.run_cli(), 1, self.stdout)
+            self.assertIn('WARNING: 1 clinical provider reference(s) from the site exports are still on the wrong '
+                          'provider', self.stdout)
+            self.assertIn('dry run: 1 group(s) rolled back', self.stdout)
+            summary = self.read_csv(self.files('fix-summary-')[0])[0]
+            self.assertEqual([summary[c] for c in ('clinical_left_encounter_provider', 'clinical_left_orderer',
+                                                   'clinical_left_dispenser')], ['0', '1', '0'])
+            for f in self.out.iterdir():
+                f.unlink()
+            self.assertEqual(self.run_cli(apply=True, confirm=self.database, include_case2=True), 1, self.stdout)
+            self.assertIn('WARNING: 1 clinical', self.stdout)
+            self.assertIn('applied: 1 group(s) committed', self.stdout)
+        self.assertEqual(self.db.run("select orderer from orders where uuid = '%s';" % fake_site.FakeSite.order_uuid),
+                         [['1']])
+        self.assertNoSecrets()
+
     def test_cli_case2_file(self):
         self.db.run(fake_site.add_sspe(self.site))
         self.assertEqual(self.run_cli(), 0, self.stdout)
@@ -1195,9 +1265,25 @@ class VerifyTest(CliBase):
         self.assertEqual({k: v for k, v in checks_.items() if v[0] != 'yes'}, {})
         self.assertEqual({c for _, c in checks_},
                          {'account_exists', 'provider_exists', 'usernames', 'force_password', 'export_entries_moved',
-                          'nothing_left_on_x', 'since_merge_moved', 'retired_and_wiped'})
+                          'nothing_left_on_x', 'clinical_left_on_p', 'since_merge_moved', 'retired_and_wiped'})
+        self.assertEqual(checks_[('cange', 'clinical_left_on_p')],
+                         ('yes', 'encounter_provider=0 orders=0 medication_dispense=0'))
         self.assertIn('reset', checks_[('cange', 'retired_and_wiped')][1])
         self.assertIn('passed', self.stdout)
+
+    def test_verify_clinical_after_shifted_encounter_provider(self):
+        """An encounter provider whose date the import shifted by an hour is moved by --apply and verify agrees;
+        an order put back on P fails clinical_left_on_p."""
+        self.db.run("update encounter_provider set date_created = date_add(date_created, interval 1 hour) "
+                    "where uuid = '%s';" % fake_site.uid('ep-1'))
+        self.apply()
+        checks_ = self.verify_rows()
+        self.assertEqual(checks_[('cange', 'clinical_left_on_p')][0], 'yes')
+        self.assertEqual(checks_[('cange', 'export_entries_moved')][0], 'yes')
+        self.db.run("update orders set orderer = 1 where uuid = '%s';" % fake_site.FakeSite.order_uuid)
+        checks_ = self.verify_rows(code=1)
+        self.assertEqual(checks_[('cange', 'clinical_left_on_p')],
+                         ('no', 'encounter_provider=0 orders=1 medication_dispense=0'))
 
     def test_verify_fails_on_broken_state(self):
         self.apply()
@@ -1329,7 +1415,7 @@ class VerifyTest(CliBase):
         self.assertEqual(set(checks_.values()), {('yes', 'case 2 not applied yet')})
         self.assertEqual({c for _, c in checks_},
                          {'account_exists', 'provider_exists', 'usernames', 'force_password', 'export_entries_moved',
-                          'nothing_left_on_x', 'since_merge_moved', 'retired_and_wiped'})
+                          'nothing_left_on_x', 'clinical_left_on_p', 'since_merge_moved', 'retired_and_wiped'})
         self.assertIn('1 row(s): case 2 not applied yet', self.stdout)
 
     def test_verify_case2_partly_applied_fails(self):

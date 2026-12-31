@@ -58,6 +58,12 @@ USER_ENTRY_COLUMNS = {'creator', 'changed_by'}  # Entry columns holding a user; 
 _TAGGED_KEYS = {'patient', 'person_address', 'encounter_provider'}
 # Tables whose export record has no uuid: their user columns always match the paired date too
 DATE_KEYED_TABLES = {'person_address', 'encounter_provider'}
+# encounter_provider (no uuid in the export) matches date_created by a window instead of the export's date: at or
+# before the row's site merge time + this many days. Imported rows keep their source dates or are stamped during
+# the merge (also when the import shifted them, e.g. DST); a provider added on ZL Central later stays.
+EP_WINDOW_DAYS = 2
+# The clinical provider columns an export holds: who was the provider, who ordered, who dispensed (CLINLEFT)
+CLINICAL_COLUMNS = (('encounter_provider', 'provider_id'), ('orders', 'orderer'), ('medication_dispense', 'dispenser'))
 
 
 def match_date(table: str, column: str) -> bool:
@@ -69,6 +75,15 @@ def match_date(table: str, column: str) -> bool:
     Central after the merge, and person_address / encounter_provider have no uuid, so those keep the date.
     """
     return column != 'creator' or table in DATE_KEYED_TABLES
+
+
+def date_match(table: str, date_col: str, merge_at: str, entry_date: str = 'e.dt') -> str:
+    """' AND ...' matching a target row's date (alias t) to its export entry: encounter_provider date_created
+    within the window (at or before merge_at + EP_WINDOW_DAYS; merge_at is the row's site merge time, server-local,
+    see merge_local), otherwise equal to entry_date within a second."""
+    if table == 'encounter_provider' and date_col == 'date_created':
+        return ' AND t.date_created <= DATE_ADD(%s, INTERVAL %d DAY)' % (_s(merge_at), EP_WINDOW_DAYS)
+    return ' AND ABS(TIMESTAMPDIFF(SECOND, t.%s, %s)) <= %d' % (date_col, entry_date, TOLERANCE_S)
 
 
 def _s(value) -> str:
@@ -155,16 +170,18 @@ def _join(table: str) -> str:
     return 'UPDATE fix_entry e STRAIGHT_JOIN %s t ON t.uuid = e.k1' % table
 
 
-def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterable[Entry]) -> str:
+def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterable[Entry], merge_at: str) -> str:
     """Move the group's site records off X / P exactly where the entries say, one UPDATE per (table, column).
 
     A user column moves from x_id to @new_user where the record is the entry's and, unless match_date says
     otherwise (creator on a uuid-keyed table or patient), its paired date still equals the entry's date (within a
-    second). A provider column moves from p_id to @new_provider where the record is the entry's;
-    encounter providers (no uuid in the export) also need date_created to equal the entry's, so a later
-    encounter provider with the same encounter and role stays. A (table, column) that is not a user column
+    second). A provider column moves from p_id to @new_provider where the record is the entry's.
+    encounter_provider (no uuid in the export) matches date_created by the window instead (see date_match:
+    at or before merge_at + EP_WINDOW_DAYS), for provider_id and creator, so a provider added on ZL Central to
+    the same encounter and role after the merge stays. A (table, column) that is not a user column
     with a date or a provider column on the target is not moved and is reported with SELECT 'SKIP', ...
     x_id / p_id: an id, or a SQL variable holding one (e.g. '@row_x' for a later same_person_as row).
+    merge_at: the entries' site merge time, server-local (merge_local).
     """
     users, providers = set(schema.user_columns), set(schema.provider_columns)
     sql = ''
@@ -182,9 +199,43 @@ def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterab
             continue
         where = '%s AND t.%s = %s AND %s IS NOT NULL' % (on, column, old, new)
         if date_col:
-            where += ' AND ABS(TIMESTAMPDIFF(SECOND, t.%s, e.dt)) <= %d' % (date_col, TOLERANCE_S)
+            where += date_match(table, date_col, merge_at)
         sql += '%s SET t.%s = %s WHERE %s;\n' % (_join(table), column, new, where)
         sql += _count(group_key, table, column, 'export')
+    return sql
+
+
+def record_match(table: str) -> Tuple[str, str]:
+    """(FROM, WHERE) finding the target rows (alias t) of a fix_entry row (alias e) by the record keys of _join
+    (uuid; person uuid for patient and person_address, with the address's date_created; encounter uuid and role
+    for encounter_provider), for EXISTS subqueries."""
+    if table == 'patient':
+        return 'person k JOIN patient t ON t.patient_id = k.person_id', 'k.uuid = e.k1'
+    if table == 'person_address':
+        return ('person k JOIN person_address t ON t.person_id = k.person_id',
+                'k.uuid = e.k1 AND ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.k2)) <= %d' % TOLERANCE_S)
+    if table == 'encounter_provider':
+        return ('encounter k JOIN encounter_provider t ON t.encounter_id = k.encounter_id '
+                'JOIN encounter_role r ON r.encounter_role_id = t.encounter_role_id', 'k.uuid = e.k1 AND r.uuid = e.k3')
+    return '%s t' % table, 't.uuid = e.k1'
+
+
+def clinical_left_sql(label: str, schema: Schema, p_id, merge_at: str) -> str:
+    """SELECT 'CLINLEFT', label, table, column, COUNT(*) per CLINICAL_COLUMNS pair in the schema's provider
+    columns: the label's export entries whose record still holds p_id (encounter_provider: only rows within the
+    window, as export_moves_sql; later ones are left on purpose). Run after the moves; anything above 0 is a
+    clinical reference still on the wrong provider."""
+    sql = ''
+    providers = set(schema.provider_columns)
+    for table, column in CLINICAL_COLUMNS:
+        if (table, column) not in providers:
+            continue
+        frm, key = record_match(table)
+        if table == 'encounter_provider':
+            key += date_match(table, 'date_created', merge_at)
+        sql += ("SELECT 'CLINLEFT', %s, %s, %s, COUNT(*) FROM fix_entry e WHERE e.grp = %s AND e.tbl = %s "
+                "AND e.col = %s AND EXISTS (SELECT 1 FROM %s WHERE %s AND t.%s = %s);\n"
+                % (_s(label), _s(table), _s(column), _s(label), _s(table), _s(column), frm, key, column, p_id))
     return sql
 
 
@@ -601,6 +652,7 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
     if p is None:
         raise ValueError('%s %s: ZL Central provider not found' % (o.site, o.username))
     owner_site = settings.sites[o.site]
+    merge_at = lambda site: merge_local(settings.sites[site].merge_time, settings.server_timezone)
     export_provider = _mapped_json(owner_site.exports, o.site_provider_uuid, '_provider.json')
     plan = GroupPlan(key, group, [], '', rows=rows)
 
@@ -621,8 +673,10 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                 raise ValueError('%s %s: site user export file not found' % (o.site, o.username))
             plan.sql += create_account_sql(o, owner_site, export_user, acting, username, password, salt,
                                            luhn_system_id(next(next_user_id)), lock_reason, export_provider, key)
-        plan.sql += export_moves_sql(key, schema, x, p, own)
-        if o.case == '2' and not state.swap_done:
+        plan.sql += export_moves_sql(key, schema, x, p, own, merge_at(o.site))
+        if o.case != '2' or state.swap_done:
+            plan.sql += clinical_left_sql(key, schema, p, merge_at(o.site))
+        else:
             exclude = exclude_key(key)
             for name, users, providers in later_sources(settings, o.site, o.central_user_uuid,
                                                         o.central_provider_uuid):
@@ -632,8 +686,8 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                 plan.later_sites.append(name)
                 plan.entries += [(exclude, e) for e in picked]
                 plan.sql += "SELECT 'LATER', %s, %s, %d;\n" % (_s(key), _s(name), len(picked))
-            plan.sql += since_merge_moves_sql(key, schema, x, p, merge_local(owner_site.merge_time,
-                                                                            settings.server_timezone), exclude)
+            plan.sql += since_merge_moves_sql(key, schema, x, p, merge_at(o.site), exclude)
+            plan.sql += clinical_left_sql(key, schema, p, merge_at(o.site))
             reset = None
             if not state.retired_before_merge:
                 password, salt = random_password(), new_salt()
@@ -655,7 +709,8 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                      + 'SET @row_p = (SELECT provider_id FROM provider WHERE uuid = %s);\n'
                      % _s(r.central_provider_uuid)
                      + _guard('@row_x IS NULL OR @row_p IS NULL'))
-        plan.sql += export_moves_sql(label, schema, '@row_x', '@row_p', own)
+        plan.sql += export_moves_sql(label, schema, '@row_x', '@row_p', own, merge_at(r.site))
+        plan.sql += clinical_left_sql(label, schema, '@row_p', merge_at(r.site))
     if o.case == '1' and state.retired_before_merge and not x_has_case2:
         plan.sql += retire_and_wipe_sql(x, acting, REACTIVATED_REASON, key)
     return plan
@@ -715,14 +770,16 @@ def parse_counts(rows: List[List[Optional[str]]]) -> Tuple[Dict[str, List[Tuple[
 class Details:
     """The other lines of a run, per group key: encounter_locations ('ENCLOC': location name or '(none)',
     encounters the since-merge moves), later_sites ('LATER': site, entries excluded), reports ('SKIP', 'NODATE', 'NOFK': tag, table,
-    column, rows not moved)."""
+    column, rows not moved). clinical_left, per label (group key or row_label): ('CLINLEFT': table, column,
+    export entries still on the wrong provider)."""
     encounter_locations: Dict[str, List[Tuple[str, int]]]
     later_sites: Dict[str, List[Tuple[str, int]]]
     reports: Dict[str, List[Tuple[str, str, str, int]]]
+    clinical_left: Dict[str, List[Tuple[str, str, int]]] = field(default_factory=dict)
 
 
 def parse_details(rows: List[List[Optional[str]]]) -> Details:
-    """The ENCLOC, LATER, SKIP, NODATE and NOFK lines of run_script's output."""
+    """The ENCLOC, LATER, SKIP, NODATE, NOFK and CLINLEFT lines of run_script's output."""
     d = Details({}, {}, {})
     for r in rows:
         if not r:
@@ -733,4 +790,6 @@ def parse_details(rows: List[List[Optional[str]]]) -> Details:
             d.later_sites.setdefault(r[1], []).append((r[2], int(r[3])))
         elif r[0] in ('SKIP', 'NODATE', 'NOFK') and len(r) == 5:
             d.reports.setdefault(r[1], []).append((r[0], r[2], r[3], int(r[4])))
+        elif r[0] == 'CLINLEFT' and len(r) == 5:
+            d.clinical_left.setdefault(r[1], []).append((r[2], r[3], int(r[4])))
     return d
