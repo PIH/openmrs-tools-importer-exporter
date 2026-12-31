@@ -11,10 +11,11 @@ from dataclasses import dataclass
 from functools import lru_cache
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
 MAPPED_DIR = 'mapped_to_existing'
+USER_ENTRY_COLUMNS = {'creator', 'changed_by'}  # Entry columns holding a user; the others hold a provider
 VOIDED_RECORDS_KEY = 'voidedRecordsForDispenses'  # src/services/voidedDispenseOrders.js
 
 _ISO = re.compile(r'^(\d{4})-(\d{2})-(\d{2})(?:T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?)?$')
@@ -224,3 +225,10 @@ def mapped_file(export_dirs: List[Path], name: str) -> Optional[Path]:
 def site_user_file(export_dirs: List[Path], site_user_uuid: str) -> Optional[Path]:
     """The mapped_to_existing/<uuid>_user.json file for a site user, if any export dir has one."""
     return mapped_file(export_dirs, '%s_user.json' % site_user_uuid)
+
+
+def pick_entries(entries: Iterable[Entry], users: Set[str], providers: Set[str]) -> List[Entry]:
+    """The entries whose site value is one of `users` (user columns) or `providers` (provider columns): what one
+    row's moves load (actions._row_entries) and what tools/check-user-mappings counts as its export records."""
+    return [e for e in entries
+            if e.site_value in (users if e.column in USER_ENTRY_COLUMNS else providers)]

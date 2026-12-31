@@ -26,7 +26,7 @@ from zoneinfo import ZoneInfo
 from changelog import ChangeLog, table_sql as log_table_sql, LOG_TABLE
 from checks import TargetState, row_providers
 from db import Schema
-from exports import Entry, collect_entries, layout_columns, mapped_file
+from exports import Entry, collect_entries, layout_columns, mapped_file, pick_entries
 from inputs import Group, Row, Settings, Site, load_mapping_file
 from passwords import luhn_system_id, new_salt, openmrs_hash, random_password
 
@@ -63,7 +63,6 @@ X_WIPED_PROPERTIES = ('forcePassword', 'loginAttempts', 'lockoutTimestamp')
 EXCLUDE_SUFFIX = ':exclude'  # fix_entry group of the records later sites imported under X / P
 TEMP_SUFFIX = '-fixtmp'     # case 2: the new account's username until the swap
 CENTRAL_SUFFIX = '-central'  # case 2: X's username after the swap
-USER_ENTRY_COLUMNS = {'creator', 'changed_by'}  # Entry columns holding a user; the others hold a provider
 
 # Entry keys of these tables start with a kind tag ('person' / 'encounter') that fix_entry leaves out
 _TAGGED_KEYS = {'patient', 'person_address', 'encounter_provider'}
@@ -705,9 +704,9 @@ def row_label(group_key: str, row: Row) -> str:
 
 
 def _pick(entries: Iterable[Entry], users: Set[str], providers: Set[str]) -> List[Entry]:
-    """The entries whose site value is one of `users` (user columns) or `providers` (provider columns)."""
-    return [e for e in entries
-            if e.site_value in (users if e.column in USER_ENTRY_COLUMNS else providers)]
+    """The entries whose site value is one of `users` (user columns) or `providers` (provider columns)
+    (exports.pick_entries)."""
+    return pick_entries(entries, users, providers)
 
 
 def _row_entries(entries_by_site: Dict[str, List[Entry]], row: Row) -> List[Entry]:

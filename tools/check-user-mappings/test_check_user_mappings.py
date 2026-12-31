@@ -392,6 +392,99 @@ class EndToEndTest(unittest.TestCase):
             self.assertEqual((su2['target_retired_before_merge'], su2['reactivated_and_logged_in']), ('no', ''))
 
 
+class ExportRecordsTest(unittest.TestCase):
+    """site_export_records: the export entries fix-user-mappings would collect for the site user and every site
+    provider of the same person (its own exports module does the walk)."""
+    T = '2026-03-01T15:00:00.000+0000'
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        d = self.d = Path(self.tmp.name)
+        mte = d / 'exports' / 'mapped_to_existing'
+        mte.mkdir(parents=True)
+        for user, given, family in (('su1', 'Rosaline', 'Jeanty'), ('su2', 'Wilner', 'Dorvil')):
+            (mte / f'{user}_user.json').write_text(json.dumps(
+                {'uuid': user, 'username': 'x', 'person': {'uuid': user + '-p', 'gender': 'F',
+                                                           'names': [{'givenName': given, 'familyName': family}]}}))
+        # su2's person has a provider; another person's provider too
+        (mte / 'sp1_provider.json').write_text(json.dumps({'uuid': 'sp1', 'person': {'uuid': 'su2-p'}}))
+        (mte / 'sp9_provider.json').write_text(json.dumps({'uuid': 'sp9', 'person': {'uuid': 'other-p'}}))
+        ref = lambda u: {'uuid': u}  # noqa: E731
+        # su1 created the patient and an encounter; sp1 (su2's person) is that encounter's provider, entered by
+        # someone else; sp9 (another person) is on it too
+        (d / 'exports' / 'p1_patient.json').write_text(json.dumps({
+            'patient': {'uuid': 'pt1', 'creator': ref('su1'), 'dateCreated': self.T, 'person': {'uuid': 'pt1'}},
+            'encounters': [{'uuid': 'e1', 'creator': ref('su1'), 'dateCreated': self.T, 'obs': [],
+                            'encounterProviders': [
+                                {'provider': ref('sp1'), 'encounterRole': ref('r1'), 'creator': ref('other'),
+                                 'dateCreated': self.T},
+                                {'provider': ref('sp9'), 'encounterRole': ref('r1'), 'creator': ref('other'),
+                                 'dateCreated': self.T}]}]}))
+        (d / 'user_mappings.csv').write_text('su1 rjeanty,tu1\nsu2 wdorvil,tu2\nsu3 nobody,tu3\n')
+        (d / 'provider_mappings.csv').write_text(
+            'sp1 wdorvil,tp1\nsp9 other,tp9\nunknown-uuid UnknownProvider,unknown-uuid\n')
+        (d / 'target.tsv').write_text('U\ttu1\trjeanty\tNULL\t0\ttu1-p\tM\nU\ttu2\twdorvil\tNULL\t0\ttu2-p\tM\n'
+                                      'N\ttu1-p\tRaynaldfake\tNULL\tJeanty\tNULL\n')
+
+    def run_main(self, provider_mappings=True):
+        import contextlib
+        import io
+        out = self.d / 'review.csv'
+        if out.exists():
+            out.unlink()
+        argv = ['--site', 'test', '--user-mappings', str(self.d / 'user_mappings.csv'), '--exports',
+                str(self.d / 'exports'), '--target', str(self.d / 'target.tsv'), '--out', str(out)]
+        if provider_mappings:
+            argv += ['--provider-mappings', str(self.d / 'provider_mappings.csv')]
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            c.main(argv)
+        self.stdout = buf.getvalue()
+        with open(out, encoding='utf-8') as f:
+            return {(r['kind'], r['source_uuid']): r['site_export_records'] for r in csv.DictReader(f)}
+
+    def test_user_with_records_one_without_and_a_provider_of_the_same_person(self):
+        got = self.run_main()
+        # su1: the patient and the encounter it created; su2: nothing of its own, but its person's provider sp1 is on
+        # the encounter (sp9 is another person's: not counted); su3: no export file, nothing found
+        self.assertEqual(got[('user', 'su1')], '2')
+        self.assertEqual(got[('user', 'su2')], '1')
+        self.assertEqual(got[('user', 'su3')], '0')
+        self.assertEqual({v for (kind, _), v in got.items() if kind == 'provider'}, {''})   # users only
+        self.assertIn('no export records (nothing to move; no fix needed unless reactivated), users by verdict: '
+                      'NO_SOURCE_FILE 1', self.stdout)
+        for word in ('rjeanty', 'Rosaline', 'wdorvil', 'Wilner'):
+            self.assertNotIn(word, self.stdout)
+
+    def test_without_provider_mappings_the_user_alone(self):
+        got = self.run_main(provider_mappings=False)
+        self.assertEqual((got[('user', 'su1')], got[('user', 'su2')]), ('2', '0'))
+
+    def test_counts_match_the_fix_tools_row_entries(self):
+        """The same number fix-user-mappings' moves would load for a row of su2 with provider set {sp1}."""
+        from zoneinfo import ZoneInfo
+        ex = c.fix_exports()
+        tz = ZoneInfo('America/New_York')
+        entries = ex.collect_entries([self.d / 'exports'], {'su1', 'su2'}, {'sp1', 'sp9'}, tz)
+        counts = c.export_record_counts([self.d / 'exports'], {'su1': 'su1-p', 'su2': 'su2-p'},
+                                        {'sp1': 'su2-p', 'sp9': 'other-p'}, tz)
+        self.assertEqual(counts['su2'], len(ex.pick_entries(entries, {'su2'}, {'sp1'})))
+        self.assertEqual(counts['su1'], len(ex.pick_entries(entries, {'su1'}, set())))
+        self.assertEqual(c.FIX_EXPORTS.parent.name, 'fix-user-mappings')
+
+    def test_bad_server_timezone(self):
+        with self.assertRaises(SystemExit), contextlib_quiet():
+            c.main(['--site', 'test', '--user-mappings', str(self.d / 'user_mappings.csv'), '--exports',
+                    str(self.d / 'exports'), '--target', str(self.d / 'target.tsv'), '--out',
+                    str(self.d / 'r.csv'), '--server-timezone', 'Nowhere/Here'])
+
+
+def contextlib_quiet():
+    import contextlib
+    import io
+    return contextlib.redirect_stderr(io.StringIO())
+
+
 class RebuildMappingsTest(unittest.TestCase):
     def test_rebuild(self):
         import rebuild_mappings as rb

@@ -48,7 +48,19 @@ Then, for each merge:
   --out cange-user-mapping-review.csv
 ```
 
-Python 3.8 or later, standard library only. `--exports` takes several directories if the files are split up.
+Python 3.9 or later, standard library only. `--exports` takes several directories if the files are split up.
+
+**Export records.** Every user row gets `site_export_records`: how many records of the site's export carry the
+site user (`creator`, `changed_by`) or any site provider of the same person (encounter provider, orderer,
+dispenser, ...). The providers are those in `--provider-mappings` whose `<uuid>_provider.json` names the user's
+person; without `--provider-mappings` the user alone is counted. It is counted with fix-user-mappings' own code
+(`../fix-user-mappings/exports.py`, which must be next to this folder), so it is the same number that tool's moves
+would collect and that its `retire` refusal checks. `0` means nothing imported carries this site user: the row
+needs no fix, unless the merge reactivated the account (`target_retired_before_merge` = `yes`), which
+fix-user-mappings' case `retire` undoes. The screen counts the users with `0` by verdict. This walks every export
+file (patients too), so it takes longer than the rest. `--server-timezone` (default `America/New_York`, as
+fix-user-mappings' `server_timezone`) is the zone the walk converts the export's dates to; it does not change the
+count.
 
 Optional, about what happened to each target user account since the merge (users only; CSV columns, never the
 verdict):
