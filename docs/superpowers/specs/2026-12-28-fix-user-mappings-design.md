@@ -176,15 +176,24 @@ Per row (`X` = the ZL Central account, `P` = its provider):
    password, stored as OpenMRS hashes it (salted SHA-512, builder to confirm against openmrs-core), and user
    property `forcePassword` = `true`.
 2. On the site's records, exactly as the export says: a `creator` or `changed_by` moves from `X` to the new account
-   only where the export shows the site user in it. `changed_by` (and any audit column of an address or encounter
-   provider, which have no uuid in the export) also needs the record's matching date to still equal the export's
-   (within the importer's 1 second audit-date tolerance). `creator` on a uuid-keyed record or the patient row needs
+   only where the export shows the site user in it. `changed_by` (and any audit column of an address, which has no
+   uuid in the export) also needs the record's matching date to still equal the export's (within the importer's 1
+   second audit-date tolerance). An encounter provider (no uuid in the export) matches by encounter, role and a
+   window instead (2026-12-30): `date_created` no later than its site's merge time + 2 days, server-local, for
+   `provider_id` and `creator` (`changed_by` keeps the 1 second date). Imported rows keep their source dates or are
+   stamped during the merge, so a date the import shifted still moves; one added on ZL Central later stays. Changing
+   an encounter's provider in OpenMRS voids the old row and adds a new one: an imported row voided on ZL Central
+   after the merge still moves (the site person's history; counted as `EPCHANGED`), the new row stays. Encounters
+   with more than one non-voided row of the role on `P` inside the window are counted (`EPAMBIG`, all move). `creator` on a uuid-keyed record or the patient row needs
    no date: `creator` and `date_created` never change after the import inserts the row, so the record's uuid and
    `creator = X` already pin it, and a date the import shifted (DST, a stripped midnight) must not leave it behind.
    A provider column (encounter provider, orderer,
    dispenser) moves from `P` to the new provider only where the export shows the site provider. Anything else that
    now says `X` or `P` on a site record was done on ZL Central after the merge, by the ZL Central person, and stays:
    for example a `changed_by` with a later `date_changed`, any `voided_by`, an encounter provider added later.
+   Clinical attribution comes first (user, 2026-12-30): after the moves, `CLINLEFT` counts the export's encounter
+   providers (inside the window), orderers and dispensers still on `P`; above 0 is a warning on screen, a column in
+   the summary and exit 1.
 3. If the merge reactivated `X` (it is in the `retired_log` of one of the group's own sites), retire it again and wipe what HAI-1321/HAI-1334/HAI-1335 copied onto
    it: password and salt, secret question and answer, `authentication.secondaryType` and
    `authentication.totp.secret`. (My call:) the site facility the importer added to `X`'s allowed visit locations
@@ -215,7 +224,10 @@ When another site's merge copied its own person's password onto `X`, that does n
      is after the merge;
    - only the provider columns that say the provider did something (an allowlist: `encounter_provider.provider_id`,
      `orders.orderer`, `medication_dispense.dispenser`, `fhir_diagnostic_report_performers.provider_id`,
-     `appointmentscheduling_appointment_request.requested_by`) equal to `P` on rows created after the merge;
+     `appointmentscheduling_appointment_request.requested_by`, and appointments booked since the merge (user,
+     2026-12-30): `patient_appointment.provider_id`, `patient_appointment_provider.provider_id`,
+     `appointmentscheduling_appointment_request.provider_id`, `appointmentscheduling_appointment_block.provider_id`)
+     equal to `P` on rows created after the merge (a table without `date_created` is reported, not moved);
    - not the account tables (`users`, `user_property`, `user_role`, `provider`): the swap handles the accounts;
    - not the records any later merge imported under `X` / `P`: found from each later site's `user_mappings` /
      `provider_mappings` (its users and providers mapped onto `X` / `P`) and its exports, matched as step 2 matches
@@ -301,7 +313,8 @@ order.
   traceback after an unexpected error).
 - CSVs are UTF-8 with a BOM (for Excel). Output files are created new (never overwritten), mode 600.
 - Only counts go to the screen.
-- Exit codes: 0 done; 1 problems found (nothing changed) or a verify check failed; 2 bad command line or wrong
+- Exit codes: 0 done; 1 problems found (nothing changed), clinical references left on `P` (`CLINLEFT`), or a verify
+  check failed; 2 bad command line or wrong
   `--confirm-db`; 3 failed or interrupted part way (finished groups are committed); 4 database or unexpected error,
   or an output file exists; 130 interrupted before anything was written.
 
@@ -319,7 +332,8 @@ users stay retired. Counts only on screen, no files.
 For each fixed row: the new account and provider exist with the site uuids, the expected usernames and
 `forcePassword`; every (record, column) the export lists for the site user or provider now holds the new account
 or provider (or was changed after the merge, reported as such), and none still holds `X` or `P`, matched as apply
-matches (so a `creator` still on `X` is a failure whatever its date); for case 2, nothing `X` / `P` did between the
+matches (so a `creator` still on `X` is a failure whatever its date; encounter providers by the window);
+`clinical_left_on_p`: no export entry of an encounter provider, orderer or dispenser still holds `P`; for case 2, nothing `X` / `P` did between the
 merge and the swap (the swap time is `X`'s `date_changed`) is still on them, with apply's columns and later-site
 exclusion; the swap is done (original username on the new account, `X` renamed); `X`'s end state follows the apply
 rules (case 1 skips it when `X` has a case 2 group: "pending case 2" until that group runs, then "decided by case

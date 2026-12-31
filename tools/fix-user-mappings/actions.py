@@ -662,7 +662,8 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
     the merge). Later rows (same_person_as), in merge order, move their own site's entries from their own row's
     Central user and provider (@row_x / @row_p, looked up by uuid; the script fails if either is missing) onto
     the owner's account, looked up by the owner's site user uuid (or reuse uuid) when the owner's row is not
-    planned. Case 1 ends by retiring and wiping X again if a merge reactivated it, unless x_has_case2 (another
+    planned. Each row's export moves use its own site's merge time (encounter provider window), are preceded by
+    ep_report_sql and followed by clinical_left_sql (case 2 owner: after the since-merge moves). Case 1 ends by retiring and wiping X again if a merge reactivated it, unless x_has_case2 (another
     group on X is case 2: its swap decides X's final state, and must still find X's password).
 
     entries_by_site needs each planned row's site and, for a case 2 owner whose swap is not done, every later

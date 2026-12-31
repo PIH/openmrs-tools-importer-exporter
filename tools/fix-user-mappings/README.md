@@ -23,7 +23,7 @@ Python 3.9 or later (for `zoneinfo`), standard library only. MySQL 5.6 SQL only.
 
 | `case` | Meaning | What the tool does |
 | --- | --- | --- |
-| `1` | The site person did not use X afterwards. | Creates the site person's own account (username `new_username`, the site's user, person and provider uuids, a random password, forced to change at first login), or reuses one (below). Moves the site's records from X / P to it, **only where the site's export says the record held the site user / provider**. `changed_by`, `voided_by` and `retired_by` move only where the record's matching date still equals the export's (1 second tolerance), so a later edit by the ZL Central person stays; so do addresses and encounter providers, which have no uuid in the export. `creator` (and `date_created`) never change after the import, so a `creator` moves by its record alone, even if the import shifted its date. If the merge had reactivated X (it is in the site's `retired_log`), X is retired again and its password, salt, secret question and second factor are wiped (they were copied from the site person). |
+| `1` | The site person did not use X afterwards. | Creates the site person's own account (username `new_username`, the site's user, person and provider uuids, a random password, forced to change at first login), or reuses one (below). Moves the site's records from X / P to it, **only where the site's export says the record held the site user / provider**. `changed_by`, `voided_by` and `retired_by` move only where the record's matching date still equals the export's (1 second tolerance), so a later edit by the ZL Central person stays; so do addresses, which have no uuid in the export. Encounter providers (no uuid in the export either) match by encounter, role and a **window**: created no later than the site's merge time + 2 days (server-local), so a date the import shifted (DST, a stripped time) still moves, and a provider someone added on ZL Central to the same encounter later stays. An imported encounter provider that ZL Central changed after the merge (OpenMRS voids the old row and adds a new one) still moves: it is the site person's history, and the new row stays. `creator` (and `date_created`) never change after the import, so a `creator` moves by its record alone, even if the import shifted its date. If the merge had reactivated X (it is in the site's `retired_log`), X is retired again and its password, salt, secret question and second factor are wiped (they were copied from the site person). |
 | `2` | The site person has been logging in as X since the merge. | Does case 1's work, then **swaps the logins**: the new account gets the original username and X's current password, salt and second factor (the site person logs in as before); X is renamed `<username>-central` and loses them (retired again if it was retired before, otherwise given a random password with a forced change). Also moves what X / P did after the merge (see Case 2 safety). |
 | `manual` | Not decided by the rules. | Listed and skipped. Fix by hand. |
 | empty or anything else | Not reviewed. | A problem: nothing runs until every row has a case. |
@@ -52,6 +52,15 @@ Other columns:
 
 Records move only where the site's export files say so. Nothing moves by name, and nothing moves by date except
 what a case 2 account did after the merge.
+
+The clinical references matter most: the provider on an encounter, the orderer on an order, the dispenser on a
+dispense. After each row's moves the run counts the export's clinical references still on the wrong provider
+(`CLINLEFT`; encounter providers inside the window only). They should be 0: any other number goes into the summary
+file (`clinical_left_*` columns), the screen shows a `WARNING` with the count, and the run exits 1 (the other groups
+still run). It also counts, before the moves, imported encounter providers voided on ZL Central since the merge
+(`EPCHANGED`, moved with their history) and encounters with more than one matching provider row of the role inside
+the window (`EPAMBIG`, all moved; should be about 0): summary columns `encounter_providers_voided_since_merge` and
+`encounters_with_several_provider_rows`, and one screen line. Neither is an error.
 
 ## Settings file
 
@@ -164,7 +173,10 @@ other sites' CSVs are still read for the cross-site checks.
    ./fix_user_mappings.py --settings settings.ini --mysql "..." --site cange --verify
    ```
 
-   Read-only. Run it soon after the apply: once the person changes their password (`forcePassword` goes away) or
+   Read-only. Checks per row: `account_exists`, `provider_exists`, `usernames`, `force_password`,
+   `export_entries_moved`, `nothing_left_on_x`, `clinical_left_on_p` (no export entry of the encounter provider,
+   orderer or dispenser still holds P, encounter providers matched by the same window as the apply; the detail
+   has the counts per table), `since_merge_moved` (case 2) and `retired_and_wiped`. Run it soon after the apply: once the person changes their password (`forcePassword` goes away) or
    either account is edited again, some checks fail for good reasons. A case 2 row that has not run shows `case 2
    not applied yet` in every check and counts as passed: **exit 0 does not mean case 2 ran**. Read the screen line
    "N row(s): case 2 not applied yet".
@@ -233,11 +245,14 @@ A case 2 swap changes who owns an account that people use today, so it is slow t
   `voided_by`, `retired_by`) on rows whose matching date is after the merge, and provider
   columns equal to P on rows created after the merge, in any table. It **excludes the records that later sites
   imported** (that is why later sites' mappings and exports are required).
-- Provider columns move only where they mean "who did it": `encounter_provider.provider_id`, `orders.orderer`,
-  `medication_dispense.dispenser`, `fhir_diagnostic_report_performers.provider_id` and
-  `appointmentscheduling_appointment_request.requested_by`. Provider columns that say whom a row is for or
-  belongs to (provider attributes, schedules, appointments, queue entries, room maps) are never moved and show as
-  `skipped_column` in the case2 file.
+- Provider columns move only where they mean "who did it" or "booked for": `encounter_provider.provider_id`,
+  `orders.orderer`, `medication_dispense.dispenser`, `fhir_diagnostic_report_performers.provider_id`,
+  `appointmentscheduling_appointment_request.requested_by`, and appointments booked since the merge:
+  `patient_appointment.provider_id`, `patient_appointment_provider.provider_id`,
+  `appointmentscheduling_appointment_request.provider_id` and `appointmentscheduling_appointment_block.provider_id`.
+  One of these on a table without `date_created` is not moved and shows as `nodate_column`. Provider columns for
+  standing set-up (provider attributes, provider schedules, appointment unavailability, queue entries, room maps)
+  are never moved and show as `skipped_column` in the case2 file.
 - The case2 file (`fix-case2-<time>.csv`: `site, username, item, name, count`) lists per case 2 group:
   `end_state` (`reset`, `retired` or `already_swapped`), `later_site` (each later site whose records are
   excluded; `count` is the number of that site's export entries excluded, 0 when it mapped nobody onto X / P),
@@ -260,7 +275,7 @@ is in the name (`fix-plan-cange-<time>.csv`).
 | `fix-problems-<time>.txt` | What stopped the run, as `<site> <username>: <reason>` (names, no passwords) | staff names: keep local |
 | `fix-plan-<time>.csv` | Per account and table: columns `site, username, case, group, table, column, source, rows` (counts, no uuids) | staff names: keep local |
 | `fix-changes-<time>.csv` | The same, for what an `--apply` committed | staff names: keep local |
-| `fix-summary-<time>.csv` | Per row: records moved per kind (patients, visits, encounters, obs, ...), from the export and since the merge | staff names: keep local |
+| `fix-summary-<time>.csv` | Per row: records moved per kind (patients, visits, encounters, obs, ...), from the export and since the merge; encounter providers voided since the merge and encounters with several provider rows; clinical references left on the wrong provider (`clinical_left_*`, should be 0) | staff names: keep local |
 | `fix-case2-<time>.csv` | Case 2 details (above) | staff names: keep local |
 | `fix-plan-<time>.sql` | The exact SQL, **with password hashes and salts** | **do not share** |
 | `fix-plan-<time>-entries.tsv` | The export entries the SQL loads (uuids and dates from patient exports) | **do not share** |
@@ -282,7 +297,7 @@ person by a private channel and delete the file afterwards.
 | Code | Meaning |
 | --- | --- |
 | 0 | Done (dry run, apply, verify with every check passed, lock, unlock) |
-| 1 | Problems found, nothing changed (see the problems file), or a `--verify` check failed, or a lock problem (bad name, unknown acting user, users left unlocked) |
+| 1 | Problems found, nothing changed (see the problems file), or clinical references left on the wrong provider after a dry run or apply (`WARNING` on screen, `clinical_left_*` in the summary; every group still ran, and an apply committed them), or a `--verify` check failed, or a lock problem (bad name, unknown acting user, users left unlocked) |
 | 2 | Bad command line, or `--confirm-db` is not the connected database |
 | 3 | The mysql command failed part way or the run was interrupted after the passwords file existed: groups that finished are committed (see the problems file and the passwords file's `status`) |
 | 4 | Database or unexpected error, or an output file exists already (`fix-error-<time>.txt` has the details) |
