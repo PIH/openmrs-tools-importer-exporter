@@ -61,6 +61,10 @@ class DbTest(IntegrationBase):
         self.assertNotIn(('users', 'person_id'), s.user_columns)
         self.assertIn('encounter', s.has_date_created)
         self.assertEqual(s.database, self.database)
+        self.assertEqual(s.primary_keys['user_property'], ['user_id', 'property'])
+        self.assertEqual(s.primary_keys['obs'], ['obs_id'])
+        self.assertIn('users', s.uuid_tables)
+        self.assertNotIn('user_role', s.uuid_tables)
 
     def test_unkeyed_audit_columns(self):
         self.db.run('create table mod_thing (id int primary key, creator int not null, '
@@ -1218,6 +1222,12 @@ class CliTest(CliBase):
         self.assertEqual(problems.stat().st_mode & 0o777, 0o600)
         self.assertIn('1146', problems.read_text())
         self.assertNoSecrets(*[r['temporary_password'] for r in pw])
+        # the change log of the committed group only, and its undo
+        log = self.read_csv(self.files('fix-log-')[0])
+        self.assertTrue(log)
+        self.assertEqual({r['grp'] for r in log}, {S.site_user_uuid})
+        self.assertIn('-- fix-user-mappings: undo of run', self.files('fix-undo-')[0].read_text())
+        self.assertIn('change log: %d row(s) in fix_user_mappings_log' % len(log), self.stdout)
 
     def test_cli_locked_users(self):
         import fix_user_mappings
@@ -1763,3 +1773,197 @@ class LockTest(CliBase):
         self.assertEqual({k: v[0] for k, v in u.items()}, {k: '0' for k in u})
         self.assertEqual(len(u), 5)
         self.assertFalse([k for k, v in u.items() if v[1] == lock.LOCK_REASON])
+
+
+class ChangeLogTest(CliBase):
+    """The per-row change log and undo (Task 14), through the CLI: the log holds exactly the changed rows, the undo
+    restores them, skips rows changed since, and a dry run leaves nothing behind."""
+
+    def snapshot(self):
+        """Every base table but the log, as {table: {primary key: {column: value}}} (values as mysql prints them)."""
+        import changelog
+        schema = db.discover_schema(self.db)
+        tables = [t for (t,) in self.db.run("select table_name from information_schema.tables where table_schema = "
+                                            "database() and table_type = 'BASE TABLE' order by table_name;")
+                  if t != changelog.LOG_TABLE]
+        out = {}
+        for t in tables:
+            cols = [c for (c,) in self.db.run("select column_name from information_schema.columns where table_schema "
+                                              "= database() and table_name = '%s' order by ordinal_position;" % t)]
+            pk = schema.primary_keys[t]
+            out[t] = {}
+            for r in self.db.run('select * from %s;' % t):
+                d = dict(zip(cols, r))
+                out[t][tuple(d[c] for c in pk)] = d
+        return out
+
+    def apply(self, include_case2=False):
+        code = self.run_cli(apply=True, confirm=self.database, include_case2=include_case2)
+        self.assertEqual(code, 0, self.stdout)
+        import re
+        self.run_id = re.search(r'^run id: (\S+)$', self.stdout, re.M).group(1)
+        import changelog
+        return changelog.read_log(self.db, self.run_id)
+
+    def replay(self, before, rows, after):
+        """Apply the log forward to `before`: each old value must be what the row held, and the end must be
+        `after` exactly (so every change was logged, and nothing else)."""
+        import copy
+        state = copy.deepcopy(before)
+        text = lambda v: None if v is None else v.decode('utf-8')
+        key_of = lambda r: (text(r.pk1_val),) + ((text(r.pk2_val),) if r.pk2_col else ())
+        for i, r in enumerate(rows):
+            key = key_of(r)
+            table = state[r.tbl]
+            if r.action == 'update':
+                self.assertEqual(table[key][r.col], text(r.old), (r.log_id, r.tbl, key, r.col))
+                table[key][r.col] = text(r.new)
+            elif r.action == 'delete':
+                self.assertEqual(table.pop(key)[r.col], text(r.old), (r.log_id, r.tbl, key))
+            else:
+                self.assertNotIn(key, table, (r.log_id, r.tbl))
+                if r.col:   # key and value (user_property): built from the log, it may change again later
+                    table[key] = dict(zip([r.pk1_col, r.pk2_col, r.col], key + (text(r.new),)))
+                else:       # a whole row: as it is after the run, with the run's later updates of it undone
+                    table[key] = dict(after[r.tbl][key])
+                    for later in reversed(rows[i + 1:]):
+                        if later.action == 'update' and later.tbl == r.tbl and key_of(later) == key:
+                            table[key][later.col] = text(later.old)
+                if r.row_uuid is not None:
+                    self.assertEqual(table[key]['uuid'], text(r.row_uuid))
+        self.assertEqual(state, after)
+
+    def undo(self, commit=True):
+        """Run the undo file written by the apply (its last line switched to COMMIT); return the UNDO lines."""
+        files = self.files('fix-undo-')
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
+        text = files[0].read_text()
+        self.assertTrue(text.endswith('ROLLBACK;\n'))
+        if commit:
+            text = text[:-len('ROLLBACK;\n')] + 'COMMIT;\n'
+        out = self.db.run(text)
+        return db.tagged(out, 'UNDO'), db.tagged(out, 'UNDO-TOTAL')[0]
+
+    def check_run(self, include_case2=False, actions_expected=()):
+        before = self.snapshot()
+        rows = self.apply(include_case2)
+        after = self.snapshot()
+        self.assertGreater(len(rows), 20)
+        self.assertEqual({r.run_id for r in rows}, {self.run_id})
+        for action in actions_expected:
+            self.assertIn(action, {(r.action, r.tbl) for r in rows})
+        self.replay(before, rows, after)                         # (a)
+        self.assertIn('change log: %d row(s) in fix_user_mappings_log' % len(rows), self.stdout)
+        lines, total = self.undo()                               # (b)
+        self.assertEqual(total, [str(len(rows)), str(len(rows))])
+        self.assertTrue(all(l[-2] == l[-1] for l in lines), [l for l in lines if l[-2] != l[-1]])
+        self.assertEqual(self.snapshot(), before)
+        return rows
+
+    def as_case1(self):
+        csv = self.site.csv_path
+        csv.write_text(csv.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+
+    def test_case1_log_matches_and_undo_restores(self):
+        self.as_case1()
+        rows = self.check_run(actions_expected=[('update', 'encounter'), ('update', 'encounter_provider'),
+                                                ('insert', 'users'), ('insert', 'person'), ('insert', 'provider'),
+                                                ('insert', 'user_property'), ('insert', 'person_name')])
+        self.assertNotIn('retired', {r.col for r in rows if r.tbl == 'users'})   # X not reactivated: not retired
+
+    def test_case2_with_swap_log_matches_and_undo_restores(self):
+        self.db.run(fake_site.add_sspe(self.site)
+                    + "insert into user_property values (3, 'loginAttempts', '4');")
+        rows = self.check_run(include_case2=True,
+                              actions_expected=[('update', 'users'), ('delete', 'user_property'),
+                                                ('insert', 'user_role'), ('insert', 'user_property'),
+                                                ('update', 'encounter')])
+        self.assertTrue({'username', 'password', 'salt', 'secret_answer'} <= {r.col for r in rows if r.tbl == 'users'})
+        self.assertIn('since-merge', self.files('fix-changes-')[0].read_text(encoding='utf-8-sig'))
+
+    def test_reactivated_case1_log_matches_undo_restores_and_csv_redacts(self):
+        self.as_case1_with_hsn()
+        rows = self.check_run(actions_expected=[('update', 'users'), ('delete', 'user_property')])
+        self.assertTrue({'retired', 'password', 'salt', 'retire_reason'}
+                        <= {r.col for r in rows if r.tbl == 'users' and r.pk1_val == b'3'})
+        # (e) the CSV: secrets redacted, everything else as logged
+        path = self.files('fix-log-')[0]
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        text = path.read_bytes()
+        self.assertTrue(text.startswith(b'\xef\xbb\xbf'))
+        for secret in (fake_site.SITE_PASSWORD_HASH, fake_site.SITE_PASSWORD_SALT, 'made-up-secret'):
+            self.assertNotIn(secret.encode(), text)
+        log = self.read_csv(path)
+        self.assertEqual(list(log[0]), changelog_columns())
+        self.assertEqual(len(log), len(rows))
+        pw = [r for r in log if r['tbl'] == 'users' and r['col'] == 'password' and r['pk1_val'] == '3']
+        self.assertEqual([(r['old_value'], r['new_value']) for r in pw], [('(secret)', '(secret)')])
+        totp = [r for r in log if r['pk2_val'] == 'authentication.totp.secret']
+        self.assertEqual([(r['action'], r['old_value']) for r in totp], [('delete', '(secret)')])
+        reason = [r for r in log if r['col'] == 'retire_reason']
+        self.assertEqual(reason[0]['new_value'], actions.REACTIVATED_REASON)
+        # the database keeps the real values (for the undo)
+        self.assertEqual(self.db.run("select old_value from fix_user_mappings_log where tbl = 'users' and col = "
+                                     "'password' and pk1_val = '3';"), [[fake_site.SITE_PASSWORD_HASH]])
+
+    def test_undo_skips_a_row_changed_since_and_reports_it(self):
+        self.as_case1()
+        S = fake_site.FakeSite
+        before = self.snapshot()
+        self.apply()
+        self.db.run("update encounter set creator = 4 where uuid = '%s';" % S.enc1_uuid)   # changed after the run
+        lines, total = self.undo()
+        skipped = [l for l in lines if l[-2] != l[-1]]
+        self.assertEqual(len(skipped), 1)
+        self.assertEqual(skipped[0][2:5], ['update', 'encounter', 'creator'])
+        self.assertEqual(int(skipped[0][-2]) - int(skipped[0][-1]), 1)
+        self.assertEqual(int(total[0]) - int(total[1]), 1)
+        after = self.snapshot()
+        self.assertEqual(after['encounter'][('1',)]['creator'], '4')
+        after['encounter'][('1',)]['creator'] = before['encounter'][('1',)]['creator']
+        self.assertEqual(after, before)
+
+    def test_undo_file_rolls_back_by_default(self):
+        self.as_case1()
+        self.apply()
+        after = self.snapshot()
+        lines, total = self.undo(commit=False)
+        self.assertEqual(total[0], total[1])
+        self.assertEqual(self.snapshot(), after)
+
+    def test_dry_run_leaves_no_log_and_counts_what_apply_writes(self):
+        self.as_case1()
+        self.assertEqual(self.run_cli(), 0, self.stdout)          # (d)
+        import re
+        n = int(re.search(r'^change log: (\d+) row\(s\) would be written', self.stdout, re.M).group(1))
+        self.assertGreater(n, 20)
+        self.assertEqual(self.db.run("select count(*) from information_schema.tables where table_schema = database() "
+                                     "and table_name = 'fix_user_mappings_log';"), [['0']])
+        summary = self.read_csv(self.files('fix-summary-')[0])
+        self.assertEqual(sum(int(r['log_rows']) for r in summary), n)
+        import time
+        time.sleep(1.1)   # a new time stamp for the apply's file names
+        self.assertEqual(len(self.apply()), n)
+
+    def test_write_undo_again_is_read_only(self):
+        self.as_case1()
+        self.apply()
+        first = self.files('fix-undo-')[0].read_text()
+        before = self.snapshot()
+        self.assertEqual(self.run_cli('--write-undo', self.run_id), 0, self.stdout)
+        self.assertEqual(self.snapshot(), before)
+        again = self.files('fix-undo-of-%s-' % self.run_id)
+        self.assertEqual(len(again), 1)
+        self.assertEqual(again[0].read_text(), first)
+        self.assertEqual(again[0].stat().st_mode & 0o777, 0o600)
+        self.assertEqual(len(self.files('fix-log-of-%s-' % self.run_id)), 1)
+        self.assertEqual(self.run_cli('--write-undo', '20000101-000000'), 1, self.stdout)
+        self.assertIn('no change log rows', self.stdout)
+        self.assertEqual(self.run_cli('--write-undo', self.run_id, apply=True, confirm=self.database), 2)
+        self.assertNoSecrets()
+
+
+def changelog_columns():
+    import changelog
+    return changelog.LOG_COLUMNS

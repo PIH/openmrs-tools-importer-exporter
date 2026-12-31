@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).parent / 'tests'))
 
 import actions
+import changelog
 import checks
 import fake_site
 import inputs
@@ -30,8 +31,14 @@ def schema():
              for c in ('creator', 'changed_by', 'voided_by', 'retired_by')]
     pairs = {(t, c): {'creator': 'date_created', 'changed_by': 'date_changed', 'voided_by': 'date_voided',
                       'retired_by': 'date_retired'}[c] for t, c in users}
+    pks = {t: [t + '_id'] for t in ('encounter', 'obs', 'concept', 'person_address', 'encounter_provider', 'patient',
+                                    'orders', 'users', 'person', 'person_name', 'person_attribute', 'provider',
+                                    'visit', 'notification')}
+    pks.update({'orders': ['order_id'], 'users': ['user_id'], 'user_property': ['user_id', 'property'], 'user_role': ['user_id', 'role']})
     return Schema(users, [('encounter_provider', 'provider_id'), ('orders', 'orderer')], pairs,
-                  {'encounter', 'obs', 'concept'}, 'db')
+                  {'encounter', 'obs', 'concept'}, 'db', primary_keys=pks,
+                  uuid_tables={'encounter', 'obs', 'concept', 'users', 'person', 'person_name', 'person_attribute',
+                               'provider', 'orders', 'encounter_provider', 'person_address'})
 
 
 def entry(table, key, column='creator', value=SU, date=L):
@@ -388,7 +395,7 @@ class SwapTest(unittest.TestCase):
         for prop in ('authentication.secondaryType', 'authentication.totp.secret', 'allowedVisitLocations',
                      'defaultLocale'):
             self.assertIn("'%s'" % prop, sql)
-        self.assertIn('INSERT IGNORE INTO user_role', sql)
+        self.assertIn('INSERT INTO user_role (user_id, role) SELECT @new_user, x.role FROM user_role x', sql)
         self.assertIn("'swap', ROW_COUNT();", sql)
         self.assertNotIn("'account'", sql)
         self.assertIn('retired = 1', sql)
@@ -478,6 +485,18 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(set(excluded), {S.hsn_user_uuid, S.hsn_provider_uuid, S.sspe_user_uuid,
                                          S.sspe_provider_uuid})
 
+    def test_every_change_of_a_plan_is_logged(self):
+        g = self.load(add_hsn=True, add_sspe=True)
+        for state in ({}, {'retired_before_merge': True}):
+            plan = self.plan(g, **state)
+            self.assertEqual(unlogged(plan.sql), [], state)
+            self.assertNotIn('NOW()', plan.sql.replace('IFNULL(@fix_now, NOW())', ''))
+            self.assertGreater(plan.sql.count('INSERT INTO fix_user_mappings_log'), 20)
+        g = self.load(csv=('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        plan = self.plan(g, retired_before_merge=True)
+        self.assertIn(actions.REACTIVATED_REASON, plan.sql)
+        self.assertEqual(unlogged(plan.sql), [])
+
     def test_case2_retired_before_has_no_password(self):
         g = self.load()
         self.assertEqual(self.plan(g, retired_before_merge=True).passwords, [])
@@ -566,6 +585,146 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan.sql.count('INSERT INTO users'), 1)
 
 
+DATA = re.compile(r'^(UPDATE|DELETE(?: \w+)? FROM|INSERT INTO|INSERT IGNORE INTO) (\w+)')
+LOG_ROW = re.compile(r"SELECT DISTINCT @fix_run, '[^']*', '(\w+)', '(\w+)'")
+
+
+def statements(sql):
+    return [l for l in sql.split('\n') if l and not l.startswith('--')]
+
+
+def _change(line):
+    """(action, table) of a data statement, or None (log rows, fix_entry and other statements)."""
+    m = DATA.match(line)
+    if not m or m.group(2) in ('fix_user_mappings_log', 'fix_entry') and not line.startswith('UPDATE fix_entry'):
+        return None
+    table = re.findall(r'STRAIGHT_JOIN (\w+) t ON', line)[0] if line.startswith('UPDATE fix_entry') else m.group(2)
+    return {'UPDATE': 'update', 'INSERT INTO': 'insert', 'INSERT IGNORE INTO': 'insert'}.get(m.group(1), 'delete'), table
+
+
+def unlogged(sql):
+    """Data statements of `sql` without their log rows: an UPDATE / DELETE needs a log statement of its table
+    between it and the previous data statement, an INSERT one between it and the next (or, for the role copy, just
+    before it)."""
+    lines = statements(sql)
+    bad = []
+    for i, line in enumerate(lines):
+        change = _change(line)
+        if not change:
+            continue
+        step = 1 if change[0] == 'insert' else -1
+        j, found = i + step, False
+        while 0 <= j < len(lines) and not _change(lines[j]):
+            m = LOG_ROW.search(lines[j])
+            found = found or bool(m and m.groups() == change)
+            j += step
+        if not found and change[0] == 'insert':
+            m = LOG_ROW.search(lines[i - 1])
+            found = bool(m and m.groups() == change)
+        if not found:
+            bad.append(line[:80])
+    return bad
+
+
+class ChangeLogSqlTest(unittest.TestCase):
+    """Every data statement gets its log rows, from the same FROM / WHERE; NOW() is @fix_now."""
+
+    def setUp(self):
+        self.log = changelog.ChangeLog(schema())
+
+    def test_export_moves_log_before_each_update(self):
+        entries = [entry('obs', ('o1',)), entry('orders', ('o1',), 'orderer', SP)]
+        sql = actions.export_moves_sql(GRP, schema(), 3, 7, entries, MERGE_AT, log=self.log)
+        lines = statements(sql)
+        self.assertTrue(lines[0].startswith('INSERT INTO fix_user_mappings_log'), lines[0])
+        update = lines[1]
+        self.assertTrue(update.startswith('UPDATE fix_entry e STRAIGHT_JOIN obs t ON t.uuid = e.k1 SET t.creator = '
+                                          '@new_user WHERE '), update)
+        where = update.split(' WHERE ', 1)[1].rstrip(';')
+        self.assertIn("'update', 'obs', 'obs_id', t.obs_id, NULL, NULL, t.uuid, 'creator', t.creator, @new_user, "
+                      "@fix_now FROM fix_entry e STRAIGHT_JOIN obs t ON t.uuid = e.k1 WHERE %s AND NOT " % where,
+                      lines[0])
+        self.assertEqual(unlogged(sql), [])
+        self.assertEqual(actions.export_moves_sql(GRP, schema(), 3, 7, entries, MERGE_AT).count('fix_user_mappings_log'), 0)
+
+    def test_since_merge_moves_logged(self):
+        sql = actions.since_merge_moves_sql(GRP, account_schema(), 3, 7, MERGE, EXCL, log=self.log)
+        update = [l for l in statements(sql) if l.startswith('UPDATE encounter t SET t.creator')][0]
+        where = update.split(' WHERE ', 1)[1].rstrip(';')
+        self.assertIn("'creator', t.creator, @new_user, @fix_now FROM encounter t WHERE %s AND NOT" % where, sql)
+        self.assertEqual(unlogged(sql), [])
+
+    def test_retire_and_wipe_logged(self):
+        sql = actions.retire_and_wipe_sql(3, 'admin', actions.REACTIVATED_REASON, GRP, log=self.log)
+        self.assertEqual(unlogged(sql), [])
+        logged = re.findall(r"'update', 'users', 'user_id', t\.user_id, NULL, NULL, t\.uuid, '(\w+)'", sql)
+        self.assertEqual(logged, ['retired', 'retired_by', 'date_retired', 'retire_reason', 'password', 'salt',
+                                  'secret_question', 'secret_answer', 'changed_by', 'date_changed'])
+        self.assertIn("'delete', 'user_property', 'user_id', t.user_id, 'property', t.property, NULL, "
+                      "'property_value', t.property_value", sql)
+        self.assertNotIn('NOW()', sql.replace('IFNULL(@fix_now, NOW())', ''))
+        self.assertIn('date_retired = @fix_now', sql)
+
+    def test_swap_logged(self):
+        for retired, reset in ((True, None), (False, ('HASH', 'SALT'))):
+            sql = actions.swap_sql(3, 'rjeanty', 'rjeanty-central', 'admin', retired, reset, GRP, log=self.log)
+            self.assertEqual(unlogged(sql), [], retired)
+            self.assertNotIn('NOW()', sql.replace('IFNULL(@fix_now, NOW())', ''))
+            self.assertNotIn('INSERT IGNORE', sql)
+        # the roles: logged (keys that do not exist yet) just before a plain insert of exactly those
+        lines = statements(sql)
+        i = [n for n, l in enumerate(lines) if l.startswith('INSERT INTO user_role')][0]
+        self.assertIn("'insert', 'user_role', 'user_id', @new_user, 'role', x.role", lines[i - 1])
+        cond = 'x.user_id = 3 AND NOT EXISTS (SELECT 1 FROM user_role n WHERE n.user_id = @new_user AND n.role = x.role)'
+        self.assertIn('FROM user_role x WHERE %s;' % cond, lines[i - 1])
+        self.assertEqual(lines[i], 'INSERT INTO user_role (user_id, role) SELECT @new_user, x.role FROM user_role x '
+                                   'WHERE %s;' % cond)
+        # the username renames and X's login log each changed column
+        for col in ('username', 'password', 'salt', 'secret_question', 'secret_answer', 'changed_by', 'date_changed'):
+            self.assertIn("'%s', t.%s" % (col, col), sql)
+        self.assertIn("'x_force'", sql)
+
+    def test_create_account_logged_after_each_insert(self):
+        row = Row('cange', 'rjeanty', '1', 'rjeanty-cange', '', '', 'c', 'cp', SU, 'sp', SP)
+        site = Site('cange', None, [], None, 'loc', None)
+        user = {'person': {'gender': 'F', 'names': [{'givenName': 'Rosaline', 'uuid': 'n1'}, {'givenName': 'R'}],
+                           'attributes': [{'value': '37123456', 'uuid': 'a1', 'attributeType': {'uuid': 't1'}}]},
+                'roles': [{'uuid': 'r1'}]}
+        sql = actions.create_account_sql(row, site, user, 'admin', 'n', 'pw', 'salt', '5-9', group_key=GRP,
+                                         export_provider={'providerRole': 'pr'}, log=self.log)
+        self.assertEqual(unlogged(sql), [])
+        self.assertNotIn('NOW()', sql.replace('IFNULL(@fix_now, NOW())', ''))
+        lines = statements(sql)
+        # each id is taken from LAST_INSERT_ID() before a log INSERT changes it
+        for var, table in (('@new_person', 'person'), ('@new_user', 'users'), ('@new_provider', 'provider')):
+            i = lines.index('SET %s = LAST_INSERT_ID();' % var)
+            self.assertIn("'insert', '%s'" % table, lines[i + 1])
+            self.assertIn('WHERE t.%s_id = %s;' % ({'users': 'user'}.get(table, table), var), lines[i + 1])
+        self.assertIn("FROM person_name t WHERE t.person_id = @new_person AND t.uuid = 'n1';", sql)
+        self.assertIn("SET @fix_uuid = UUID();", sql)
+        self.assertIn("FROM person_name t WHERE t.person_id = @new_person AND t.uuid = @fix_uuid;", sql)
+        self.assertIn("FROM person_attribute t WHERE t.person_id = @new_person AND t.uuid = 'a1';", sql)
+        self.assertIn("FROM user_role t WHERE t.user_id = @new_user;", sql)
+        self.assertIn("'property_value', NULL, t.property_value, @fix_now FROM user_property t WHERE t.user_id = "
+                      "@new_user;", sql)
+
+    def test_reuse_logs_the_provider_only_if_it_inserts_one(self):
+        row = Row('cange', 'rjeanty', '1', 'rjeanty-cange', '', '', 'c', 'cp', SU, 'sp', SP)
+        site = Site('cange', None, [], None, 'loc', None)
+        sql = actions.reuse_account_sql(row, 'r', site, 'admin', group_key=GRP, log=self.log)
+        self.assertEqual(unlogged(sql), [])
+        lines = statements(sql)
+        i = [n for n, l in enumerate(lines) if l.startswith('INSERT INTO provider')][0]
+        self.assertEqual(lines[i - 1], 'SET @fix_insert = (@new_provider IS NULL);')
+        self.assertIn("FROM provider t WHERE t.uuid = '%s' AND @fix_insert = 1;" % SP, sql)
+
+    def test_wide_primary_key_refused_at_plan_time(self):
+        s = schema()
+        s.primary_keys['obs'] = ['a', 'b', 'c']
+        with self.assertRaisesRegex(ValueError, 'obs: primary key has 3 columns'):
+            actions.export_moves_sql(GRP, s, 3, 7, [entry('obs', ('o1',))], MERGE_AT, log=changelog.ChangeLog(s))
+
+
 class RunScriptTest(unittest.TestCase):
     def plans(self):
         e = entry('obs', ('o1',))
@@ -592,6 +751,30 @@ class RunScriptTest(unittest.TestCase):
         sql = actions.run_script(self.plans(), apply=False)
         self.assertEqual(sql.count('ROLLBACK;'), 2)
         self.assertNotIn('COMMIT', sql)
+
+    def test_change_log_table_run_id_time_and_counts(self):
+        apply = actions.run_script(self.plans(), apply=True, run_id='20261230-101500-cange')
+        dry = actions.run_script(self.plans(), apply=False, run_id='20261230-101500-cange')
+        # --apply: the real table before the first transaction (DDL commits); dry run: a temporary one
+        self.assertLess(apply.index("'CREATE TABLE IF NOT EXISTS fix_user_mappings_log"),
+                        apply.index('START TRANSACTION;'))
+        self.assertNotIn('CREATE TEMPORARY TABLE IF NOT EXISTS fix_user_mappings_log', apply)
+        self.assertIn("'CREATE TEMPORARY TABLE IF NOT EXISTS fix_user_mappings_log", dry)
+        self.assertNotIn("'CREATE TABLE IF NOT EXISTS fix_user_mappings_log", dry)
+        for sql in (apply, dry):
+            self.assertIn("SET @fix_run = '20261230-101500-cange';", sql)
+            self.assertIn('SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;', sql)
+            self.assertEqual(sql.count('START TRANSACTION;\nSET @fix_now = NOW();\nSET @fix_log_from = (SELECT '
+                                       'IFNULL(MAX(log_id), 0) FROM fix_user_mappings_log);\n'), 2)
+            k1 = sql[:sql.index("SELECT 'DONE', 'k1';")]
+            logrows = k1.index("SELECT 'LOGROWS', grp, COUNT(*) FROM fix_user_mappings_log WHERE log_id > "
+                               "@fix_log_from AND run_id = @fix_run GROUP BY grp;")
+            self.assertLess(logrows, k1.rindex('COMMIT;' if sql is apply else 'ROLLBACK;'))
+        self.assertEqual(actions.run_script(self.plans(), apply=True).count('SET @fix_run'), 1)
+
+    def test_parse_log_rows(self):
+        d = actions.parse_details([['LOGROWS', 'k1', '12'], ['LOGROWS', 'k1:hsn', '3']])
+        self.assertEqual(d.log_rows, {'k1': 12, 'k1:hsn': 3})
 
     def test_entries_note(self):
         sql = actions.run_script(self.plans(), apply=False, entries_note='plan-entries.tsv')

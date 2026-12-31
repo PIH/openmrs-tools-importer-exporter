@@ -18,6 +18,15 @@ class DbUnitTest(unittest.TestCase):
         self.assertIn('1062', cm.exception.message)
         self.assertNotIn('rjeanty', cm.exception.message)
 
+    def test_discover_primary_keys_and_uuid_tables(self):
+        rows = [['db', 'openmrs'], ['fk', 'obs', 'creator', 'users'], ['pk', 'obs', 'obs_id', '1'],
+                ['pk', 'user_role', 'role', '2'], ['pk', 'user_role', 'user_id', '1'], ['uuid', 'obs']]
+        with mock.patch.object(db.Mysql, 'run', return_value=rows) as run:
+            s = db.discover_schema(db.Mysql('mysql x'))
+        self.assertEqual(s.primary_keys, {'obs': ['obs_id'], 'user_role': ['user_id', 'role']})
+        self.assertEqual(s.uuid_tables, {'obs'})
+        self.assertIn("constraint_name = 'PRIMARY'", run.call_args[0][0])
+
 
 if __name__ == '__main__':
     unittest.main()

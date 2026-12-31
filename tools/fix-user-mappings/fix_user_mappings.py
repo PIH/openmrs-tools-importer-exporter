@@ -7,6 +7,10 @@ to files (mode 600) in --out; the screen shows counts only, never usernames or p
 
 --verify checks an applied run instead (read-only) and writes fix-verify-<time>.csv.
 
+Every change is logged row by row in the table fix_user_mappings_log (run id: the time stamp, plus the site with
+--site), in the same transaction; after an --apply the run's log goes to fix-log-<time>.csv (secrets redacted) and
+its undo script to fix-undo-<time>.sql. --write-undo RUN_ID writes both again for an earlier run (read-only).
+
 --lock-users retires every active user except the acting user, ccIntegrationUser and the --keep names, before the
 fix; --unlock-users brings exactly those back afterwards (both need --confirm-db; counts only on screen).
 
@@ -29,6 +33,7 @@ from typing import Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import actions
+import changelog
 import checks
 import db
 import inputs
@@ -126,7 +131,8 @@ def plan_lines(plans, counts) -> List[list]:
 def summary_rows(plans, counts, details: Optional[actions.Details] = None) -> List[list]:
     """One line per row: site, username, case, then per kind <kind>_export and <kind>_since_merge (case 2 only),
     then the EP_REPORTS counts (EPCHANGED, EPAMBIG, EPLATE), then per CLINICAL_LEFT column the row's export entries still
-    on the wrong provider after its moves (blank when the run reported none, e.g. the column is not in the schema).
+    on the wrong provider after its moves (blank when the run reported none, e.g. the column is not in the schema),
+    then log_rows: the change log rows written under the row's label (the account changes are under the owner's).
     details: parse_details of the run. Case 2 rows first."""
     details = details or actions.Details({}, {}, {})
     out = []
@@ -147,6 +153,7 @@ def summary_rows(plans, counts, details: Optional[actions.Details] = None) -> Li
             line += [details.ep_changed.get(label, ''), details.ep_ambiguous.get(label, ''),
                      details.ep_late.get(label, '')]
             line += [left.get(tc, '') for tc in actions.CLINICAL_COLUMNS]
+            line.append(details.log_rows.get(label, 0))
             out.append(line)
     out.sort(key=lambda l: l[2] != '2')   # stable: case 2 first
     return out
@@ -160,19 +167,24 @@ CLINICAL_LEFT = ['clinical_left_encounter_provider', 'clinical_left_orderer', 'c
 # EPLATE (actions.ep_late_sql): export encounter providers left on P because their row is after the merge window
 EP_REPORTS = ['encounter_providers_voided_since_merge', 'encounters_with_several_provider_rows',
               'encounter_providers_after_window']
+# LOGROWS (actions.run_script): the change log rows the row's moves wrote (a dry run: would write)
 SUMMARY_HEADER = (['site', 'username', 'case'] + [c for k in KIND_NAMES for c in (k + '_export', k + '_since_merge')]
-                  + EP_REPORTS + CLINICAL_LEFT)
+                  + EP_REPORTS + CLINICAL_LEFT + ['log_rows'])
+
+
+def _column_sums(summary: List[list], names: List[str]) -> Tuple[int, ...]:
+    idx = [SUMMARY_HEADER.index(n) for n in names]
+    return tuple(sum(l[i] for l in summary if l[i] != '') for i in idx)
 
 
 def clinical_left_total(summary: List[list]) -> int:
     """The sum of the CLINICAL_LEFT columns of summary_rows."""
-    return sum(v for l in summary for v in l[-len(CLINICAL_LEFT):] if v != '')
+    return sum(_column_sums(summary, CLINICAL_LEFT))
 
 
 def ep_report_totals(summary: List[list]) -> Tuple[int, ...]:
     """The sums of the EP_REPORTS columns of summary_rows."""
-    i = len(SUMMARY_HEADER) - len(CLINICAL_LEFT) - len(EP_REPORTS)
-    return tuple(sum(l[i + j] for l in summary if l[i + j] != '') for j in range(len(EP_REPORTS)))
+    return _column_sums(summary, EP_REPORTS)
 
 
 def case2_rows(plans, states, details, skipped: List[inputs.Group]) -> List[list]:
@@ -248,6 +260,8 @@ def _parser() -> argparse.ArgumentParser:
     ap.add_argument('--unlock-users', action='store_true',
                     help='un-retire the users that --lock-users retired (needs --confirm-db)')
     ap.add_argument('--keep', action='append', default=[], metavar='USER', help='with --lock-users: also stay active')
+    ap.add_argument('--write-undo', metavar='RUN_ID',
+                    help='write the change log CSV and undo script of an earlier --apply run again (read-only)')
     ap.add_argument('--out', type=Path, help='directory for the output files (default: the settings file\'s)')
     return ap
 
@@ -272,6 +286,11 @@ def main(argv=None) -> int:
             ap.error('--keep only goes with --lock-users')
     elif args.keep:
         ap.error('--keep only goes with --lock-users')
+    if args.write_undo is not None:
+        if args.apply or args.verify or args.include_case2 or args.lock_users or args.unlock_users:
+            ap.error('--write-undo does not go with --apply, --verify, --include-case2 or --lock-users / --unlock-users')
+        if not changelog.valid_run_id(args.write_undo):
+            ap.error('--write-undo needs a run id as shown by the run (letters, digits, - and _)')
     out_dir = args.out or args.settings.resolve().parent
     stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
     state: Dict[str, bool] = {}
@@ -318,6 +337,7 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
         return _lock(args, settings)
     out_dir.mkdir(parents=True, exist_ok=True)
     mid = '-%s' % args.site if args.site else ''
+    run_id = stamp + mid   # the change log's run_id
 
     def name(kind: str, ext: str = 'csv', suffix: str = '') -> Path:
         if kind == 'passwords':
@@ -326,9 +346,12 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
 
     plan_stem = name('plan', 'csv').stem
     entries_name = '%s-entries.tsv' % plan_stem
-    outputs = ([name('verify'), name('problems', 'txt')] if args.verify else
+    undo_names = (out_dir / ('fix-log-of-%s-%s.csv' % (args.write_undo, stamp)),
+                  out_dir / ('fix-undo-of-%s-%s.sql' % (args.write_undo, stamp))) if args.write_undo else ()
+    outputs = ([name('verify'), name('problems', 'txt')] if args.verify else list(undo_names) if args.write_undo else
                [name(k, e) for k, e in (('plan', 'csv'), ('plan', 'sql'), ('summary', 'csv'), ('case2', 'csv'),
-                                        ('changes', 'csv'), ('passwords', 'csv'), ('problems', 'txt'))]
+                                        ('changes', 'csv'), ('passwords', 'csv'), ('problems', 'txt'),
+                                        ('log', 'csv'), ('undo', 'sql'))]
                + [out_dir / entries_name])
     for existing in outputs:
         if existing.exists():
@@ -344,6 +367,9 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
         _write(path, text)
         written.append(path.name)
 
+    if args.write_undo:
+        return _write_undo(args.write_undo, db.Mysql(args.mysql), args.confirm_db, undo_names, write_csv, write_text,
+                           written)
     rows = [r for s in settings.sites.values() for r in inputs.load_rows(s)]
     problems = inputs.offline_problems(rows, settings)
     groups = inputs.build_groups([r for r in rows if r.central_user_uuid], settings)
@@ -379,8 +405,12 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     t = phase('reading exports', t)
     plans = actions.build_plans(selected, states, settings, schema, entries, max_id,
                                 lock_reason=LOCK_REASON if locked else None, all_groups=groups)
-    script = actions.run_script(plans, args.apply)
-    sql_text = actions.run_script(plans, args.apply, entries_note=entries_name)
+    script = actions.run_script(plans, args.apply, run_id=run_id)
+    sql_text = actions.run_script(plans, args.apply, entries_note=entries_name, run_id=run_id)
+    print('run id: %s' % run_id)
+    if args.apply and changelog.read_log(mysql, run_id):
+        print('the change log already has run id %s; nothing was changed. Wait a second and run again.' % run_id)
+        return 4
     pw_path = name('passwords')
     pw_header = ['username', 'temporary_password', 'status']
     if args.apply:
@@ -411,6 +441,14 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
                                        for plan in plans for u, p in plan.passwords], replace=True)
         if not interrupted:
             write_csv(name('changes'), PLAN_COLUMNS, plan_lines(finished, counts))
+        # the committed groups' log rows, also after a failure or an interrupt
+        try:
+            log_rows: Optional[List[changelog.LogRow]] = changelog.read_log(mysql, run_id)
+        except (db.MysqlError, OSError):
+            log_rows = None
+        if log_rows is not None:
+            write_csv(name('log'), changelog.LOG_COLUMNS, changelog.csv_rows(log_rows))
+            write_text(name('undo', 'sql'), changelog.undo_sql(log_rows, run_id))
     write_text(out_dir / entries_name, ''.join(
         '%s\t%s\t%s\t%s\t%s\t%s\n' % (grp, e.table, '|'.join(e.key), e.column, e.site_value, e.date)
         for p in plans for grp, e in p.entries))
@@ -448,6 +486,15 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
         print('NOTE: %d encounter provider(s) from the site exports are on the wrong provider but were created '
               'after the merge window; check merge_time for %s and whether its import finished within 2 days of '
               'it (see README)' % (late, ', '.join(sites)))
+    if not args.apply:
+        print('change log: %d row(s) would be written (dry run, rolled back; run id %s)'
+              % (sum(_column_sums(summary, ['log_rows'])), run_id))
+    elif log_rows is None:
+        print('change log: could not be read back; write the log CSV and undo script later with --write-undo %s'
+              % run_id)
+    else:
+        print('change log: %d row(s) in %s, run id %s; undo script %s (do not share)'
+              % (len(log_rows), changelog.LOG_TABLE, run_id, name('undo', 'sql').name))
     clinical_left = clinical_left_total(summary)
     if clinical_left:
         print('WARNING: %d clinical provider reference(s) from the site exports are still on the wrong provider '
@@ -456,6 +503,26 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     for label, secs in timings.items():
         print('%s: %.1f s' % (label, secs))
     return 3 if error is not None or interrupted else 1 if clinical_left else 0
+
+
+def _write_undo(run_id: str, mysql: db.Mysql, confirm_db: Optional[str], paths, write_csv, write_text,
+                written) -> int:
+    """--write-undo: read-only; the run's log rows to the log CSV (redacted) and the undo script. Exit 1 if the
+    run has no log rows."""
+    database = mysql.run('SELECT DATABASE()')[0][0]
+    print('connected database: %s' % database)
+    if confirm_db and confirm_db != database:
+        print('--confirm-db does not match the connected database; nothing was written.')
+        return 2
+    rows = changelog.read_log(mysql, run_id)
+    if not rows:
+        print('no change log rows for run id %s in %s' % (run_id, changelog.LOG_TABLE))
+        return 1
+    write_csv(paths[0], changelog.LOG_COLUMNS, changelog.csv_rows(rows))
+    write_text(paths[1], changelog.undo_sql(rows, run_id))
+    print('change log: %d row(s) for run id %s; undo script %s (do not share)' % (len(rows), run_id, paths[1].name))
+    print('files: %s' % ', '.join(written))
+    return 0
 
 
 def _lock(args, settings) -> int:

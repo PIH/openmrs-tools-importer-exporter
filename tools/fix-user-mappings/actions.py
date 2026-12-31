@@ -6,6 +6,10 @@ Each function returns SQL text. The fix_entry temporary table and the @acting, @
 variables live in one mysql session, so the caller sends a group's SQL as one script. Statements that move
 rows are followed by SELECT 'COUNT', '<group>', '<table>', '<column>', '<source>', ROW_COUNT().
 
+With `log` (a changelog.ChangeLog; plan_group always passes one) every data-changing statement also writes its
+rows to fix_user_mappings_log in the same transaction (see changelog). Times are @fix_now (set once per group by
+run_script), not NOW(), so the log holds the exact value the change wrote.
+
 plan_group puts one group's statements together (skipping what an earlier run did), run_script runs each group
 in its own transaction (COMMIT with --apply, ROLLBACK for a dry run), and parse_counts / parse_details read the
 output back.
@@ -18,6 +22,7 @@ from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
 from zoneinfo import ZoneInfo
 
+from changelog import ChangeLog, table_sql as log_table_sql, LOG_TABLE
 from checks import TargetState
 from db import Schema
 from exports import Entry, collect_entries, layout_columns, mapped_file
@@ -105,7 +110,14 @@ def _s(value) -> str:
 
 
 def _acting(acting_user: str) -> str:
-    return 'SET @acting = (SELECT user_id FROM users WHERE username = %s);\n' % _s(acting_user)
+    """Sets @acting, and @fix_now (the time new and changed rows get) unless run_script has set it."""
+    return ('SET @acting = (SELECT user_id FROM users WHERE username = %s);\n' % _s(acting_user)
+            + 'SET @fix_now = IFNULL(@fix_now, NOW());\n')
+
+
+def _log(log: Optional[ChangeLog], method: str, *args, **kwargs) -> str:
+    """The log SQL of a change ('' without a log)."""
+    return getattr(log, method)(*args, **kwargs) if log else ''
 
 
 def _count(group_key: str, table: str, column: str, source: str) -> str:
@@ -156,26 +168,27 @@ def load_entries_sql(entries: List[Entry], group_key: str) -> str:
 
 
 def _join(table: str) -> str:
-    """UPDATE fix_entry e STRAIGHT_JOIN <table> t, by its record key (see load_entries_sql).
+    """fix_entry e STRAIGHT_JOIN <table> t, by its record key (see load_entries_sql): the FROM of an export move.
 
     STRAIGHT_JOIN keeps fix_entry first, so the target table is reached through its uuid (or parent) key.
     """
     if table == 'patient':
-        return ('UPDATE fix_entry e STRAIGHT_JOIN person k ON k.uuid = e.k1 '
+        return ('fix_entry e STRAIGHT_JOIN person k ON k.uuid = e.k1 '
                 'STRAIGHT_JOIN patient t ON t.patient_id = k.person_id')
     if table == 'person_address':
-        return ('UPDATE fix_entry e STRAIGHT_JOIN person k ON k.uuid = e.k1 '
+        return ('fix_entry e STRAIGHT_JOIN person k ON k.uuid = e.k1 '
                 'STRAIGHT_JOIN person_address t ON t.person_id = k.person_id '
                 'AND ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.k2)) <= %d' % TOLERANCE_S)
     if table == 'encounter_provider':
         # k2 (the site provider uuid) is not used: on the target that provider is P or the new provider
-        return ('UPDATE fix_entry e STRAIGHT_JOIN encounter k ON k.uuid = e.k1 '
+        return ('fix_entry e STRAIGHT_JOIN encounter k ON k.uuid = e.k1 '
                 'STRAIGHT_JOIN encounter_provider t ON t.encounter_id = k.encounter_id '
                 'STRAIGHT_JOIN encounter_role r ON r.encounter_role_id = t.encounter_role_id AND r.uuid = e.k3')
-    return 'UPDATE fix_entry e STRAIGHT_JOIN %s t ON t.uuid = e.k1' % table
+    return 'fix_entry e STRAIGHT_JOIN %s t ON t.uuid = e.k1' % table
 
 
-def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterable[Entry], merge_at: str) -> str:
+def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterable[Entry], merge_at: str,
+                     log: Optional[ChangeLog] = None) -> str:
     """Move the group's site records off X / P exactly where the entries say, one UPDATE per (table, column).
 
     A user column moves from x_id to @new_user where the record is the entry's and, unless match_date says
@@ -186,7 +199,7 @@ def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterab
     the same encounter and role after the merge stays. A (table, column) that is not a user column
     with a date or a provider column on the target is not moved and is reported with SELECT 'SKIP', ...
     x_id / p_id: an id, or a SQL variable holding one (e.g. '@row_x' for a later same_person_as row).
-    merge_at: the entries' site merge time, server-local (merge_local).
+    merge_at: the entries' site merge time, server-local (merge_local). log: log each UPDATE's rows first.
     """
     users, providers = set(schema.user_columns), set(schema.provider_columns)
     sql = ''
@@ -205,7 +218,8 @@ def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterab
         where = '%s AND t.%s = %s AND %s IS NOT NULL' % (on, column, old, new)
         if date_col:
             where += date_match(table, date_col, merge_at)
-        sql += '%s SET t.%s = %s WHERE %s;\n' % (_join(table), column, new, where)
+        sql += _log(log, 'update', group_key, table, 't', _join(table), where, [(column, new)])
+        sql += 'UPDATE %s SET t.%s = %s WHERE %s;\n' % (_join(table), column, new, where)
         sql += _count(group_key, table, column, 'export')
     return sql
 
@@ -282,9 +296,10 @@ def clinical_left_sql(label: str, schema: Schema, p_id, merge_at: str) -> str:
 
 
 def _provider_sql(person_var: str, provider_uuid: str, export_provider: Optional[dict], only_if_none: bool,
-                  group_key: str) -> str:
+                  group_key: str, log: Optional[ChangeLog] = None) -> str:
     """Insert a provider on a person: the site provider uuid, the site provider role if it exists on the
-    target, the site identifier only if no provider has it. Sets @new_provider."""
+    target, the site identifier only if no provider has it. Sets @new_provider. only_if_none: insert only when
+    @new_provider is NULL (logged by uuid only then: @fix_insert)."""
     export_provider = export_provider or {}
     ident = export_provider.get('identifier') or None
     role = export_provider.get('providerRole')
@@ -298,21 +313,27 @@ def _provider_sql(person_var: str, provider_uuid: str, export_provider: Optional
         cols.append('provider_role_id')
         vals.append('@provider_role')
     cols += ['creator', 'date_created', 'uuid']
-    vals += ['@acting', 'NOW()', _s(provider_uuid)]
+    vals += ['@acting', '@fix_now', _s(provider_uuid)]
+    if only_if_none and log:
+        sql += 'SET @fix_insert = (@new_provider IS NULL);\n'
     sql += 'INSERT INTO provider (%s) SELECT %s FROM DUAL%s;\n' % (
         ', '.join(cols), ', '.join(vals), ' WHERE @new_provider IS NULL' if only_if_none else '')
     sql += _account(group_key, 'provider')
     if only_if_none:
         sql += ('SET @new_provider = IFNULL(@new_provider, (SELECT provider_id FROM provider WHERE uuid = %s));\n'
                 % _s(provider_uuid))
+        sql += _log(log, 'insert', group_key, 'provider', 't', 'provider t', 't.uuid = %s AND @fix_insert = 1'
+                    % _s(provider_uuid))
     else:
         sql += 'SET @new_provider = LAST_INSERT_ID();\n'
+        sql += _log(log, 'insert', group_key, 'provider', 't', 'provider t', 't.provider_id = @new_provider')
     return sql
 
 
 def create_account_sql(row: Row, site: Site, export_user: dict, acting_user: str, username: str, password: str,
                        salt: str, system_id: str, lock_reason: Optional[str] = None,
-                       export_provider: Optional[dict] = None, group_key: Optional[str] = None) -> str:
+                       export_provider: Optional[dict] = None, group_key: Optional[str] = None,
+                       log: Optional[ChangeLog] = None) -> str:
     """Create the site person's account with the site uuids; sets @new_user and @new_provider.
 
     Person (gender), names, and phone attributes whose type exists on the target (type name contains
@@ -321,51 +342,73 @@ def create_account_sql(row: Row, site: Site, export_user: dict, acting_user: str
     export's defaultLocale; the provider from export_provider (the site's _provider.json). With lock_reason
     the user is created retired with that reason (users are locked, Task 12). group_key (default: the row's
     site user uuid) labels the COUNT lines. Fails the script if @new_user or @new_provider ends up NULL.
+
+    log: each insert is logged after it, by the new row's key: person, users and provider by the id just taken
+    from LAST_INSERT_ID() (before a log INSERT changes it), names and attributes by @new_person and their uuid
+    (a generated one is put in @fix_uuid first), roles and properties by @new_user (a new user has no others).
+    Each INSERT inserts all its rows or fails, so these are exactly the inserted rows.
     """
     grp = group_key or row.site_user_uuid
     person = export_user.get('person') or {}
     sql = 'SET @new_user = NULL, @new_person = NULL, @new_provider = NULL;\n' + _acting(acting_user)
-    sql += ('INSERT INTO person (gender, creator, date_created, uuid) VALUES (%s, @acting, NOW(), %s);\n'
+    sql += ('INSERT INTO person (gender, creator, date_created, uuid) VALUES (%s, @acting, @fix_now, %s);\n'
             % (_s(person.get('gender') or ''), _s(row.site_person_uuid))
-            + _account(grp, 'person') + 'SET @new_person = LAST_INSERT_ID();\n')
+            + _account(grp, 'person') + 'SET @new_person = LAST_INSERT_ID();\n'
+            + _log(log, 'insert', grp, 'person', 't', 'person t', 't.person_id = @new_person'))
+
+    def uuid_of(item: dict) -> Tuple[str, str]:
+        """(SET statement or '', uuid expression): a generated uuid goes into @fix_uuid, so the log finds it."""
+        return ('', _s(item['uuid'])) if item.get('uuid') else ('SET @fix_uuid = UUID();\n', '@fix_uuid')
+
     for n in person.get('names') or []:
-        sql += ('INSERT INTO person_name (person_id, preferred, given_name, middle_name, family_name, creator, '
-                'date_created, uuid) VALUES (@new_person, %d, %s, %s, %s, @acting, NOW(), %s);\n'
-                % (1 if n.get('preferred') else 0, _s(n.get('givenName')), _s(n.get('middleName')),
-                   _s(n.get('familyName')), _s(n['uuid']) if n.get('uuid') else 'UUID()'))
+        pre, uuid = uuid_of(n)
+        sql += pre + ('INSERT INTO person_name (person_id, preferred, given_name, middle_name, family_name, creator, '
+                      'date_created, uuid) VALUES (@new_person, %d, %s, %s, %s, @acting, @fix_now, %s);\n'
+                      % (1 if n.get('preferred') else 0, _s(n.get('givenName')), _s(n.get('middleName')),
+                         _s(n.get('familyName')), uuid))
         sql += _account(grp, 'person_name')
+        sql += _log(log, 'insert', grp, 'person_name', 't', 'person_name t',
+                    't.person_id = @new_person AND t.uuid = %s' % uuid)
     for a in person.get('attributes') or []:
         type_uuid = (a.get('attributeType') or {}).get('uuid')
         if not type_uuid or a.get('value') is None:
             continue
-        sql += ("INSERT INTO person_attribute (person_id, value, person_attribute_type_id, creator, date_created, "
-                "uuid) SELECT @new_person, %s, person_attribute_type_id, @acting, NOW(), %s "
-                "FROM person_attribute_type WHERE uuid = %s AND name LIKE '%%phone%%';\n"
-                % (_s(a['value']), _s(a['uuid']) if a.get('uuid') else 'UUID()', _s(type_uuid)))
+        pre, uuid = uuid_of(a)
+        sql += pre + ("INSERT INTO person_attribute (person_id, value, person_attribute_type_id, creator, "
+                      "date_created, uuid) SELECT @new_person, %s, person_attribute_type_id, @acting, @fix_now, %s "
+                      "FROM person_attribute_type WHERE uuid = %s AND name LIKE '%%phone%%';\n"
+                      % (_s(a['value']), uuid, _s(type_uuid)))
         sql += _account(grp, 'person_attribute')
-    retired = ('1, @acting, NOW(), %s' % _s(lock_reason)) if lock_reason else '0, NULL, NULL, NULL'
+        sql += _log(log, 'insert', grp, 'person_attribute', 't', 'person_attribute t',
+                    't.person_id = @new_person AND t.uuid = %s' % uuid)
+    retired = ('1, @acting, @fix_now, %s' % _s(lock_reason)) if lock_reason else '0, NULL, NULL, NULL'
     sql += ('INSERT INTO users (system_id, username, password, salt, creator, date_created, person_id, retired, '
-            'retired_by, date_retired, retire_reason, uuid) VALUES (%s, %s, %s, %s, @acting, NOW(), @new_person, '
+            'retired_by, date_retired, retire_reason, uuid) VALUES (%s, %s, %s, %s, @acting, @fix_now, @new_person, '
             '%s, %s);\n'
             % (_s(system_id), _s(username), _s(openmrs_hash(password, salt)), _s(salt), retired,
                _s(row.site_user_uuid))
-            + _account(grp, 'users') + 'SET @new_user = LAST_INSERT_ID();\n')
+            + _account(grp, 'users') + 'SET @new_user = LAST_INSERT_ID();\n'
+            + _log(log, 'insert', grp, 'users', 't', 'users t', 't.user_id = @new_user'))
     roles = [r.get('uuid') for r in export_user.get('roles') or [] if isinstance(r, dict) and r.get('uuid')]
     if roles:
         sql += ('INSERT INTO user_role (user_id, role) SELECT @new_user, role FROM role WHERE uuid IN (%s);\n'
                 % ', '.join(_s(r) for r in roles)) + _account(grp, 'user_role')
+        sql += _log(log, 'insert', grp, 'user_role', 't', 'user_role t', 't.user_id = @new_user')
     props = [('forcePassword', 'true'), ('allowedVisitLocations', site.facility)]
     locale = (export_user.get('userProperties') or {}).get('defaultLocale')
     if locale:
         props.append(('defaultLocale', locale))
     sql += ('INSERT INTO user_property (user_id, property, property_value) VALUES %s;\n'
             % ', '.join('(@new_user, %s, %s)' % (_s(k), _s(v)) for k, v in props)) + _account(grp, 'user_property')
-    sql += _provider_sql('@new_person', row.site_provider_uuid, export_provider, False, grp)
+    sql += _log(log, 'insert', grp, 'user_property', 't', 'user_property t', 't.user_id = @new_user',
+                'property_value')
+    sql += _provider_sql('@new_person', row.site_provider_uuid, export_provider, False, grp, log)
     return sql + _guard('@new_user IS NULL OR @new_provider IS NULL')
 
 
 def reuse_account_sql(row: Row, reuse_uuid: str, site: Site, acting_user: str,
-                      export_provider: Optional[dict] = None, group_key: Optional[str] = None) -> str:
+                      export_provider: Optional[dict] = None, group_key: Optional[str] = None,
+                      log: Optional[ChangeLog] = None) -> str:
     """Use an existing account: @new_user is it, @new_provider its person's provider (non-retired first, then
     the lowest id); if the person has none, one is created with the site provider uuid (see _provider_sql).
     Fails the script, before any change, if the account is not found. Safe to run again."""
@@ -377,23 +420,31 @@ def reuse_account_sql(row: Row, reuse_uuid: str, site: Site, acting_user: str,
             + _guard('@new_user IS NULL OR @new_person IS NULL')
             + 'SET @new_provider = (SELECT provider_id FROM provider WHERE person_id = @new_person '
               'ORDER BY retired, provider_id LIMIT 1);\n'
-            + _provider_sql('@new_person', row.site_provider_uuid, export_provider, True, grp)
+            + _provider_sql('@new_person', row.site_provider_uuid, export_provider, True, grp, log)
             + _guard('@new_user IS NULL OR @new_provider IS NULL'))
 
 
-def retire_and_wipe_sql(x_id: int, acting_user: str, reason: str, group_key: str = '') -> str:
+def _sets(sets: List[Tuple[str, str]], alias: str = '') -> str:
+    return ', '.join('%s%s = %s' % (alias, c, v) for c, v in sets)
+
+
+def retire_and_wipe_sql(x_id: int, acting_user: str, reason: str, group_key: str = '',
+                        log: Optional[ChangeLog] = None) -> str:
     """Retire X again and wipe the login state the merge copied onto it (password, salt, secret question and
     answer, second-factor properties), recording the acting user as changed_by. allowedVisitLocations stays.
     Safe to run again: X already retired with `reason` and wiped is left as it is (0 rows)."""
+    sets = [('retired', '1'), ('retired_by', '@acting'), ('date_retired', '@fix_now'), ('retire_reason', _s(reason)),
+            ('password', 'NULL'), ('salt', 'NULL'), ('secret_question', 'NULL'), ('secret_answer', 'NULL'),
+            ('changed_by', '@acting'), ('date_changed', '@fix_now')]
+    where = ('user_id = %d AND NOT (retired = 1 AND retire_reason <=> %s AND password IS NULL AND salt IS NULL '
+             'AND secret_question IS NULL AND secret_answer IS NULL)' % (x_id, _s(reason)))
+    wipe = 'user_id = %d AND property IN (%s)' % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES))
     return (_acting(acting_user)
-            + 'UPDATE users SET retired = 1, retired_by = @acting, date_retired = NOW(), retire_reason = %s, '
-              'password = NULL, salt = NULL, secret_question = NULL, secret_answer = NULL, changed_by = @acting, '
-              'date_changed = NOW() WHERE user_id = %d AND NOT (retired = 1 AND retire_reason <=> %s '
-              'AND password IS NULL AND salt IS NULL AND secret_question IS NULL AND secret_answer IS NULL);\n'
-              % (_s(reason), x_id, _s(reason))
+            + _log(log, 'update', group_key, 'users', 't', 'users t', where, sets)
+            + 'UPDATE users SET %s WHERE %s;\n' % (_sets(sets), where)
             + _account(group_key, 'users')
-            + 'DELETE FROM user_property WHERE user_id = %d AND property IN (%s);\n'
-            % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES))
+            + _log(log, 'delete', group_key, 'user_property', 't', 'user_property t', wipe, 'property_value')
+            + 'DELETE FROM user_property WHERE %s;\n' % wipe
             + _account(group_key, 'user_property'))
 
 
@@ -503,7 +554,7 @@ def encounter_locations_sql(group_key: str, schema: Schema, x_id: int, merge_at:
 
 
 def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, merge_at: str,
-                          exclude: str) -> str:
+                          exclude: str, log: Optional[ChangeLog] = None) -> str:
     """Case 2: move to @new_user / @new_provider everything X / P did on ZL Central after the merge (merge_at:
     server-local 'YYYY-MM-DD HH:MM:SS', see merge_local).
 
@@ -527,9 +578,9 @@ def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, 
     after = lambda date_col: ' AND %s > %s' % (date_col, q(merge_at))
 
     def move(table, column, new, old, date_col, dated):
-        return ('UPDATE %s t SET t.%s = %s WHERE %s;\n'
-                % (table, column, new, _since_condition(table, column, old, date_col, merge_at, exclude, dated,
-                                                        ' AND %s IS NOT NULL' % new))
+        where = _since_condition(table, column, old, date_col, merge_at, exclude, dated, ' AND %s IS NOT NULL' % new)
+        return (_log(log, 'update', group_key, table, 't', '%s t' % table, where, [(column, new)])
+                + 'UPDATE %s t SET t.%s = %s WHERE %s;\n' % (table, column, new, where)
                 + _count(group_key, table, column, 'since-merge'))
 
     sql = encounter_locations_sql(group_key, schema, x_id, merge_at, exclude)
@@ -559,17 +610,21 @@ def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, 
 
 
 def swap_sql(x_id: int, original_username: str, central_username: str, acting_user: str, x_retired_before: bool,
-             reset_password: Optional[Tuple[str, str]], group_key: str = '') -> str:
+             reset_password: Optional[Tuple[str, str]], group_key: str = '', log: Optional[ChangeLog] = None) -> str:
     """Case 2: give the new account (@new_user) X's login, and X the '-central' name.
 
     The new account gets X's password, salt, secret question and answer, X's user properties in
     SWAP_PROPERTIES (each replacing the new account's; one X lacks keeps the new account's, apart from
-    forcePassword, which is dropped) and X's roles. X is renamed to central_username first (usernames are
-    unique), then the new account to original_username. X loses its password, salt, secret question and
-    answer, second-factor properties, forcePassword, loginAttempts and lockoutTimestamp; then it is retired
+    forcePassword, which is dropped) and X's roles (those it lacks). X is renamed to central_username first
+    (usernames are unique), then the new account to original_username. X loses its password, salt, secret question
+    and answer, second-factor properties, forcePassword, loginAttempts and lockoutTimestamp; then it is retired
     again (x_retired_before) or gets reset_password (hash, salt) with forcePassword=true. group_key labels the
     COUNT lines (source 'swap'; the renames are columns username_x / username_new). Fails the script, before
     any change, if @new_user is NULL or X has no password or salt to copy (already wiped).
+
+    log: updates and deletes are logged before, inserts after. The copied properties are found by joining the
+    new account's rows to X's (after the delete, every such row was just inserted). The roles are logged before
+    their INSERT: the keys that do not exist yet, which a plain INSERT of the same rows then adds (all or error).
     """
     if not x_retired_before and not reset_password:
         raise ValueError('X needs retiring or a reset password')
@@ -577,34 +632,52 @@ def swap_sql(x_id: int, original_username: str, central_username: str, acting_us
     count = lambda table, column: _count(group_key, table, column, 'swap')
     sql = _guard('@new_user IS NULL OR NOT EXISTS (SELECT 1 FROM users WHERE user_id = %d AND password IS NOT NULL '
                  'AND salt IS NOT NULL)' % x_id) + _acting(acting_user)
-    sql += ('UPDATE users n JOIN users x ON x.user_id = %d SET n.password = x.password, n.salt = x.salt, '
-            'n.secret_question = x.secret_question, n.secret_answer = x.secret_answer, n.changed_by = @acting, '
-            'n.date_changed = NOW() WHERE n.user_id = @new_user;\n' % x_id) + count('users', 'password')
-    sql += ("DELETE n FROM user_property n LEFT JOIN user_property x ON x.user_id = %d AND x.property = n.property "
-            "WHERE n.user_id = @new_user AND n.property IN (%s) AND (x.user_id IS NOT NULL "
-            "OR n.property = 'forcePassword');\n" % (x_id, props)) + count('user_property', 'new')
+    copy = [('password', 'x.password'), ('salt', 'x.salt'), ('secret_question', 'x.secret_question'),
+            ('secret_answer', 'x.secret_answer'), ('changed_by', '@acting'), ('date_changed', '@fix_now')]
+    frm = 'users n JOIN users x ON x.user_id = %d' % x_id
+    sql += _log(log, 'update', group_key, 'users', 'n', frm, 'n.user_id = @new_user', copy)
+    sql += 'UPDATE %s SET %s WHERE n.user_id = @new_user;\n' % (frm, _sets(copy, 'n.')) + count('users', 'password')
+    frm = 'user_property n LEFT JOIN user_property x ON x.user_id = %d AND x.property = n.property' % x_id
+    where = ("n.user_id = @new_user AND n.property IN (%s) AND (x.user_id IS NOT NULL OR n.property = 'forcePassword')"
+             % props)
+    sql += _log(log, 'delete', group_key, 'user_property', 'n', frm, where, 'property_value')
+    sql += 'DELETE n FROM %s WHERE %s;\n' % (frm, where) + count('user_property', 'new')
     sql += ('INSERT INTO user_property (user_id, property, property_value) SELECT @new_user, property, '
             'property_value FROM user_property WHERE user_id = %d AND property IN (%s);\n' % (x_id, props)
             + count('user_property', 'copied'))
-    sql += ('INSERT IGNORE INTO user_role (user_id, role) SELECT @new_user, role FROM user_role WHERE user_id = %d;\n'
-            % x_id) + count('user_role', 'role')
-    sql += ('UPDATE users SET username = %s, changed_by = @acting, date_changed = NOW() WHERE user_id = %d;\n'
-            % (_s(central_username), x_id)) + count('users', 'username_x')
-    sql += ('UPDATE users SET username = %s WHERE user_id = @new_user;\n' % _s(original_username)
-            + count('users', 'username_new'))
+    sql += _log(log, 'insert', group_key, 'user_property', 'n',
+                'user_property n JOIN user_property x ON x.user_id = %d AND x.property = n.property' % x_id,
+                'n.user_id = @new_user AND n.property IN (%s)' % props, 'property_value')
+    roles = ('x.user_id = %d AND NOT EXISTS (SELECT 1 FROM user_role n WHERE n.user_id = @new_user AND n.role = x.role)'
+             % x_id)
+    sql += _log(log, 'insert', group_key, 'user_role', 'x', 'user_role x', roles,
+                keys={'user_id': '@new_user', 'role': 'x.role'})
+    sql += ('INSERT INTO user_role (user_id, role) SELECT @new_user, x.role FROM user_role x WHERE %s;\n' % roles
+            + count('user_role', 'role'))
+
+    def update(sets, where, column):
+        return (_log(log, 'update', group_key, 'users', 't', 'users t', where, sets)
+                + 'UPDATE users SET %s WHERE %s;\n' % (_sets(sets), where) + count('users', column))
+
+    sql += update([('username', _s(central_username)), ('changed_by', '@acting'), ('date_changed', '@fix_now')],
+                  'user_id = %d' % x_id, 'username_x')
+    sql += update([('username', _s(original_username))], 'user_id = @new_user', 'username_new')
     if x_retired_before:
-        login = ('password = NULL, salt = NULL, retired = 1, retired_by = @acting, date_retired = NOW(), '
-                 'retire_reason = %s' % _s(REACTIVATED_REASON))
+        login = [('password', 'NULL'), ('salt', 'NULL'), ('retired', '1'), ('retired_by', '@acting'),
+                 ('date_retired', '@fix_now'), ('retire_reason', _s(REACTIVATED_REASON))]
     else:
-        login = 'password = %s, salt = %s' % (_s(reset_password[0]), _s(reset_password[1]))
-    sql += ('UPDATE users SET %s, secret_question = NULL, secret_answer = NULL, changed_by = @acting, '
-            'date_changed = NOW() WHERE user_id = %d;\n' % (login, x_id)) + count('users', 'x_login')
-    sql += ('DELETE FROM user_property WHERE user_id = %d AND property IN (%s);\n'
-            % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES + X_WIPED_PROPERTIES)))
-    sql += count('user_property', 'x_wiped')
+        login = [('password', _s(reset_password[0])), ('salt', _s(reset_password[1]))]
+    sql += update(login + [('secret_question', 'NULL'), ('secret_answer', 'NULL'), ('changed_by', '@acting'),
+                           ('date_changed', '@fix_now')], 'user_id = %d' % x_id, 'x_login')
+    wipe = 'user_id = %d AND property IN (%s)' % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES
+                                                                   + X_WIPED_PROPERTIES))
+    sql += _log(log, 'delete', group_key, 'user_property', 't', 'user_property t', wipe, 'property_value')
+    sql += 'DELETE FROM user_property WHERE %s;\n' % wipe + count('user_property', 'x_wiped')
     if not x_retired_before:
         sql += ("INSERT INTO user_property (user_id, property, property_value) VALUES (%d, 'forcePassword', 'true');\n"
                 % x_id) + count('user_property', 'x_force')
+        sql += _log(log, 'insert', group_key, 'user_property', 't', 'user_property t',
+                    "t.user_id = %d AND t.property = 'forcePassword'" % x_id, 'property_value')
     return sql
 
 
@@ -702,8 +775,10 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
 
     entries_by_site needs each planned row's site and, for a case 2 owner whose swap is not done, every later
     site (see entry_sources). New system ids come from next_user_id (luhn_system_id). lock_reason: create new
-    accounts locked (users are locked, Task 12).
+    accounts locked (users are locked, Task 12). Every change is logged (changelog.ChangeLog); a table it changes
+    with no primary key or one of more than two columns stops the plan (ValueError).
     """
+    log = ChangeLog(schema)
     o = group.owner
     key = o.site_user_uuid
     rows = list(group.rows if rows is None else rows)
@@ -720,9 +795,9 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
         own = _row_entries(entries_by_site, o)
         plan.entries += [(key, e) for e in own]
         if o.reuse_account_uuid:
-            plan.sql += reuse_account_sql(o, o.reuse_account_uuid, owner_site, acting, export_provider, key)
+            plan.sql += reuse_account_sql(o, o.reuse_account_uuid, owner_site, acting, export_provider, key, log)
         elif state.existing_new_account_id is not None:
-            plan.sql += reuse_account_sql(o, o.site_user_uuid, owner_site, acting, export_provider, key)
+            plan.sql += reuse_account_sql(o, o.site_user_uuid, owner_site, acting, export_provider, key, log)
         else:
             password, salt = random_password(), new_salt()
             username = state.x_username + TEMP_SUFFIX if o.case == '2' else o.new_username
@@ -732,9 +807,10 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
             if export_user is None:
                 raise ValueError('%s %s: site user export file not found' % (o.site, o.username))
             plan.sql += create_account_sql(o, owner_site, export_user, acting, username, password, salt,
-                                           luhn_system_id(next(next_user_id)), lock_reason, export_provider, key)
+                                           luhn_system_id(next(next_user_id)), lock_reason, export_provider, key,
+                                           log)
         plan.sql += ep_report_sql(key, schema, p, merge_at(o.site))
-        plan.sql += export_moves_sql(key, schema, x, p, own, merge_at(o.site))
+        plan.sql += export_moves_sql(key, schema, x, p, own, merge_at(o.site), log)
         if o.case != '2' or state.swap_done:
             plan.sql += clinical_left_sql(key, schema, p, merge_at(o.site)) + ep_late_sql(key, schema, p,
                                                                                           merge_at(o.site))
@@ -749,7 +825,7 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                 plan.later_sites.append(name)
                 plan.entries += [(exclude, e) for e in picked]
                 plan.sql += "SELECT 'LATER', %s, %s, %d;\n" % (_s(key), _s(name), len(picked))
-            plan.sql += since_merge_moves_sql(key, schema, x, p, merge_at(o.site), exclude)
+            plan.sql += since_merge_moves_sql(key, schema, x, p, merge_at(o.site), exclude, log)
             plan.sql += clinical_left_sql(key, schema, p, merge_at(o.site)) + ep_late_sql(key, schema, p,
                                                                                           merge_at(o.site))
             reset = None
@@ -758,11 +834,11 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                 reset = (openmrs_hash(password, salt), salt)
                 plan.passwords.append((state.x_username + CENTRAL_SUFFIX, password))
             plan.sql += swap_sql(x, state.x_username, state.x_username + CENTRAL_SUFFIX, acting,
-                                 state.retired_before_merge, reset, key)
+                                 state.retired_before_merge, reset, key, log)
     else:
         # the owner's site ran earlier: find its account
         plan.sql += reuse_account_sql(o, o.reuse_account_uuid or o.site_user_uuid, owner_site, acting,
-                                      export_provider, key)
+                                      export_provider, key, log)
     for r in rows:
         if r is o:
             continue
@@ -774,11 +850,11 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                      % _s(r.central_provider_uuid)
                      + _guard('@row_x IS NULL OR @row_p IS NULL'))
         plan.sql += ep_report_sql(label, schema, '@row_p', merge_at(r.site))
-        plan.sql += export_moves_sql(label, schema, '@row_x', '@row_p', own, merge_at(r.site))
+        plan.sql += export_moves_sql(label, schema, '@row_x', '@row_p', own, merge_at(r.site), log)
         plan.sql += (clinical_left_sql(label, schema, '@row_p', merge_at(r.site))
                      + ep_late_sql(label, schema, '@row_p', merge_at(r.site)))
     if o.case == '1' and state.retired_before_merge and not x_has_case2:
-        plan.sql += retire_and_wipe_sql(x, acting, REACTIVATED_REASON, key)
+        plan.sql += retire_and_wipe_sql(x, acting, REACTIVATED_REASON, key, log)
     return plan
 
 
@@ -794,26 +870,37 @@ def build_plans(selected: List[Tuple[Group, List[Row]]], states: Dict[str, Targe
                        lock_reason, x_has_case2=g.central_user_uuid in case2) for g, rows in selected]
 
 
-def run_script(plans: List[GroupPlan], apply: bool, entries_note: Optional[str] = None) -> str:
-    """The whole run: SET autocommit=0, then per group START TRANSACTION, its entries, its SQL, the group's
-    fix_entry rows deleted, COMMIT (apply) or ROLLBACK (dry run), then SELECT 'DONE', '<key>' (so a DONE line
-    means the group's transaction ended). Run without --force: the first error stops the script, and the open
-    transaction is rolled back when the connection closes.
+def run_script(plans: List[GroupPlan], apply: bool, entries_note: Optional[str] = None,
+               run_id: Optional[str] = None) -> str:
+    """The whole run: SET autocommit=0, REPEATABLE READ (so the log's INSERT ... SELECT locks the rows it reads
+    and they cannot change before the UPDATE that follows), @fix_run = run_id (default: now, YYYYMMDD-HHMMSS),
+    the change log table (changelog.table_sql: a real one with --apply, before any transaction, a temporary one for
+    a dry run). Then per group START TRANSACTION, @fix_now = NOW(), @fix_log_from (the last log_id so far), its
+    entries, its SQL, a SELECT 'LOGROWS', '<label>', <log rows> line per label (group key or row_label) with log
+    rows (those after @fix_log_from), the group's fix_entry rows
+    deleted, COMMIT (apply) or ROLLBACK (dry run), then SELECT 'DONE', '<key>' (so a DONE line means the group's
+    transaction ended). Run without --force: the first error stops the script, and the open transaction is rolled
+    back when the connection closes.
 
     entries_note: instead of the entry INSERTs, a comment '-- entries: see <note> (group <g>: <n> rows)' (for
     the plan file; such a script is for reading, not running)."""
-    out = 'SET autocommit=0;\n'
+    run_id = run_id or datetime.now().strftime('%Y%m%d-%H%M%S')
+    out = ('SET autocommit=0;\nSET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;\n'
+           'SET @fix_run = %s;\n' % _s(run_id) + log_table_sql(temporary=not apply))
     for plan in plans:
         by_group: Dict[str, List[Entry]] = {plan.key: []}
         for grp, e in plan.entries:
             by_group.setdefault(grp, []).append(e)
-        out += 'START TRANSACTION;\n'
+        out += ('START TRANSACTION;\nSET @fix_now = NOW();\n'
+                'SET @fix_log_from = (SELECT IFNULL(MAX(log_id), 0) FROM %s);\n' % LOG_TABLE)
         for grp, entries in by_group.items():
             if entries_note is None:
                 out += load_entries_sql(entries, grp)
             elif entries:
                 out += '-- entries: see %s (group %s: %d rows)\n' % (entries_note, grp, len(entries))
         out += plan.sql
+        out += ("SELECT 'LOGROWS', grp, COUNT(*) FROM %s WHERE log_id > @fix_log_from AND run_id = @fix_run "
+                "GROUP BY grp;\n" % LOG_TABLE)
         out += 'DELETE FROM fix_entry WHERE grp IN (%s);\n' % ', '.join(_s(g) for g in by_group)
         out += ('COMMIT;\n' if apply else 'ROLLBACK;\n') + "SELECT 'DONE', %s;\n" % _s(plan.key)
     return out
@@ -838,7 +925,8 @@ class Details:
     encounters the since-merge moves), later_sites ('LATER': site, entries excluded), reports ('SKIP', 'NODATE', 'NOFK': tag, table,
     column, rows not moved). clinical_left, per label (group key or row_label): ('CLINLEFT': table, column,
     export entries still on the wrong provider); ep_changed ('EPCHANGED') and ep_ambiguous ('EPAMBIG'), per label:
-    the counts of ep_report_sql; ep_late ('EPLATE'), per label: the count of ep_late_sql."""
+    the counts of ep_report_sql; ep_late ('EPLATE'), per label: the count of ep_late_sql; log_rows ('LOGROWS'),
+    per label: the change log rows its group wrote (a dry run: would write)."""
     encounter_locations: Dict[str, List[Tuple[str, int]]]
     later_sites: Dict[str, List[Tuple[str, int]]]
     reports: Dict[str, List[Tuple[str, str, str, int]]]
@@ -846,10 +934,12 @@ class Details:
     ep_changed: Dict[str, int] = field(default_factory=dict)
     ep_ambiguous: Dict[str, int] = field(default_factory=dict)
     ep_late: Dict[str, int] = field(default_factory=dict)
+    log_rows: Dict[str, int] = field(default_factory=dict)
 
 
 def parse_details(rows: List[List[Optional[str]]]) -> Details:
-    """The ENCLOC, LATER, SKIP, NODATE, NOFK, CLINLEFT, EPCHANGED, EPAMBIG and EPLATE lines of run_script's output."""
+    """The ENCLOC, LATER, SKIP, NODATE, NOFK, CLINLEFT, EPCHANGED, EPAMBIG, EPLATE and LOGROWS lines of run_script's
+    output."""
     d = Details({}, {}, {})
     for r in rows:
         if not r:
@@ -862,6 +952,7 @@ def parse_details(rows: List[List[Optional[str]]]) -> Details:
             d.reports.setdefault(r[1], []).append((r[0], r[2], r[3], int(r[4])))
         elif r[0] == 'CLINLEFT' and len(r) == 5:
             d.clinical_left.setdefault(r[1], []).append((r[2], r[3], int(r[4])))
-        elif r[0] in ('EPCHANGED', 'EPAMBIG', 'EPLATE') and len(r) == 3:
-            {'EPCHANGED': d.ep_changed, 'EPAMBIG': d.ep_ambiguous, 'EPLATE': d.ep_late}[r[0]][r[1]] = int(r[2])
+        elif r[0] in ('EPCHANGED', 'EPAMBIG', 'EPLATE', 'LOGROWS') and len(r) == 3:
+            {'EPCHANGED': d.ep_changed, 'EPAMBIG': d.ep_ambiguous, 'EPLATE': d.ep_late,
+             'LOGROWS': d.log_rows}[r[0]][r[1]] = int(r[2])
     return d
