@@ -14,7 +14,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from db import Mysql, tagged
 from exports import mapped_file, site_user_file
-from inputs import Group, Row, Settings, load_mapping_file, select_site
+from inputs import PLANNED_CASES, Group, Row, Settings, load_mapping_file, select_site
 
 UUID_RE = re.compile(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}')
 NAME_RE = re.compile(r'[A-Za-z0-9._@-]+')
@@ -32,7 +32,10 @@ class TargetState:
     reuse_user_id / reuse_provider_id: the reuse account and the provider of its person, if any.
     retired_before_merge: X is in the retired_log of one of the group's own sites (that merge reactivated it for
     this person). Case 1 then retires X again; case 2's swap retires X instead of resetting it. For case 2, X in
-    any other site's log is refused (reactivated_problems).
+    any other site's log is refused (reactivated_problems). Case retire needs it for each of its rows' own sites
+    (retire_problems).
+    logged_in_since_merge: X's lastLoginTimestamp is after the owner row's merge time (case 2 needs it; retire is
+    refused with it).
     """
     central_user_id: int
     central_person_id: int
@@ -190,6 +193,12 @@ def _swap_done(o: Row, f: _Facts) -> bool:
             and _own_account(o, f) is not None)
 
 
+def _logged_in_since_merge(o: Row, x: _User, f: _Facts, settings: Settings) -> bool:
+    """X's last login (user_property lastLoginTimestamp, epoch ms) is after the merge of the owner row's site."""
+    login = f.logins.get(x.user_id)
+    return login is not None and login > int(settings.sites[o.site].merge_time.timestamp() * 1000)
+
+
 def load_state(groups: List[Group], settings: Settings, db: Mysql) -> Tuple[Dict[str, TargetState], int]:
     """TargetState per group, keyed by the owner row's site_user_uuid (lowercase); groups whose Central
     user is missing are left out. Also the current MAX(user_id): new accounts get luhn_system_id(max + 1),
@@ -204,14 +213,12 @@ def load_state(groups: List[Group], settings: Settings, db: Mysql) -> Tuple[Dict
             continue
         prov = f.providers.get(o.central_provider_uuid)
         new = _own_account(o, f)
-        merge_ms = int(settings.sites[o.site].merge_time.timestamp() * 1000)
-        login = f.logins.get(x.user_id)
         reuse = f.users.get(o.reuse_account_uuid) if o.reuse_account_uuid else None
         states[o.site_user_uuid] = TargetState(
             central_user_id=x.user_id, central_person_id=x.person_id,
             central_provider_id=prov[0] if prov else None,
             retired_before_merge=any(o.central_user_uuid in retired.get(s, ()) for s in {r.site for r in g.rows}),
-            logged_in_since_merge=login is not None and login > merge_ms,
+            logged_in_since_merge=_logged_in_since_merge(o, x, f, settings),
             existing_new_account_id=new.user_id if new else None,
             swap_done=_swap_done(o, f),
             x_username=x.username,
@@ -238,7 +245,7 @@ PROVIDER_NOT_MAPPED = ('provider_mappings does not map site_provider_uuid onto c
 
 
 def provider_set_problems(rows: List[Row], settings: Settings, site: Optional[str] = None) -> List[str]:
-    """Find each case 1 / 2 row's other site providers (Row.other_providers) and the rows that cannot run.
+    """Find each case 1 / 2 / retire row's other site providers (Row.other_providers) and the rows that cannot run.
 
     Step 08 mapped every provider of a site person onto the target provider, so a site person with two providers
     has both imported onto P. For each row, every provider its own site's provider_mappings maps onto
@@ -255,7 +262,7 @@ def provider_set_problems(rows: List[Row], settings: Settings, site: Optional[st
             site_providers.setdefault(r.site, set()).add(r.site_provider_uuid)
     maps: Dict[str, Optional[List[Tuple[str, str]]]] = {}
     for r in rows:
-        if r.case not in ('1', '2') or r.site not in settings.sites:
+        if r.case not in PLANNED_CASES or r.site not in settings.sites:
             continue
         r.other_providers = ()
         s = settings.sites[r.site]
@@ -287,12 +294,12 @@ def provider_set_problems(rows: List[Row], settings: Settings, site: Optional[st
 
 
 def row_providers(row: Row) -> Set[str]:
-    """The row's provider set: site_provider_uuid and its other_providers (ValueError if they were not looked up
-    with provider_set_problems)."""
+    """The row's provider set: site_provider_uuid (if any: a retire row may have none) and its other_providers
+    (ValueError if they were not looked up with provider_set_problems)."""
     if row.other_providers is None:
         raise ValueError('%s %s: the site providers mapped onto the Central provider were not looked up'
                          % (row.site, row.username))
-    return {row.site_provider_uuid} | set(row.other_providers)
+    return {p for p in (row.site_provider_uuid,) + tuple(row.other_providers) if p}
 
 
 def later_site_problems(groups: List[Group], settings: Settings, site: Optional[str] = None) -> List[str]:
@@ -355,6 +362,39 @@ def reactivated_problems(groups: List[Group], settings: Settings, site: Optional
     return problems
 
 
+RETIRE_HAS_RECORDS = 'has %d export record(s) to move; use case 1 or 2'
+RETIRE_NOT_REACTIVATED = 'X was not reactivated by this merge; nothing to retire (mark manual)'
+RETIRE_LOGGED_IN = ('X has logged in since the merge; retiring it would lock that person out (decide case 2 or '
+                    'manual)')
+
+
+def retire_problems(selected: List[Tuple[Group, List[Row]]], settings: Settings, states: Dict[str, TargetState],
+                    record_counts: Dict[Tuple[str, str], int]) -> List[str]:
+    """Case retire rows of the selected groups (select_site output) that must not run: the site's export has records
+    of the row's site user or provider set to move (record_counts[(site, site_user_uuid)], the number of entries
+    the moves would collect: actions.row_record_counts), X is not in the retired_log of the row's own site (that
+    merge did not reactivate X, so there is nothing to undo), or X has logged in since the merge
+    (TargetState.logged_in_since_merge of the row's group: retiring X would lock out the person using it). A group
+    without a state (X not found) is left to db_problems. Reads only the logs."""
+    retired, _ = _retired_logs(settings, settings.sites)
+    problems: List[str] = []
+    for g, rows in selected:
+        state = states.get(g.owner.site_user_uuid)
+        for r in rows:
+            if r.case != 'retire':
+                continue
+            key = (r.site, r.site_user_uuid)
+            if key not in record_counts:
+                raise ValueError('%s %s: export records not counted' % (r.site, r.username))
+            if record_counts[key]:
+                problems.append('%s %s: %s' % (r.site, r.username, RETIRE_HAS_RECORDS % record_counts[key]))
+            if r.central_user_uuid not in retired.get(r.site, ()):
+                problems.append('%s %s: %s' % (r.site, r.username, RETIRE_NOT_REACTIVATED))
+            if state is not None and state.logged_in_since_merge:
+                problems.append('%s %s: %s' % (r.site, r.username, RETIRE_LOGGED_IN))
+    return problems
+
+
 def case2_group_problems(groups: List[Group], site: Optional[str] = None) -> List[str]:
     """Case 2 rows whose ZL Central account another, unlinked case 2 group also maps: the swap gives X's login to
     one person only, so such rows must be linked with same_person_as or marked manual. Case 1 groups beside one
@@ -412,7 +452,7 @@ def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Option
             if cu is None:
                 add(r, 'ZL Central user not found on the target')
             prov = f.providers.get(r.central_provider_uuid)
-            if prov is None:
+            if prov is None and (r.case != 'retire' or r.central_provider_uuid):
                 add(r, 'ZL Central provider not found on the target')
             elif cu is not None and prov[1] != cu.person_id:
                 add(r, 'ZL Central provider belongs to another person than the user')
@@ -454,7 +494,7 @@ def db_problems(groups: List[Group], settings: Settings, db: Mysql, site: Option
                 login = f.logins.get(cu.user_id)
                 if login is None or login <= int(settings.sites[o.site].merge_time.timestamp() * 1000):
                     add(r, 'case 2 but the ZL Central account has not logged in since the merge')
-            if site is not None and r is not o:
+            if site is not None and r is not o and r.case != 'retire':   # retire creates no account
                 owner_exists = (o.site_user_uuid in f.users
                                 or (o.reuse_account_uuid and o.reuse_account_uuid in f.users))
                 if not owner_exists:

@@ -22,6 +22,11 @@ Checks per row (names used in the CSV):
   since_merge_moved    case 2 owner: nothing X / P did between the merge and the swap is still on X / P
   retired_and_wiped    where the apply rules require it (see _retired_check)
 
+A case retire row (no account, nothing moved) has only two checks:
+  no_site_account      no account has the row's site user uuid
+  retired_and_wiped    X retired, password / salt / secret NULL, no second-factor properties (as case 1 for a
+                       reactivated X; 'decided by case 2' / 'pending case 2' when X has a case 2 group)
+
 A case 2 group that has not run yet (no account with the owner's site user uuid, X not renamed to '-central')
 reports every check ok with detail 'case 2 not applied yet'; anything in between fails ('case 2 partly applied').
 """
@@ -154,6 +159,12 @@ def _group_sql(group: Group, rows: List[Row], state: Optional[checks.TargetState
              "FROM users x WHERE x.uuid = %s;\n"
            % (_s(key), ', '.join(_s(p) for p in actions.SECOND_FACTOR_PROPERTIES),
               ', '.join(_s(p) for p in LOCKOUT_PROPERTIES), _s(o.central_user_uuid)))
+    if o.case == 'retire':
+        # no account and no moves: only whether an account has the site user uuid (X is the 'X' line above)
+        for r in rows:
+            sql += "SELECT 'RACC', %s, COUNT(*) FROM users WHERE uuid = %s;\n" % (_s(_label(group, r)),
+                                                                              _s(r.site_user_uuid))
+        return load, sql
     for r in rows:
         label = _label(group, r)
         entries = actions._row_entries(entries_by_site, r)
@@ -188,10 +199,10 @@ def _retired_check(group: Group, state: Optional[checks.TargetState], x: Optiona
                    case2_groups: Dict[str, Group], states: Dict[str, checks.TargetState]) -> Optional[Tuple[bool, str]]:
     """retired_and_wiped as the apply rules decide X's end state, or None when nothing is required.
 
-    Case 1: when X has a case 2 group (in the full CSVs), that group's swap decides X: ok, 'pending case 2' until
-    it has swapped, then 'decided by case 2'. Otherwise required when X was retired before the merge (the
-    group's own sites' logs): retired, password / salt / secret NULL, no second-factor properties (what
-    retire_and_wipe_sql removes).
+    Case 1 and retire: when X has a case 2 group (in the full CSVs), that group's swap decides X: ok, 'pending
+    case 2' until it has swapped, then 'decided by case 2'. Otherwise required when X was retired before the merge (the
+    group's own sites' logs; always for retire): retired, password / salt / secret NULL, no second-factor
+    properties (what retire_and_wipe_sql removes).
     Case 2 (what swap_sql removes): retired and wiped when the log of one of the group's own sites lists X (X in
     another site's log is refused by checks.reactivated_problems, as in --apply), also without forcePassword,
     loginAttempts, lockoutTimestamp; otherwise reset: password and salt set and not the new account's,
@@ -202,12 +213,12 @@ def _retired_check(group: Group, state: Optional[checks.TargetState], x: Optiona
         return False, 'central account not found'
     _, retired, has_pw, has_salt, has_secret, factors, force, lockout, force_any, same_pw = x
     wiped = retired == '1' and has_pw == '0' and has_salt == '0' and has_secret == '0' and factors == '0'
-    if o.case == '1':
+    if o.case in ('1', 'retire'):
         c2 = case2_groups.get(group.central_user_uuid)
         if c2 is not None:
             s2 = states.get(c2.owner.site_user_uuid)
             return True, 'decided by case 2' if s2 is not None and s2.swap_done else 'pending case 2'
-        if not state.retired_before_merge:
+        if o.case == '1' and not state.retired_before_merge:
             return None
         return wiped, 'retired and wiped' if wiped else 'not retired and wiped'
     if not state.swap_done:
@@ -241,6 +252,7 @@ def verify(groups: List[Tuple[Group, List[Row]]], settings: Settings, schema: Sc
     skipped: Dict[str, int] = {}
     since: Dict[str, List[int]] = {}
     row_x = {r[1]: (r[2] == '1', r[3] == '1') for r in out if r and r[0] == 'RX'}
+    site_accounts = {r[1]: int(r[2]) for r in out if r and r[0] == 'RACC'}
     swap_unknown = {r[1] for r in out if r and r[0] == 'SWAP' and r[2] == '1'}
     for r in out:
         if r and r[0] == 'EXP':
@@ -264,6 +276,16 @@ def verify(groups: List[Tuple[Group, List[Row]]], settings: Settings, schema: Sc
             renamed = x is not None and (x[0] or '').lower().endswith(actions.CENTRAL_SUFFIX)
             not_applied = x is not None and a is None and not renamed
             partly = not not_applied
+        if o.case == 'retire':
+            for r in rows:
+                n = site_accounts.get(_label(g, r), 1)
+                result.append(Check(r.site, r.username, 'no_site_account', n == 0,
+                                    'none' if n == 0 else 'an account has the site user uuid'))
+                if r is rows[0]:
+                    ret = _retired_check(g, state, x, case2_groups, states)
+                    if ret is not None:
+                        result.append(Check(r.site, r.username, 'retired_and_wiped', *ret))
+            continue
         for r in rows:
             def add(name, ok, detail, r=r):
                 if not_applied:

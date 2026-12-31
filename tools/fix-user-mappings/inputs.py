@@ -20,6 +20,11 @@ ID_COLUMNS = ['reuse_account_uuid', 'central_user_uuid', 'central_provider_uuid'
               'site_user_uuid', 'site_person_uuid', 'site_provider_uuid']
 REQUIRED_IDS = {'central_user_uuid', 'central_provider_uuid', 'site_user_uuid',
                 'site_person_uuid', 'site_provider_uuid'}  # needed on every case 1 and 2 row
+# case retire: X and the site user and person; the provider uuids only if the site person had a provider
+RETIRE_REQUIRED_IDS = {'central_user_uuid', 'site_user_uuid', 'site_person_uuid'}
+CASES = ('1', '2', 'retire', 'manual')
+PLANNED_CASES = ('1', '2', 'retire')   # grouped and planned; manual rows are only counted
+RETIRE_NO_ACCOUNT = 'retire creates no account; leave new_username and reuse_account_uuid empty'
 SITE_KEYS = {'csv', 'exports', 'merge_time', 'facility', 'retired_log', 'user_mappings', 'provider_mappings'}
 # provider_mappings: each row's other site providers mapped onto its Central provider are moved too
 # (checks.provider_set_problems)
@@ -53,7 +58,7 @@ class Settings:
 class Row:
     site: str
     username: str
-    case: str  # '1', '2' or 'manual' (anything else is reported by offline_problems)
+    case: str  # '1', '2', 'retire' or 'manual' (anything else is reported by offline_problems)
     new_username: str
     reuse_account_uuid: str
     same_person_as: str
@@ -182,15 +187,18 @@ def offline_problems(rows: List[Row], settings: Settings) -> List[str]:
     for r in rows:
         if not r.case:
             add(r, 'case is empty')
-        elif r.case not in ('1', '2', 'manual'):
-            add(r, 'case must be 1, 2 or manual')
+        elif r.case not in CASES:
+            add(r, 'case must be 1, 2, retire or manual')
+        required = REQUIRED_IDS if r.case in ('1', '2') else RETIRE_REQUIRED_IDS if r.case == 'retire' else set()
         for col in ID_COLUMNS:
             v = getattr(r, col)
-            if not v and r.case in ('1', '2') and col in REQUIRED_IDS:
+            if not v and col in required:
                 add(r, '%s is empty' % col)
             if v and not re.fullmatch(r'[0-9a-fA-F-]{36}', v):
                 add(r, '%s is not a uuid' % col)
-        if r.reuse_account_uuid and r.case != '1':
+        if r.case == 'retire' and (r.new_username or r.reuse_account_uuid):
+            add(r, RETIRE_NO_ACCOUNT)
+        elif r.reuse_account_uuid and r.case != '1':
             add(r, 'reuse only for case 1')
         if r.reuse_account_uuid and r.reuse_account_uuid in central_users:
             # the fix may retire and wipe X: the account meant for the site person would lose its login
@@ -233,13 +241,13 @@ def offline_problems(rows: List[Row], settings: Settings) -> List[str]:
 
 
 def build_groups(rows: List[Row], settings: Settings) -> List[Group]:
-    """Group case 1/2 rows by ZL Central account, joined by same_person_as; manual rows are left out.
+    """Group case 1, 2 and retire rows by ZL Central account, joined by same_person_as; manual rows are left out.
 
     Rows of one account that are not linked stay in separate groups (different people), applied in
     merge order.
     """
     order = {name: i for i, name in enumerate(settings.sites)}
-    usable = sorted((r for r in rows if r.case in ('1', '2')), key=lambda r: order.get(r.site, len(order)))
+    usable = sorted((r for r in rows if r.case in PLANNED_CASES), key=lambda r: order.get(r.site, len(order)))
     parent = list(range(len(usable)))
 
     def find(i):

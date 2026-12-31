@@ -191,7 +191,7 @@ class OfflineProblemsTest(unittest.TestCase):
     def test_offline_problems(self):
         p = self.one([valid(case='')], 'case is empty')
         self.assertTrue(p.startswith('cange rjeanty: '))
-        self.one([valid(case='3')], 'case must be 1, 2 or manual')
+        self.one([valid(case='3')], 'case must be 1, 2, retire or manual')
         self.one([valid(case='2', new_username='', cp='nope')], 'not a uuid')
         self.one([valid(case='2', reuse=U[5])], 'reuse only for case 1')
         self.one([valid(same='hsn')], 'same_person_as')
@@ -205,6 +205,25 @@ class OfflineProblemsTest(unittest.TestCase):
         p = self.problems([valid(case='2', new_username='', central='', su='', sp='', cp='', spr='')])
         self.assertEqual(len(p), 5, p)
         self.assertEqual(self.problems([row(case='manual', new_username='', central='')]), [])
+
+    def test_retire_rows(self):
+        """retire needs X, the site user and the site person (provider uuids optional) and creates no account."""
+        self.assertEqual(self.problems([valid(case='retire', new_username='')]), [])
+        self.assertEqual(self.problems([valid(case='retire', new_username='', cp='', spr='')]), [])
+        p = self.problems([valid(case='retire', new_username='', central='', su='', sp='', cp='', spr='')])
+        self.assertEqual(sorted(p), ['cange rjeanty: central_user_uuid is empty',
+                                     'cange rjeanty: site_person_uuid is empty',
+                                     'cange rjeanty: site_user_uuid is empty'])
+        self.one([valid(case='retire', new_username='', cp='nope')], 'central_provider_uuid is not a uuid')
+        self.assertEqual(self.problems([valid(case='retire')]), ['cange rjeanty: ' + inputs.RETIRE_NO_ACCOUNT])
+        self.assertEqual(self.problems([valid(case='retire', new_username='', reuse=U[5])]),
+                         ['cange rjeanty: ' + inputs.RETIRE_NO_ACCOUNT])
+        # linked rows have one case
+        self.one([valid(case='retire', new_username=''), valid(site='hsn', su=U[6], sp=U[7], same='cange')],
+                 'rows linked by same_person_as must have the same case')
+        self.assertEqual(self.problems([valid(case='retire', new_username=''),
+                                        valid(case='retire', new_username='', site='hsn', su=U[6], sp=U[7],
+                                              same='cange')]), [])
 
     def test_reuse_satisfies_new_username(self):
         self.assertEqual(self.problems([valid(new_username='', reuse=U[5])]), [])
@@ -272,6 +291,11 @@ class GroupTest(unittest.TestCase):
                                 self.settings())
         self.assertEqual(len(g), 1)
         self.assertEqual(g[0].owner.site, 'hsn')
+
+    def test_retire_rows_grouped(self):
+        g = inputs.build_groups([row(case='retire', new_username=''), row(site='hsn', case='manual')],
+                                self.settings())
+        self.assertEqual([(x.owner.site, x.owner.case) for x in g], [('cange', 'retire')])
 
     def test_select_site(self):
         groups = inputs.build_groups(

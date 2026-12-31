@@ -609,6 +609,90 @@ class PlanTest(unittest.TestCase):
         self.assertEqual(plan.sql.count('INSERT INTO users'), 1)
 
 
+class RetirePlanTest(unittest.TestCase):
+    """plan_retire and build_plans for case retire rows (fake site files, no database)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.site = fake_site.build(Path(self.tmp.name))
+        fake_site.add_hsn(self.site, same_person=False)
+
+    def load(self, cange_case, hsn_case='retire'):
+        csv = self.site.csv_path
+        csv.write_text(csv.read_text().replace('rjeanty,2,,,', 'rjeanty,%s,%s,,'
+                                               % (cange_case, 'rjeanty-cange' if cange_case == '1' else '')))
+        hsn = self.site.settings_path.parent / 'hsn.csv'
+        hsn.write_text(hsn.read_text().replace('rjeanty,2,,', 'rjeanty,%s,,' % hsn_case))
+        self.st = inputs.load_settings(self.site.settings_path)
+        rows = [r for s in self.st.sites.values() for r in inputs.load_rows(s)]
+        self.assertEqual(inputs.offline_problems(rows, self.st), [])
+        self.assertEqual(checks.provider_set_problems(rows, self.st), [])
+        self.groups = inputs.build_groups(rows, self.st)
+        self.selected = inputs.select_site(self.groups, None)
+        self.entries = actions.collect_by_site(self.st, actions.entry_sources(self.selected, self.st))
+
+    def plans(self, retired=True, selected=None):
+        states = {g.owner.site_user_uuid: checks.TargetState(**dict(STATE, retired_before_merge=retired))
+                  for g in self.groups}
+        return actions.build_plans(selected or self.selected, states, self.st, schema(), self.entries, 4,
+                                   all_groups=self.groups)
+
+    def test_retire_only_retires_and_wipes(self):
+        self.load('manual')
+        [plan] = self.plans()
+        S = fake_site.FakeSite
+        self.assertEqual(plan.key, S.hsn_user_uuid)
+        self.assertEqual(plan.sql, actions.retire_and_wipe_sql(3, 'admin', actions.REACTIVATED_REASON, plan.key,
+                                                               changelog.ChangeLog(schema())))
+        self.assertEqual(unlogged(plan.sql), [])
+        self.assertEqual((plan.entries, plan.passwords), ([], []))
+        for s in ('INSERT INTO users', 'fix_entry', 'provider'):
+            self.assertNotIn(s, plan.sql)
+        # safe to run again: X already retired with the reason and wiped is left as it is
+        self.assertIn('NOT (retired = 1 AND retire_reason <=> ', plan.sql)
+
+    def test_retire_needs_a_reactivated_x(self):
+        self.load('manual')
+        with self.assertRaises(ValueError):
+            self.plans(retired=False)
+
+    def test_retire_beside_a_case_1_group_that_retires_x_adds_nothing(self):
+        self.load('1')
+        case1, retire = self.plans()
+        once = actions.retire_and_wipe_sql(3, 'admin', actions.REACTIVATED_REASON, case1.key,
+                                           changelog.ChangeLog(schema()))
+        self.assertEqual(case1.sql.count(actions.REACTIVATED_REASON), once.count(actions.REACTIVATED_REASON))
+        self.assertEqual(retire.sql, '')
+        self.assertEqual(retire.rows[0].case, 'retire')
+        # the retire group alone (another site's run): it retires X itself
+        [alone] = self.plans(selected=inputs.select_site(self.groups, 'hsn'))
+        self.assertIn(actions.REACTIVATED_REASON, alone.sql)
+
+    def test_retire_beside_a_case_2_group_adds_nothing(self):
+        self.load('2')
+        plans = self.plans()
+        self.assertEqual(plans[1].sql, '')
+        self.assertEqual(self.plans(selected=inputs.select_site(self.groups, 'hsn'))[0].sql, '')
+
+    def test_two_retire_groups_on_x_retire_once(self):
+        self.load('retire')
+        first, second = self.plans()
+        self.assertIn(actions.REACTIVATED_REASON, first.sql)
+        self.assertEqual(second.sql, '')
+
+    def test_record_counts(self):
+        """The entries the moves would collect: HSN's export has one encounter (its creator, and its encounter
+        provider's provider and creator)."""
+        self.load('retire')
+        S = fake_site.FakeSite
+        counts = actions.row_record_counts(self.selected, self.entries)
+        self.assertEqual(counts[('hsn', S.hsn_user_uuid)], 3)
+        self.assertGreater(counts[('cange', S.site_user_uuid)], 10)
+        self.assertEqual(actions.row_record_counts([(g, [r for r in g.rows if r.case != 'retire'])
+                                                    for g in self.groups], self.entries), {})
+
+
 DATA = re.compile(r'^(UPDATE|DELETE(?: \w+)? FROM|INSERT INTO|INSERT IGNORE INTO) (\w+)')
 LOG_ROW = re.compile(r"SELECT DISTINCT @fix_run, '[^']*', '(\w+)', '(\w+)'")
 

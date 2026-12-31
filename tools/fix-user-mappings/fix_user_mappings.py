@@ -227,7 +227,10 @@ def account_status(mysql: db.Mysql, plans, done: List[str]) -> Dict[str, str]:
 
 
 def _print_summary(summary: List[list], plans, manual: int):
-    """Per site and case: rows and totals per kind. No usernames."""
+    """Per site and case: rows and totals per kind; retire rows (nothing moved) and manual rows on lines of their
+    own. No usernames."""
+    retire = sum(1 for l in summary if l[2] == 'retire')
+    summary = [l for l in summary if l[2] != 'retire']
     groups = Counter((l[0], l[2]) for l in summary)
     keys: Dict[Tuple[str, str], set] = {}
     for plan in plans:
@@ -242,6 +245,7 @@ def _print_summary(summary: List[list], plans, manual: int):
         print('%s case %s: %d group(s), %d row(s); %s'
               % (site, case, len(keys.get((site, case), ())), n,
                  ', '.join('%s %d' % (k, totals[(site, case)][k]) for k in KIND_NAMES)))
+    print('retire rows (X retired and wiped only, nothing moved): %d' % retire)
     print('manual rows (not touched): %d' % manual)
 
 
@@ -411,6 +415,12 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     sources = actions.entry_sources(selected, settings, states)
     entries = actions.collect_by_site(settings, sources)
     t = phase('reading exports', t)
+    # case retire: refused if the export has records to move, X was not reactivated, or X logged in since the merge
+    problems = checks.retire_problems(selected, settings, states, actions.row_record_counts(selected, entries))
+    if problems:
+        write_text(name('problems', 'txt'), '\n'.join(problems) + '\n')
+        print('%d problem(s) found; nothing was changed. See %s' % (len(problems), written[-1]))
+        return 1
     plans = actions.build_plans(selected, states, settings, schema, entries, max_id,
                                 lock_reason=LOCK_REASON if locked else None, all_groups=groups)
     script = actions.run_script(plans, args.apply, run_id=run_id)
@@ -574,6 +584,15 @@ def _verify(args, settings, groups, mysql, schema, problems, name, write_csv, wr
         return 1
     selected = inputs.select_site(groups, args.site)
     entries = actions.collect_by_site(settings, actions.entry_sources(selected, settings))
+    retire = [(g, r) for g, r in selected if g.owner.case == 'retire']
+    if retire:
+        # refuse the same case retire input as --apply
+        states, _ = checks.load_state([g for g, _ in retire], settings, mysql)
+        problems = checks.retire_problems(retire, settings, states, actions.row_record_counts(retire, entries))
+        if problems:
+            write_text(name('problems', 'txt'), '\n'.join(problems) + '\n')
+            print('%d problem(s) found in the input; nothing was checked. See %s' % (len(problems), written[-1]))
+            return 1
     results = verify.verify(selected, settings, schema, entries, mysql, all_groups=groups)
     write_csv(name('verify'), VERIFY_COLUMNS,
               [[c.site, c.username, c.name, 'yes' if c.ok else 'no', c.detail] for c in results])

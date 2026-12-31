@@ -1,6 +1,7 @@
 """Case 1 and 2 SQL of fix-user-mappings (HAI-1349): load the export entries, create or reuse the site person's
 account, move the site's records exactly as the export says, and retire and wipe a Central account the merge
-reactivated. Case 2 also moves everything X / P did after the merge and swaps the logins.
+reactivated. Case 2 also moves everything X / P did after the merge and swaps the logins. Case retire only retires
+and wipes X (plan_retire).
 
 Each function returns SQL text. The fix_entry temporary table and the @acting, @new_user and @new_provider
 variables live in one mysql session, so the caller sends a group's SQL as one script. Statements that move
@@ -748,6 +749,14 @@ def entry_sources(selected: List[Tuple[Group, List[Row]]], settings: Settings,
     return out
 
 
+def row_record_counts(selected: List[Tuple[Group, List[Row]]],
+                      entries_by_site: Dict[str, List[Entry]]) -> Dict[Tuple[str, str], int]:
+    """Per case retire row of the selected groups, keyed (site, site_user_uuid): the number of export entries the
+    row's moves would collect (_row_entries: its site user's and its provider set's), for checks.retire_problems."""
+    return {(r.site, r.site_user_uuid): len(_row_entries(entries_by_site, r))
+            for _, rows in selected for r in rows if r.case == 'retire'}
+
+
 def collect_by_site(settings: Settings, sources: Dict[str, Tuple[Set[str], Set[str]]]) -> Dict[str, List[Entry]]:
     """entries_by_site for plan_group: one pass over each site's exports for the users and providers of
     entry_sources."""
@@ -876,16 +885,51 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
     return plan
 
 
+def plan_retire(group: Group, state: TargetState, settings: Settings, schema: Schema,
+                rows: Optional[List[Row]] = None, retire: bool = True) -> GroupPlan:
+    """Case retire (key: the owner's site user uuid): no account, no moves, no provider change. X is retired again
+    and its password, salt, secret question and answer and second factor wiped, by retire_and_wipe_sql as case 1
+    does for a reactivated X (logged; safe to run again: 0 rows once done). retire=False when another group decides
+    X in this run (a case 1 group that retires it, a case 2 group's swap, or an earlier retire group on X): then
+    the plan has no SQL. checks.retire_problems refuses a row whose X the merge did not reactivate; such a state
+    here is a ValueError."""
+    o = group.owner
+    if retire and not state.retired_before_merge:
+        raise ValueError('%s %s: retire but X was not reactivated by this merge' % (o.site, o.username))
+    plan = GroupPlan(o.site_user_uuid, group, [], '', rows=list(group.rows if rows is None else rows))
+    if retire:
+        plan.sql = retire_and_wipe_sql(state.central_user_id, settings.acting_user, REACTIVATED_REASON, plan.key,
+                                       ChangeLog(schema))
+    return plan
+
+
 def build_plans(selected: List[Tuple[Group, List[Row]]], states: Dict[str, TargetState], settings: Settings,
                 schema: Schema, entries_by_site: Dict[str, List[Entry]], max_user_id: int,
                 lock_reason: Optional[str] = None, *, all_groups: List[Group]) -> List[GroupPlan]:
-    """plan_group for each selected group (select_site), in order; new system ids from max_user_id + 1.
-    all_groups: every group of the full CSVs (not only the selected site's), to find the ZL Central accounts
-    with a case 2 group (x_has_case2)."""
+    """plan_group (plan_retire for a case retire group) for each selected group (select_site), in order; new system
+    ids from max_user_id + 1. all_groups: every group of the full CSVs (not only the selected site's), to find the
+    ZL Central accounts with a case 2 group (x_has_case2).
+
+    X is retired and wiped once per run: a retire group adds nothing (no SQL) when X has a case 2 group (its swap
+    decides X), when a selected case 1 group retires X (X in that group's own sites' logs), or when an earlier
+    retire group of this run already does."""
     case2 = {g.central_user_uuid for g in all_groups if any(r.case == '2' for r in g.rows)}
+    by_case1 = {g.central_user_uuid for g, _ in selected
+                if g.owner.case == '1' and states[g.owner.site_user_uuid].retired_before_merge}
     ids = count(max_user_id + 1)
-    return [plan_group(g, states[g.owner.site_user_uuid], settings, schema, entries_by_site, ids, rows,
-                       lock_reason, x_has_case2=g.central_user_uuid in case2) for g, rows in selected]
+    plans, retired = [], set()
+    for g, rows in selected:
+        state = states[g.owner.site_user_uuid]
+        if g.owner.case == 'retire':
+            x = g.central_user_uuid
+            retire = x not in case2 and x not in by_case1 and x not in retired
+            if retire:
+                retired.add(x)
+            plans.append(plan_retire(g, state, settings, schema, rows, retire))
+        else:
+            plans.append(plan_group(g, state, settings, schema, entries_by_site, ids, rows, lock_reason,
+                                    x_has_case2=g.central_user_uuid in case2))
+    return plans
 
 
 def run_script(plans: List[GroupPlan], apply: bool, entries_note: Optional[str] = None,

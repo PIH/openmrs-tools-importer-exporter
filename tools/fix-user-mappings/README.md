@@ -25,19 +25,21 @@ Python 3.9 or later (for `zoneinfo`), standard library only. MySQL 5.6 SQL only.
 | --- | --- | --- |
 | `1` | The site person did not use X afterwards. | Creates the site person's own account (username `new_username`, the site's user, person and provider uuids, a random password, forced to change at first login), or reuses one (below). Moves the site's records from X / P to it, **only where the site's export says the record held the site user / provider**. `changed_by`, `voided_by` and `retired_by` move only where the record's matching date still equals the export's (1 second tolerance), so a later edit by the ZL Central person stays; so do addresses, which have no uuid in the export. Encounter providers (no uuid in the export either) match by encounter, role and a **window**: created no later than the site's merge time + 10 hours (server-local), so a date the import shifted (DST, a stripped time) still moves, and a provider someone added on ZL Central to the same encounter later stays. An imported encounter provider that ZL Central changed after the merge (OpenMRS voids the old row and adds a new one) still moves: it is the site person's history, and the new row stays. `creator` (and `date_created`) never change after the import, so a `creator` moves by its record alone, even if the import shifted its date. If the merge had reactivated X (it is in the site's `retired_log`), X is retired again and its password, salt, secret question and second factor are wiped (they were copied from the site person). |
 | `2` | The site person has been logging in as X since the merge. | Does case 1's work, then **swaps the logins**: the new account gets the original username and X's current password, salt and second factor (the site person logs in as before); X is renamed `<username>-central` and loses them (retired again if it was retired before, otherwise given a random password with a forced change). Also moves what X / P did after the merge (see Case 2 safety). |
-| `manual` | Not decided by the rules. | Listed and skipped. Fix by hand. |
+| `retire` | Nothing imported carries the site user or provider (the site's export has no record of them), but the merge reactivated X for the site person (X is in the row's own site's `retired_log`): it un-retired X and copied the site person's password, salt, secret question and answer and second factor onto it. | Only retires X again and wipes those (the same SQL, retire reason and log as case 1 for a reactivated X). No account is created or reused, nothing moves, no provider changes. Refused (below) when there is something to move or nothing to retire. |
+| `manual` | Not decided by the rules. | Listed and skipped. Fix by hand. A row with no export records whose X the merge did not reactivate needs no fix: mark it `manual`. |
 | empty or anything else | Not reviewed. | A problem: nothing runs until every row has a case. |
 
 Other columns:
 
-- `new_username`: the new account's username (case 1 without `reuse_account_uuid`). Two people (rows not linked
-  by `same_person_as`, in any site) may not have the same `new_username`, letter case ignored: that stops the run
-  before the database is touched. Case 2 does not use it: the new account gets the original username and X becomes
-  `<username>-central`.
-- `reuse_account_uuid`: case 1 only. An account someone already made by hand for the site person; records move to
-  it and its provider (one is created on its person if it has none). Nothing new is created. Note that
-  `check_user_mappings.py` still reports such rows (it reads the merge's mapping file); `--verify` is the check.
-  Sanity check: the reused account's username must look like the row's `username` (letters and digits, letter
+- `new_username`: the new account's username (case 1 without `reuse_account_uuid`; must be empty for `retire`).
+  Two people (rows not linked by `same_person_as`, in any site) may not have the same `new_username`, letter case
+  ignored: that stops the run before the database is touched. Case 2 does not use it: the new account gets the
+  original username and X becomes `<username>-central`.
+- `reuse_account_uuid`: case 1 only (a `retire` row with `new_username` or `reuse_account_uuid` is the problem
+  "retire creates no account; leave new_username and reuse_account_uuid empty"). An account someone already made
+  by hand for the site person; records move to it and its provider (one is created on its person if it has none).
+  Nothing new is created. Note that `check_user_mappings.py` still reports such rows (it reads the merge's mapping
+  file); `--verify` is the check. Sanity check: the reused account's username must look like the row's `username` (letters and digits, letter
   case ignored: one contains the other, or a similarity of at least 0.6, e.g. `rjeanty` and `rojeanty`);
   otherwise the checks stop with a problem, which usually means the wrong uuid was pasted. A
   `reuse_account_uuid` that is the `central_user_uuid` (X) of any row is refused before anything runs: the fix may
@@ -49,8 +51,27 @@ Other columns:
 - The five uuid columns, all required on every case 1 and 2 row: `central_user_uuid`, `central_provider_uuid`
   (X and P on ZL Central), `site_user_uuid`, `site_person_uuid`, `site_provider_uuid` (the site's own, from the
   export). The site's uuids must not exist on ZL Central yet (except on an account this tool made on an earlier run).
+  A `retire` row needs `central_user_uuid`, `site_user_uuid` and `site_person_uuid`; give the two provider uuids too
+  when the site person had a provider (they are checked like case 1's, and the provider set below counts toward
+  "export records").
 - `username` is the label in messages. Any other column is ignored. The columns come from the name tables the
   finder's review produced; Excel "CSV UTF-8" (BOM, CRLF) is fine.
+
+**When `retire` is refused.** A `retire` row stops the run (a problem, like the input problems; `--verify` refuses
+the same input) when:
+
+- the site's export has any record of the row's site user or of any provider in its provider set (below): "has
+  <n> export record(s) to move; use case 1 or 2" (the same entries the moves collect; `check_user_mappings.py`'s
+  `site_export_records` column counts them the same way);
+- X is not in the `retired_log` of the row's own site (a site with `retired_log = none` reactivated nobody): "X was
+  not reactivated by this merge; nothing to retire (mark manual)";
+- X has logged in since the merge (its `lastLoginTimestamp` is after the merge of the row's group owner's site):
+  "X has logged in since the merge; retiring it would lock that person out (decide case 2 or manual)".
+
+**X shared with other rows.** X is retired and wiped once per run. A `retire` row adds nothing when X has a case 2
+row (the swap decides X, as for case 1 rows), when a case 1 row of the same run retires X (X in its own site's
+`retired_log`), or when another `retire` row of the run already does; it still counts as a retire row in the
+summary. Run again, the retire finds X already retired and wiped and changes nothing (0 log rows).
 
 Records move only where the site's export files say so. Nothing moves by name, and nothing moves by date except
 what a case 2 account did after the merge.
@@ -187,7 +208,9 @@ other sites' CSVs are still read for the cross-site checks.
    ```
 
    Read the files it writes (below): the problems file if it stops with exit 1, otherwise the summary, the plan
-   CSV and, for case 2, the case2 file. Fix the CSV or settings and rerun until it reports no problems.
+   CSV and, for case 2, the case2 file. Fix the CSV or settings and rerun until it reports no problems. The screen
+   shows per site and case the groups, rows and records moved; `retire` rows and `manual` rows are counted on lines
+   of their own.
    A dry run runs the real UPDATEs and then rolls them back, so it holds row locks while it runs: on production,
    dry-run only in the downtime. Its counts can differ from the apply's for groups that share one ZL Central
    account: each dry-run group is rolled back before the next one starts, so it still sees the records an earlier
@@ -209,12 +232,15 @@ other sites' CSVs are still read for the cross-site checks.
    Read-only. Checks per row: `account_exists`, `provider_exists`, `usernames`, `force_password`,
    `export_entries_moved`, `nothing_left_on_x`, `clinical_left_on_p` (no export entry of the encounter provider,
    orderer or dispenser still holds P, encounter providers matched by the same window as the apply; the detail
-   has the counts per table), `since_merge_moved` (case 2) and `retired_and_wiped`. Run it soon after the apply: once the person changes their password (`forcePassword` goes away) or
+   has the counts per table), `since_merge_moved` (case 2) and `retired_and_wiped`. A `retire` row has only
+   `no_site_account` (no account has the site user uuid) and `retired_and_wiped` (X retired, password, salt and
+   secret question and answer empty, no second-factor properties; `decided by case 2` / `pending case 2` when X has
+   a case 2 row). Run it soon after the apply: once the person changes their password (`forcePassword` goes away) or
    either account is edited again, some checks fail for good reasons. A case 2 row that has not run shows `case 2
    not applied yet` in every check and counts as passed: **exit 0 does not mean case 2 ran**. Read the screen line
    "N row(s): case 2 not applied yet".
 4. Rerun `check_user_mappings.py` for the site: it should no longer list the fixed rows (except `reuse` rows,
-   see above).
+   see above, and `retire` rows: the mapping onto X stays, with nothing imported under it).
 5. Next site.
 
 ### Production
@@ -487,7 +513,7 @@ is in the name (`fix-plan-cange-<time>.csv`).
 | `fix-problems-<time>.txt` | What stopped the run, as `<site> <username>: <reason>` (names, no passwords) | staff names: keep local |
 | `fix-plan-<time>.csv` | Per account and table: columns `site, username, case, group, table, column, source, rows` (counts, no uuids) | staff names: keep local |
 | `fix-changes-<time>.csv` | The same, for what an `--apply` committed | staff names: keep local |
-| `fix-summary-<time>.csv` | Per row: records moved per kind (patients, visits, encounters, obs, ...), from the export and since the merge; encounter providers voided since the merge and encounters with several provider rows; encounter providers left on P after the window (`encounter_providers_after_window`, should be 0); clinical references left on the wrong provider (`clinical_left_*`, should be 0); `log_rows`, the change log rows of the row (the account's own changes are on the owner's row) | staff names: keep local |
+| `fix-summary-<time>.csv` | Per row (a `retire` row has 0 moved and the log rows of its retire): records moved per kind (patients, visits, encounters, obs, ...), from the export and since the merge; encounter providers voided since the merge and encounters with several provider rows; encounter providers left on P after the window (`encounter_providers_after_window`, should be 0); clinical references left on the wrong provider (`clinical_left_*`, should be 0); `log_rows`, the change log rows of the row (the account's own changes are on the owner's row) | staff names: keep local |
 | `fix-case2-<time>.csv` | Case 2 details (above) | staff names: keep local |
 | `fix-plan-<time>.sql` | The exact SQL, **with password hashes and salts** | **do not share** |
 | `fix-plan-<time>-entries.tsv` | The export entries the SQL loads (uuids and dates from patient exports) | **do not share** |

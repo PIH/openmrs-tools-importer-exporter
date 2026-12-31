@@ -127,6 +127,58 @@ class ReactivatedTest(unittest.TestCase):
         self.assertEqual(self.problems([row('cange'), hsn]), [])
 
 
+class RetireTest(unittest.TestCase):
+    """retire_problems: a case retire row runs only when the export has nothing of its site user / provider set to
+    move, the row's own site's retired_log lists X, and X has not logged in since the merge."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: __import__('shutil').rmtree(self.dir))
+        self.st = LaterSiteInputsTest.settings(self)
+
+    def log(self, site):
+        path = self.dir / ('retired-%s.csv' % site)
+        path.write_text('target_uuid,target_username,retire_reason\n%s,x,y\n' % X.upper())
+        self.st.sites[site].retired_log = path
+
+    def problems(self, rows, records=0, logged_in=False, site=None):
+        groups = inputs.build_groups(rows, self.st)
+        states = {g.owner.site_user_uuid: checks.TargetState(3, 3, 1, True, logged_in, None, False) for g in groups}
+        counts = {(r.site, r.site_user_uuid): records for r in rows}
+        return checks.retire_problems(inputs.select_site(groups, site), self.st, states, counts)
+
+    def test_clean_retire_row(self):
+        self.log('hsn')
+        self.assertEqual(self.problems([row('hsn', case='retire')]), [])
+
+    def test_export_records_refuse(self):
+        self.log('hsn')
+        self.assertEqual(self.problems([row('hsn', case='retire')], records=3),
+                         ['hsn rjeanty: has 3 export record(s) to move; use case 1 or 2'])
+
+    def test_not_in_own_site_log_refuses(self):
+        msg = 'hsn rjeanty: X was not reactivated by this merge; nothing to retire (mark manual)'
+        self.assertEqual(self.problems([row('hsn', case='retire')]), [msg])   # retired_log = none
+        self.log('cange')   # another site's log does not count
+        self.assertEqual(self.problems([row('hsn', case='retire')]), [msg])
+
+    def test_logged_in_since_merge_refuses(self):
+        self.log('hsn')
+        self.assertEqual(self.problems([row('hsn', case='retire')], logged_in=True),
+                         ['hsn rjeanty: X has logged in since the merge; retiring it would lock that person out '
+                          '(decide case 2 or manual)'])
+
+    def test_all_reasons_and_other_cases_and_sites(self):
+        self.assertEqual(len(self.problems([row('hsn', case='retire')], records=1, logged_in=True)), 3)
+        self.assertEqual(self.problems([row('hsn', case='1'), row('sspe')], records=1, logged_in=True), [])
+        self.assertEqual(self.problems([row('hsn', case='retire')], records=1, site='cange'), [])
+
+    def test_uncounted_row_is_an_error(self):
+        groups = inputs.build_groups([row('hsn', case='retire')], self.st)
+        with self.assertRaises(ValueError):
+            checks.retire_problems(inputs.select_site(groups, None), self.st, {}, {})
+
+
 class MappedIndexTest(unittest.TestCase):
     """db_problems finds each row's site user file through the cached export index: one walk per export dir,
     not two per row."""
@@ -259,6 +311,21 @@ class ProviderSetTest(unittest.TestCase):
         self.st.sites['cange'].provider_mappings = None
         self.assertEqual(checks.provider_set_problems([self.row], self.st, site='cange'),
                          ['cange: provider_mappings not found'])
+
+    def test_retire_rows_get_their_provider_set(self):
+        """retire rows need the full set (their export records refuse them); the pair check runs too."""
+        self.provider_file(self.PERSON)
+        retire = Row('cange', 'rjeanty', 'retire', '', '', '', X, self.P, SITE_CANGE, self.PERSON, self.S1)
+        self.assertEqual(checks.provider_set_problems([retire], self.st), [])
+        self.assertEqual(checks.row_providers(retire), {self.S1, self.S2})
+        wrong = Row('cange', 'rjeanty', 'retire', '', '', '', X, '55555555-0000-0000-0000-000000000000', SITE_CANGE,
+                    self.PERSON, self.S1)
+        self.assertEqual(checks.provider_set_problems([wrong], self.st),
+                         ['cange rjeanty: ' + checks.PROVIDER_NOT_MAPPED])
+        # without provider uuids: an empty set
+        bare = Row('cange', 'rjeanty', 'retire', '', '', '', X, '', SITE_CANGE, self.PERSON, '')
+        self.assertEqual(checks.provider_set_problems([bare], self.st), [])
+        self.assertEqual(checks.row_providers(bare), set())
 
     def test_row_providers_needs_the_lookup(self):
         with self.assertRaises(ValueError):

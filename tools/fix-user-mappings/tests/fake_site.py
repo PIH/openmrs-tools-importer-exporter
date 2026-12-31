@@ -414,3 +414,30 @@ insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, c
 insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, date_created, uuid)
   values (7, 1, 1, 3, '%(t)s', '%(ep)s');
 """ % dict(t=SSPE_LOCAL_T, enc=S.sspe_enc_uuid, ep=S.sspe_ep_uuid)
+
+
+HSN_LOGIN_MS = 1797000000000   # 2026-12-11T14:40Z: after the HSN merge (2026-12-10T02:18Z)
+
+
+def add_retire_hsn(site: FakeSite, records: bool = False, in_log: bool = True, cange_case: str = 'manual') -> str:
+    """Case retire: add HSN (add_hsn, not linked to Cange) with its row as `retire`. The HSN merge mapped its site
+    user onto Central rjeanty (X) and reactivated X (X in HSN's retired_log unless in_log is False). Without
+    `records` the HSN export has nothing of the HSN user or provider (only its _user.json), so there is nothing to
+    move. The Cange row becomes `cange_case` (`manual` by default; '1' gets new_username rjeanty-cange). Returns the
+    seed SQL (the HSN encounter on the target, only with `records`)."""
+    S = FakeSite
+    tmp = site.settings_path.parent
+    seed = add_hsn(site, same_person=False)
+    if not records:
+        (site.export_dir.parent / 'export-hsn' / 'h1_patient.json').unlink()
+        seed = ''
+    hsn = tmp / 'hsn.csv'
+    hsn.write_text(hsn.read_text().replace('rjeanty,2,,', 'rjeanty,retire,,'))
+    site.csv_path.write_text(site.csv_path.read_text().replace(
+        'rjeanty,2,,,', 'rjeanty,%s,%s,,' % (cange_case, 'rjeanty-cange' if cange_case == '1' else '')))
+    if in_log:
+        (tmp / 'hsn_retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
+                                             % S.central_user_uuid)
+        ini = site.settings_path
+        ini.write_text(ini.read_text().replace('[hsn]\nretired_log = none\n', '[hsn]\nretired_log = hsn_retired.csv\n'))
+    return seed

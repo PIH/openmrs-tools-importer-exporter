@@ -2364,6 +2364,135 @@ class TrialCheckTest(CliBase):
         self.assertFalse([t for t, c in db.discover_schema(self.db).unkeyed_audit_columns if t.startswith('fixcheck')])
 
 
+class RetireTest(CliBase):
+    """Case retire (Task 16): X retired again and wiped, nothing created or moved; logged, undone, verified; refused
+    when the export has records to move, X was not reactivated by the row's merge, or X logged in since it."""
+    snapshot = ChangeLogTest.snapshot
+    apply = ChangeLogTest.apply
+    replay = ChangeLogTest.replay
+    undo = ChangeLogTest.undo
+    verify_rows = VerifyTest.verify_rows
+
+    def x(self):
+        return self.db.run("select retired, retire_reason, password is null, salt is null, secret_question is null, "
+                           "secret_answer is null from users where user_id = 3;")[0]
+
+    def x_properties(self):
+        return sorted(p for (p,) in self.db.run('select property from user_property where user_id = 3;'))
+
+    def refused(self, reason):
+        """A dry run and --verify both stop with exactly this problem; nothing changes."""
+        before = self.snapshot()
+        self.assertEqual(self.run_cli(), 1, self.stdout)
+        self.assertIn('1 problem(s) found; nothing was changed', self.stdout)
+        self.assertEqual(self.files('fix-problems-')[0].read_text(), 'hsn rjeanty: %s\n' % reason)
+        self.files('fix-problems-')[0].unlink()
+        self.assertEqual(self.run_cli('--verify'), 1, self.stdout)
+        self.assertIn('1 problem(s) found in the input; nothing was checked', self.stdout)
+        self.assertEqual(self.files('fix-problems-')[0].read_text(), 'hsn rjeanty: %s\n' % reason)
+        self.assertNoSecrets()
+        self.assertEqual(self.snapshot(), before)
+
+    def test_retire_applies_logs_undoes_and_verifies(self):
+        S = fake_site.FakeSite
+        fake_site.add_retire_hsn(self.site)
+        before = self.snapshot()
+        users = self.db.run('select count(*) from users;')[0][0]
+        rows = self.apply()
+        after = self.snapshot()
+        self.assertEqual(self.x(), ['1', actions.REACTIVATED_REASON, '1', '1', '1', '1'])
+        self.assertEqual(self.x_properties(), ['allowedVisitLocations', 'defaultLocale', 'lastLoginTimestamp'])
+        self.assertEqual(self.db.run('select count(*) from users;')[0][0], users)   # no account created
+        self.assertEqual(self.db.run("select count(*) from users where uuid = '%s';" % S.hsn_user_uuid), [['0']])
+        # only X's users row and properties changed, all under the retire row's group
+        self.assertEqual({(r.tbl, r.action, r.pk1_val) for r in rows},
+                         {('users', 'update', b'3'), ('user_property', 'delete', b'3')})
+        self.assertEqual({r.grp for r in rows}, {S.hsn_user_uuid})
+        self.replay(before, rows, after)
+        self.assertIn('retire rows (X retired and wiped only, nothing moved): 1', self.stdout)
+        self.assertIn('manual rows (not touched): 1', self.stdout)
+        self.assertNotIn('hsn case retire', self.stdout)
+        summary = self.read_csv(self.files('fix-summary-')[0])
+        self.assertEqual([(r['site'], r['case'], r['encounters_export'], r['log_rows']) for r in summary],
+                         [('hsn', 'retire', '0', str(len(rows)))])
+        self.assertNoSecrets()
+        checks_ = self.verify_rows()
+        self.assertEqual(checks_, {('hsn', 'no_site_account'): ('yes', 'none'),
+                                   ('hsn', 'retired_and_wiped'): ('yes', 'retired and wiped')})
+        lines, total = self.undo()
+        self.assertEqual(total, [str(len(rows)), str(len(rows))])
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.verify_rows(code=1)[('hsn', 'retired_and_wiped')], ('no', 'not retired and wiped'))
+
+    def test_retire_again_changes_nothing(self):
+        fake_site.add_retire_hsn(self.site)
+        self.assertGreater(len(self.apply()), 5)
+        after = self.snapshot()
+        self.assertEqual(self.apply(), [])
+        self.assertEqual(self.snapshot(), after)
+        self.assertIn('retire rows (X retired and wiped only, nothing moved): 1', self.stdout)
+
+    def test_refused_when_the_export_has_records(self):
+        self.db.run(fake_site.add_retire_hsn(self.site, records=True))
+        self.refused('has 3 export record(s) to move; use case 1 or 2')
+
+    def test_refused_when_x_not_in_the_retired_log(self):
+        fake_site.add_retire_hsn(self.site, in_log=False)
+        self.refused('X was not reactivated by this merge; nothing to retire (mark manual)')
+
+    def test_refused_when_x_logged_in_since_the_merge(self):
+        fake_site.add_retire_hsn(self.site)
+        self.db.run("update user_property set property_value = '%d' where user_id = 3 and property = "
+                    "'lastLoginTimestamp';" % fake_site.HSN_LOGIN_MS)
+        self.refused('X has logged in since the merge; retiring it would lock that person out (decide case 2 or '
+                     'manual)')
+
+    def test_case1_on_the_same_x_retires_it_once(self):
+        """Cange case 1 (its merge reactivated X too) and the HSN retire row on X: the case 1 group retires and
+        wipes X; the retire group adds nothing (no log rows) and still counts as a retire row."""
+        S = fake_site.FakeSite
+        fake_site.add_retire_hsn(self.site, cange_case='1')
+        ini = self.site.settings_path
+        ini.write_text(ini.read_text().replace('[cange]\nretired_log = none\n', '[cange]\nretired_log = hsn_retired.csv\n'))
+        rows = self.apply()
+        self.assertEqual(self.x(), ['1', actions.REACTIVATED_REASON, '1', '1', '1', '1'])
+        retires = [r for r in rows if r.tbl == 'users' and r.pk1_val == b'3' and r.col == 'retired']
+        self.assertEqual([r.grp for r in retires], [S.site_user_uuid])
+        self.assertEqual([r for r in rows if r.grp == S.hsn_user_uuid], [])
+        self.assertIn('retire rows (X retired and wiped only, nothing moved): 1', self.stdout)
+        checks_ = self.verify_rows()
+        self.assertEqual({k: v for k, v in checks_.items() if v[0] != 'yes'}, {})
+        self.assertEqual(checks_[('hsn', 'retired_and_wiped')], ('yes', 'retired and wiped'))
+        self.assertEqual(checks_[('cange', 'retired_and_wiped')], ('yes', 'retired and wiped'))
+
+
+class RetireTrialCheckTest(CliBase):
+    """trial_check explains a retire run (compare-log) and its undo (compare-undo) without exceptions."""
+    tc = TrialCheckTest.tc
+    total = TrialCheckTest.total
+    details = TrialCheckTest.details
+    assertNoValues = TrialCheckTest.assertNoValues
+    apply = TrialCheckTest.apply
+    undo = TrialCheckTest.undo
+
+    def test_retire(self):
+        fake_site.add_retire_hsn(self.site)
+        self.assertEqual(self.tc('snapshot', 'before'), 0, self.tc_out)
+        self.apply()
+        self.assertEqual(self.tc('snapshot', 'after'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-log'), 0, self.tc_out)
+        rows, log_rows, diffs, explained, bad_diff, bad_log = self.total()
+        self.assertGreater(log_rows, 5)
+        self.assertEqual((explained, bad_diff, bad_log), (diffs, 0, 0))
+        self.assertEqual(self.details('compare-log'), [])
+        self.assertEqual(self.undo(), [])
+        self.assertEqual(self.tc('snapshot', 'undone'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-undo'), 0, self.tc_out)
+        self.assertIn('undone equals before; 0 kept row(s)', self.tc_out)
+        self.assertEqual(self.details('compare-undo'), [])
+        self.assertNoValues()
+
+
 def changelog_columns():
     import changelog
     return changelog.LOG_COLUMNS
