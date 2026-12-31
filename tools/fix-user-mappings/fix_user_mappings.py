@@ -368,8 +368,8 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
         written.append(path.name)
 
     if args.write_undo:
-        return _write_undo(args.write_undo, db.Mysql(args.mysql), args.confirm_db, undo_names, write_csv, write_text,
-                           written)
+        return _write_undo(args.write_undo, db.Mysql(args.mysql), args.confirm_db, settings.acting_user, undo_names,
+                           write_csv, write_text, written)
     rows = [r for s in settings.sites.values() for r in inputs.load_rows(s)]
     problems = inputs.offline_problems(rows, settings)
     groups = inputs.build_groups([r for r in rows if r.central_user_uuid], settings)
@@ -444,11 +444,12 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
         # the committed groups' log rows, also after a failure or an interrupt
         try:
             log_rows: Optional[List[changelog.LogRow]] = changelog.read_log(mysql, run_id)
+            undo_schema = db.discover_schema(mysql)   # the foreign keys as they are now, for the undo's guards
         except (db.MysqlError, OSError):
             log_rows = None
         if log_rows is not None:
             write_csv(name('log'), changelog.LOG_COLUMNS, changelog.csv_rows(log_rows))
-            write_text(name('undo', 'sql'), changelog.undo_sql(log_rows, run_id))
+            write_text(name('undo', 'sql'), changelog.undo_sql(log_rows, run_id, undo_schema, settings.acting_user))
     write_text(out_dir / entries_name, ''.join(
         '%s\t%s\t%s\t%s\t%s\t%s\n' % (grp, e.table, '|'.join(e.key), e.column, e.site_value, e.date)
         for p in plans for grp, e in p.entries))
@@ -495,6 +496,9 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     else:
         print('change log: %d row(s) in %s, run id %s; undo script %s (do not share)'
               % (len(log_rows), changelog.LOG_TABLE, run_id, name('undo', 'sql').name))
+    if args.apply and (error is not None or interrupted):
+        print('the run stopped part way: groups may still commit after this (e.g. over ssh). Check again later and '
+              'write the change log and undo script again from the database: --write-undo %s' % run_id)
     clinical_left = clinical_left_total(summary)
     if clinical_left:
         print('WARNING: %d clinical provider reference(s) from the site exports are still on the wrong provider '
@@ -505,8 +509,8 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     return 3 if error is not None or interrupted else 1 if clinical_left else 0
 
 
-def _write_undo(run_id: str, mysql: db.Mysql, confirm_db: Optional[str], paths, write_csv, write_text,
-                written) -> int:
+def _write_undo(run_id: str, mysql: db.Mysql, confirm_db: Optional[str], acting_user: str, paths, write_csv,
+                write_text, written) -> int:
     """--write-undo: read-only; the run's log rows to the log CSV (redacted) and the undo script. Exit 1 if the
     run has no log rows."""
     database = mysql.run('SELECT DATABASE()')[0][0]
@@ -519,7 +523,7 @@ def _write_undo(run_id: str, mysql: db.Mysql, confirm_db: Optional[str], paths, 
         print('no change log rows for run id %s in %s' % (run_id, changelog.LOG_TABLE))
         return 1
     write_csv(paths[0], changelog.LOG_COLUMNS, changelog.csv_rows(rows))
-    write_text(paths[1], changelog.undo_sql(rows, run_id))
+    write_text(paths[1], changelog.undo_sql(rows, run_id, db.discover_schema(mysql), acting_user))
     print('change log: %d row(s) for run id %s; undo script %s (do not share)' % (len(rows), run_id, paths[1].name))
     print('files: %s' % ', '.join(written))
     return 0

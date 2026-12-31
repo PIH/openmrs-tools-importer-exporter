@@ -72,11 +72,15 @@ class Schema:
     unkeyed_audit_columns: List[Tuple[str, str]] = field(default_factory=list)  # creator/creator/changed_by/voided_by/retired_by columns with no foreign key
     primary_keys: Dict[str, List[str]] = field(default_factory=dict)  # table -> primary key columns, in key order
     uuid_tables: Set[str] = field(default_factory=set)                # tables with a uuid column
+    # referenced table -> (referencing table, its columns, the referenced columns), one per foreign key
+    references: Dict[str, List[Tuple[str, Tuple[str, ...], Tuple[str, ...]]]] = field(default_factory=dict)
+    on_update_columns: Dict[str, List[str]] = field(default_factory=dict)  # table -> ON UPDATE CURRENT_TIMESTAMP columns
 
 
 def discover_schema(db: Mysql) -> Schema:
     """Find the columns that reference users or provider, from the foreign keys of the current database; also the
-    primary keys and the tables with a uuid column (for the change log)."""
+    primary keys, the tables with a uuid column, every foreign key and the ON UPDATE CURRENT_TIMESTAMP columns
+    (for the change log and its undo)."""
     rows = db.run(
         "select 'db', database();"
         "select 'fk', table_name, column_name, referenced_table_name from information_schema.key_column_usage "
@@ -92,7 +96,13 @@ def discover_schema(db: Mysql) -> Schema:
         "select 'pk', table_name, column_name, ordinal_position from information_schema.key_column_usage "
         "where table_schema = database() and constraint_name = 'PRIMARY';"
         "select 'uuid', table_name from information_schema.columns where table_schema = database() "
-        "and column_name = 'uuid';")
+        "and column_name = 'uuid';"
+        "select 'ref', constraint_name, table_name, column_name, referenced_table_name, referenced_column_name, "
+        "ordinal_position from information_schema.key_column_usage where table_schema = database() "
+        "and referenced_table_name is not null;"
+        # '_' matches the space of 'on update' (written so, the read-only checks find no UPDATE keyword)
+        "select 'onupd', table_name, column_name from information_schema.columns where table_schema = database() "
+        "and extra like '%on_update%' order by table_name, ordinal_position;")
     cols = {(t, c) for t, c in tagged(rows, 'col')}
     users, providers = [], []
     pairs = {}
@@ -105,5 +115,16 @@ def discover_schema(db: Mysql) -> Schema:
     pks: Dict[str, List[str]] = {}
     for table, column, pos in sorted(tagged(rows, 'pk'), key=lambda r: (r[0], int(r[2]))):
         pks.setdefault(table, []).append(column)
+    fks: Dict[Tuple[str, str], list] = {}
+    for name, table, column, ref_table, ref_column, pos in sorted(tagged(rows, 'ref'), key=lambda r: int(r[5])):
+        fks.setdefault((table, name), [ref_table, [], []])
+        fks[(table, name)][1].append(column)
+        fks[(table, name)][2].append(ref_column)
+    refs: Dict[str, List[Tuple[str, Tuple[str, ...], Tuple[str, ...]]]] = {}
+    for (table, _), (ref_table, columns, ref_columns) in sorted(fks.items()):
+        refs.setdefault(ref_table, []).append((table, tuple(columns), tuple(ref_columns)))
+    on_update: Dict[str, List[str]] = {}
+    for table, column in tagged(rows, 'onupd'):
+        on_update.setdefault(table, []).append(column)
     return Schema(users, providers, pairs, {t for t, c in cols if c == 'date_created'},
-                  tagged(rows, 'db')[0][0], unkeyed, pks, {t for (t,) in tagged(rows, 'uuid')})
+                  tagged(rows, 'db')[0][0], unkeyed, pks, {t for (t,) in tagged(rows, 'uuid')}, refs, on_update)

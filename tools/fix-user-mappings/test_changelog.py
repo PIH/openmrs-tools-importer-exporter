@@ -35,7 +35,7 @@ class TableTest(unittest.TestCase):
         self.assertIn("'CREATE TABLE IF NOT EXISTS fix_user_mappings_log (", real)
         self.assertIn("'CREATE TEMPORARY TABLE IF NOT EXISTS fix_user_mappings_log (", temp)
         for sql in (real, temp):
-            for part in ('log_id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY', 'run_id VARCHAR(40) NOT NULL',
+            for part in ('log_id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY', 'run_id VARCHAR(64) NOT NULL',
                          'grp VARCHAR(80) NOT NULL', 'action VARCHAR(8) NOT NULL', 'tbl VARCHAR(64)',
                          'pk2_col VARCHAR(64) NULL', 'row_uuid CHAR(38) NULL', 'col VARCHAR(64) NULL',
                          'old_value TEXT CHARACTER SET utf8mb4 NULL', 'logged_at DATETIME NOT NULL',
@@ -114,29 +114,49 @@ class RedactTest(unittest.TestCase):
         self.assertEqual(rows[0].old, b'HASH')   # the rows themselves keep the values (for the undo)
 
 
+def undo_schema():
+    s = schema(user_role=['user_id', 'role'], person_name=['person_name_id'])
+    s.references = {'users': [('user_property', ('user_id',), ('user_id',)), ('obs', ('creator',), ('user_id',))],
+                    'person': [('users', ('person_id',), ('person_id',)), ('person_name', ('person_id',), ('person_id',)),
+                               ('obs', ('person_id',), ('person_id',))]}
+    s.uuid_tables |= {'person_name'}
+    s.on_update_columns = {'obs': ['ts']}
+    return s
+
+
+def undo(rows, **kw):
+    return changelog.undo_sql(rows, 'r1', undo_schema(), 'admin', **kw)
+
+
+def changes(sql):
+    """The undo's data statements (not its own log rows, variables or report lines)."""
+    return [l for l in sql.split('\n') if l and not l.startswith(('--', 'SET', 'SELECT', 'START', 'ROLLBACK',
+                                                                  'INSERT INTO fix_user_mappings_log'))]
+
+
 class UndoTest(unittest.TestCase):
     def test_reverse_order_hex_values_and_guards(self):
         rows = [row(1, 'insert', 'person', '50', uuid='p-uuid'),
                 row(2, 'insert', 'user_property', '50', 'property_value', None, 'true', pk2='forcePassword'),
                 row(3, 'update', 'obs', '7', 'creator', '3', '50'),
                 row(4, 'delete', 'user_property', '3', 'property_value', "it's", pk2='authentication.totp.secret')]
-        sql = changelog.undo_sql(rows, 'r1')
+        sql = undo(rows)
         body = [l for l in sql.split('\n') if l and not l.startswith('--')]
-        self.assertEqual(body[:3], ['SET autocommit=0;', 'START TRANSACTION;', 'SET @undo_done = 0;'])
+        self.assertEqual(body[:3], ['SET autocommit=0;', 'SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ;',
+                                    'START TRANSACTION;'])
         self.assertEqual(body[-1], 'ROLLBACK;')
         self.assertTrue(sql.endswith('ROLLBACK;\n'))
         self.assertIn('change the last line to COMMIT;', sql)
-        stmts = [l for l in body if not l.startswith(('SET', 'SELECT', 'START', 'ROLLBACK'))]
-        self.assertEqual(stmts, [
+        self.assertEqual(changes(sql), [
             'INSERT INTO `user_property` (`user_id`, `property`, `property_value`) SELECT %s, %s, %s FROM DUAL '
             'WHERE NOT EXISTS (SELECT 1 FROM `user_property` WHERE `user_id` = %s AND `property` = %s);'
             % (hx('3'), hx('authentication.totp.secret'), hx("it's"), hx('3'), hx('authentication.totp.secret')),
-            'UPDATE `obs` SET `creator` = %s WHERE BINARY CONVERT(`creator` USING utf8mb4) <=> %s AND `obs_id` IN '
-            '(%s);' % (hx('3'), hx('50'), hx('7')),
-            'DELETE FROM `user_property` WHERE `user_id` = %s AND `property` = %s AND BINARY CONVERT(`property_value` '
-            'USING utf8mb4) <=> %s;' % (hx('50'), hx('forcePassword'), hx('true')),
-            'DELETE FROM `person` WHERE `person_id` = %s AND BINARY CONVERT(`uuid` USING utf8mb4) <=> %s;'
-            % (hx('50'), hx('p-uuid'))])
+            'UPDATE `obs` SET `creator` = %s, `ts` = `ts` WHERE BINARY CONVERT(`creator` USING utf8mb4) <=> %s AND '
+            '`obs_id` IN (%s);' % (hx('3'), hx('50'), hx('7')),
+            "DELETE FROM `user_property` WHERE `user_id` = %s AND `property` = %s AND BINARY CONVERT(`property_value` "
+            "USING utf8mb4) <=> %s AND @undo_ref = '';" % (hx('50'), hx('forcePassword'), hx('true')),
+            "DELETE FROM `person` WHERE `person_id` = %s AND BINARY CONVERT(`uuid` USING utf8mb4) <=> %s AND "
+            "@undo_ref = '';" % (hx('50'), hx('p-uuid'))])
         # a count line after each statement: first and last log_id, action, table, column, rows expected, changed
         self.assertIn("SELECT 'UNDO', 4, 4, 'delete', 'user_property', 'property_value', 1, @undo_rc;", body)
         self.assertIn("SELECT 'UNDO', 1, 1, 'insert', 'person', '', 1, @undo_rc;", body)
@@ -144,13 +164,65 @@ class UndoTest(unittest.TestCase):
         self.assertEqual(body.count('SET @undo_rc = ROW_COUNT();'), 4)
         self.assertNotIn("it's", sql)
 
+    def test_inserted_rows_are_deleted_only_when_nothing_references_them(self):
+        rows = [row(1, 'insert', 'person', '50', uuid='p-uuid'),
+                row(2, 'insert', 'person_name', '60', uuid='n-uuid', pk1_col='person_name_id'),
+                row(3, 'insert', 'users', '57', uuid='u-uuid')]
+        lines = undo(rows).split('\n')
+        # users: one check per foreign key into users, from the row itself
+        ref = [l for l in lines if l.startswith('SET @undo_ref')]
+        self.assertEqual(ref[0], "SET @undo_ref = IFNULL((SELECT CONCAT_WS(',', NULL, IF(EXISTS(SELECT 1 FROM "
+                                 "`user_property` c WHERE c.`user_id` = p.`user_id`), 'user_property.user_id', NULL), "
+                                 "IF(EXISTS(SELECT 1 FROM `obs` c WHERE c.`creator` = p.`user_id`), 'obs.creator', "
+                                 "NULL)) FROM `users` p WHERE `user_id` = %s), '');" % hx('57'))
+        # a name (only describes its person) is kept while its person is used by anything but names / attributes
+        self.assertIn("IF(EXISTS(SELECT 1 FROM `users` c JOIN `person` q ON c.`person_id` = q.`person_id` WHERE "
+                      "q.`person_id` = p.`person_id`), 'person: users.person_id', NULL)", ref[1])
+        self.assertIn("'person: obs.person_id'", ref[1])
+        self.assertNotIn("'person: person_name", ref[1])
+        self.assertIn("'person_name.person_id'", ref[2])   # the person itself
+        # a kept row is reported, a kept user is retired (and the undo logs that)
+        self.assertIn("SELECT 'KEPT', 'users', CONCAT_WS(',', %s), CONCAT('still referenced: ', @undo_ref) FROM DUAL "
+                      "WHERE @undo_ref <> '';" % hx('57'), lines)
+        retire = [l for l in lines if l.startswith('UPDATE `users`')]
+        self.assertEqual(retire, ["UPDATE `users` SET `retired` = 1, `retired_by` = @undo_acting, `date_retired` = "
+                                  "@undo_now, `retire_reason` = 'HAI-1349 undo: account kept, still referenced' WHERE "
+                                  "`user_id` = %s AND @undo_ref <> '' AND NOT (`retired` = 1 AND `retire_reason` <=> "
+                                  "'HAI-1349 undo: account kept, still referenced');" % hx('57')])
+        self.assertIn("SET @undo_acting = (SELECT user_id FROM users WHERE username = 'admin');", lines)
+
+    def test_the_undo_logs_itself(self):
+        rows = [row(1, 'insert', 'users', '57', uuid='u-uuid'), row(2, 'update', 'obs', '7', 'creator', '3', '57'),
+                row(3, 'delete', 'user_property', '3', 'property_value', 'fr', pk2='defaultLocale')]
+        sql = undo(rows)
+        lines = sql.split('\n')
+        self.assertIn("SET @undo_run = CONCAT('r1', '-undo-', DATE_FORMAT(NOW(), '%Y%m%d-%H%i%s'));", lines)
+        self.assertIn("SELECT 'UNDO-RUN', @undo_run;", lines)
+        logs = [l for l in lines if l.startswith('INSERT INTO fix_user_mappings_log')]
+        head = 'SELECT DISTINCT @undo_run, %r, ' % GRP
+        # the re-inserted property: after, only if it was inserted
+        self.assertIn(head + "'insert', 'user_property', 'user_id', t.`user_id`, 'property', t.`property`, NULL, "
+                      "'property_value', NULL, t.`property_value`, @undo_now FROM `user_property` t WHERE `user_id` = "
+                      "%s AND `property` = %s AND @undo_rc > 0;" % (hx('3'), hx('defaultLocale')), logs[0])
+        # the moved row: before, with the same WHERE
+        self.assertIn(head + "'update', 'obs', 'obs_id', t.`obs_id`, NULL, NULL, t.`uuid`, 'creator', t.`creator`, "
+                      "%s, @undo_now FROM `obs` t WHERE BINARY CONVERT(`creator` USING utf8mb4) <=> %s AND `obs_id` IN "
+                      "(%s);" % (hx('3'), hx('57'), hx('7')), logs[1])
+        # the deleted account row: before; the kept account's retire: before, per column
+        self.assertIn(head + "'delete', 'users', 'user_id', t.`user_id`, NULL, NULL, t.`uuid`, NULL, NULL, NULL, "
+                      "@undo_now FROM `users` t WHERE `user_id` = %s" % hx('57'), logs[2])
+        self.assertEqual([re.search(r"'update', 'users', .*?, '(\w+)', t\.", l).group(1) for l in logs[3:]],
+                         ['retired', 'retired_by', 'date_retired', 'retire_reason'])
+        order = [sql.index(s) for s in (logs[1], 'UPDATE `obs`', logs[2], 'DELETE FROM `users`')]
+        self.assertEqual(order, sorted(order))
+
     def test_null_values_and_batched_updates(self):
         rows = [row(i, 'update', 'obs', str(i), 'creator', '3', '50') for i in range(1, 4)]
         rows += [row(4, 'update', 'users', '3', 'password', 'H', None), row(5, 'update', 'obs', '9', 'creator', '3', '50')]
-        sql = changelog.undo_sql(rows, 'r1', batch=2)
-        stmts = [l for l in sql.split('\n') if l.startswith('UPDATE')]
-        self.assertEqual(stmts[0], 'UPDATE `obs` SET `creator` = %s WHERE BINARY CONVERT(`creator` USING utf8mb4) '
-                                   '<=> %s AND `obs_id` IN (%s);' % (hx('3'), hx('50'), hx('9')))
+        sql = undo(rows, batch=2)
+        stmts = [l for l in changes(sql) if l.startswith('UPDATE')]
+        self.assertEqual(stmts[0], 'UPDATE `obs` SET `creator` = %s, `ts` = `ts` WHERE BINARY CONVERT(`creator` USING '
+                                   'utf8mb4) <=> %s AND `obs_id` IN (%s);' % (hx('3'), hx('50'), hx('9')))
         self.assertEqual(stmts[1], 'UPDATE `users` SET `password` = %s WHERE BINARY CONVERT(`password` USING utf8mb4) '
                                    '<=> NULL AND `user_id` IN (%s);' % (hx('H'), hx('3')))
         self.assertIn('IN (%s, %s);' % (hx('3'), hx('2')), stmts[2])
@@ -161,16 +233,16 @@ class UndoTest(unittest.TestCase):
 
     def test_empty_value_and_composite_update(self):
         rows = [row(1, 'update', 'user_property', '3', 'property_value', '', 'x', pk2='defaultLocale')]
-        sql = changelog.undo_sql(rows, 'r1')
+        sql = undo(rows)
         self.assertIn("UPDATE `user_property` SET `property_value` = _utf8mb4 X'' WHERE BINARY CONVERT("
                       "`property_value` USING utf8mb4) <=> %s AND `user_id` = %s AND `property` = %s;"
                       % (hx('x'), hx('3'), hx('defaultLocale')), sql)
 
     def test_bad_identifier_refused(self):
         with self.assertRaises(ValueError):
-            changelog.undo_sql([row(1, 'update', 'obs; drop', '1', 'creator', '1', '2')], 'r1')
+            undo([row(1, 'update', 'obs; drop', '1', 'creator', '1', '2')])
         with self.assertRaises(ValueError):
-            changelog.undo_sql([row(1, 'frob', 'obs', '1', 'creator', '1', '2')], 'r1')
+            undo([row(1, 'frob', 'obs', '1', 'creator', '1', '2')])
 
 
 class ReadTest(unittest.TestCase):
@@ -192,7 +264,8 @@ class ReadTest(unittest.TestCase):
 
     def test_run_id_checked(self):
         self.assertTrue(changelog.valid_run_id('20261230-101500-cange'))
-        for bad in ("x'y", '', 'a' * 41, 'a b'):
+        self.assertTrue(changelog.valid_run_id('20261230-101500-cange-undo-20261231-090000'))
+        for bad in ("x'y", '', 'a' * 65, 'a b'):
             self.assertFalse(changelog.valid_run_id(bad))
 
 

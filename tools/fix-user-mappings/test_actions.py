@@ -718,6 +718,32 @@ class ChangeLogSqlTest(unittest.TestCase):
         self.assertEqual(lines[i - 1], 'SET @fix_insert = (@new_provider IS NULL);')
         self.assertIn("FROM provider t WHERE t.uuid = '%s' AND @fix_insert = 1;" % SP, sql)
 
+    def test_on_update_timestamps_kept(self):
+        """A column with ON UPDATE CURRENT_TIMESTAMP is set to itself in every UPDATE of its table, so MySQL does
+        not change it behind the log."""
+        s = account_schema()
+        s.on_update_columns = {'obs': ['ts'], 'encounter': ['ts1', 'ts2'], 'users': ['ts']}
+        log = changelog.ChangeLog(s)
+        sql = actions.export_moves_sql(GRP, s, 3, 7, [entry('obs', ('o1',))], MERGE_AT, log=log)
+        self.assertIn('SET t.creator = @new_user, t.ts = t.ts WHERE', sql)
+        sql = actions.since_merge_moves_sql(GRP, s, 3, 7, MERGE, EXCL, log=log)
+        self.assertIn('UPDATE encounter t SET t.creator = @new_user, t.ts1 = t.ts1, t.ts2 = t.ts2 WHERE', sql)
+        self.assertIn('UPDATE obs t SET t.voided_by = @new_user, t.ts = t.ts WHERE', sql)
+        sql = actions.retire_and_wipe_sql(3, 'admin', actions.REACTIVATED_REASON, GRP, log=log)
+        self.assertIn('date_changed = @fix_now, ts = ts WHERE user_id = 3', sql)
+        sql = actions.swap_sql(3, 'rjeanty', 'rjeanty-central', 'admin', True, None, GRP, log=log)
+        self.assertIn('n.date_changed = @fix_now, n.ts = n.ts WHERE n.user_id = @new_user', sql)
+        self.assertEqual(sql.count('ts = ts WHERE user_id'), 3)     # X's rename and login, the new account's rename
+        self.assertIn("SET username = 'rjeanty', ts = ts WHERE user_id = @new_user", sql)
+        self.assertNotIn('ts = ts', actions.export_moves_sql(GRP, s, 3, 7, [entry('concept', ('c1',))], MERGE_AT,
+                                                             log=log))
+
+    def test_move_of_a_primary_key_column_refused(self):
+        s = schema()
+        s.primary_keys['obs'] = ['obs_id', 'creator']
+        with self.assertRaisesRegex(ValueError, 'obs.creator is part of the primary key'):
+            actions.export_moves_sql(GRP, s, 3, 7, [entry('obs', ('o1',))], MERGE_AT, log=changelog.ChangeLog(s))
+
     def test_wide_primary_key_refused_at_plan_time(self):
         s = schema()
         s.primary_keys['obs'] = ['a', 'b', 'c']

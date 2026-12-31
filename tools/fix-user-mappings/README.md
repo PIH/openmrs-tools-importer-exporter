@@ -294,7 +294,7 @@ the log is for finding out later what changed, and for undoing one run.
 | Column | Holds |
 | --- | --- |
 | `log_id` | Order of the changes |
-| `run_id` | The run: its time stamp as in the file names, plus `-<site>` with `--site` (shown on screen as `run id:`) |
+| `run_id` | The run: its time stamp as in the file names, plus `-<site>` with `--site` (shown on screen as `run id:`); an undo's rows have `<run id>-undo-<time>` |
 | `grp` | The COUNT label: the group key (owner's site user uuid), or `<key>:<site>` for a later `same_person_as` row |
 | `action` | `update`, `insert` or `delete` |
 | `tbl`, `pk1_col`, `pk1_val`, `pk2_col`, `pk2_val` | The row, by its primary key (two columns for `user_property` and `user_role`) |
@@ -305,8 +305,10 @@ the log is for finding out later what changed, and for undoing one run.
 An update or delete is logged just before it, by `INSERT ... SELECT` with the same `FROM` / `WHERE`, so the old
 values are the ones it replaced; an insert is logged just after it, by the new row's key. The run uses REPEATABLE
 READ so the rows read for the log stay locked until the change. A table the fix would change with no primary key,
-or one of more than two columns, stops the plan (`stopped: ValueError`). Values are stored as text (dates as
-`YYYY-MM-DD HH:MM:SS`) in utf8mb4.
+or one of more than two columns, stops the plan (`stopped: ValueError`), and so does a move of a column that is
+part of its table's primary key. Values are stored as text (dates as `YYYY-MM-DD HH:MM:SS`) in utf8mb4. A
+`TIMESTAMP ... ON UPDATE CURRENT_TIMESTAMP` column (for example `chartsearch_history.last_searched_at`) on a table
+the fix or the undo updates is set to its own value in that UPDATE, so MySQL does not change it behind the log.
 
 A dry run writes the same rows into a temporary table, so it leaves nothing behind; the screen shows
 `change log: N row(s) would be written` and the summary's `log_rows` column has them per row. After an `--apply`
@@ -319,6 +321,8 @@ A dry run writes the same rows into a temporary table, so it leaves nothing behi
 
 `--write-undo <run id>` writes both again for any earlier run, from the table (read-only, like `--verify`;
 `--confirm-db` is checked if given): `fix-log-of-<run id>-<time>.csv` and `fix-undo-of-<run id>-<time>.sql`.
+After an apply that failed or was interrupted, the screen says to run it again later: groups may still commit
+after the tool has read the log (for example over ssh).
 
 **Undo a run**: run the undo file with the same `--mysql` command, `<mysql command> -N -B < fix-undo-<time>.sql`.
 It is one transaction, in reverse log order, and ends in `ROLLBACK`, so the first run changes nothing: read its
@@ -327,10 +331,21 @@ holds what the run left there (an update: the column still has the new value; an
 with its uuid and value; a delete: no row has taken its key); otherwise the row is skipped. After each statement a
 line `UNDO <first log_id> <last log_id> <action> <table> <column> <rows expected> <rows changed>`; fewer rows
 changed than expected means rows were skipped (changed since the run). The last line is
-`UNDO-TOTAL <expected> <changed>`. Values are written as hex literals. A row the run inserted that is used now (for
-example the new account has logged in, which adds user properties, or recorded data) stops the script with a
-foreign key error, and nothing changes: deal with those rows by hand first. Undo runs from newest to oldest: undo
-a later run (or a later site) before an earlier one. The undo itself is not logged. Restart OpenMRS afterwards.
+`UNDO-TOTAL <expected> <changed>`. Values are written as hex literals.
+
+A row the run inserted (the new account's person, names, phone, user, roles, properties, provider) is deleted only
+if no foreign key references it now. The checks come from the foreign keys when the file is written, so before
+using an old undo file, write it again with `--write-undo` (a foreign key added since would otherwise stop the
+script with an error, changing nothing). A referenced row stays, with a line
+`KEPT <table> <key> still referenced: <table.column, ...>`; a kept account (users row) is retired with the reason
+`HAI-1349 undo: account kept, still referenced` (by `acting_user`). A person's names and phone stay while the
+person stays (for example because the kept account uses it). So an account that has been used since keeps its
+records made since, while everything the run moved goes back to X / P.
+
+The undo records its own changes in `fix_user_mappings_log` in the same transaction, with the run id
+`<run id>-undo-<time it ran>` (shown in the line `UNDO-RUN`), so a later reader sees that it ran and what it
+changed. Undo runs from newest to oldest: undo a later run (or a later site) before an earlier one. Restart OpenMRS
+afterwards.
 
 Not logged: `--lock-users` / `--unlock-users` (their own reversible pair: the lock reason marks exactly the users
 they retired), the session temporary table `fix_entry`, and the log table itself.

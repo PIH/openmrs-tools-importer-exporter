@@ -1228,6 +1228,8 @@ class CliTest(CliBase):
         self.assertEqual({r['grp'] for r in log}, {S.site_user_uuid})
         self.assertIn('-- fix-user-mappings: undo of run', self.files('fix-undo-')[0].read_text())
         self.assertIn('change log: %d row(s) in fix_user_mappings_log' % len(log), self.stdout)
+        self.assertIn('Check again later and write the change log and undo script again from the database: '
+                      '--write-undo ', self.stdout)
 
     def test_cli_locked_users(self):
         import fix_user_mappings
@@ -1266,6 +1268,7 @@ class CliTest(CliBase):
         pw = self.read_csv(self.files('new-passwords-')[0])
         self.assertEqual({r['status'] for r in pw}, {'not committed'})
         self.assertEqual(self.files('fix-changes-'), [])
+        self.assertIn('--write-undo ', self.stdout)
         self.assertNoSecrets(*[r['temporary_password'] for r in pw])
 
     def test_cli_commit_without_done_line_is_committed(self):
@@ -1834,7 +1837,8 @@ class ChangeLogTest(CliBase):
         self.assertEqual(state, after)
 
     def undo(self, commit=True):
-        """Run the undo file written by the apply (its last line switched to COMMIT); return the UNDO lines."""
+        """Run the undo file written by the apply (its last line switched to COMMIT); return the UNDO lines and the
+        UNDO-TOTAL line (self.kept: the KEPT lines)."""
         files = self.files('fix-undo-')
         self.assertEqual(len(files), 1)
         self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
@@ -1843,6 +1847,7 @@ class ChangeLogTest(CliBase):
         if commit:
             text = text[:-len('ROLLBACK;\n')] + 'COMMIT;\n'
         out = self.db.run(text)
+        self.kept = db.tagged(out, 'KEPT')
         return db.tagged(out, 'UNDO'), db.tagged(out, 'UNDO-TOTAL')[0]
 
     def check_run(self, include_case2=False, actions_expected=()):
@@ -1859,7 +1864,15 @@ class ChangeLogTest(CliBase):
         self.assertEqual(total, [str(len(rows)), str(len(rows))])
         self.assertTrue(all(l[-2] == l[-1] for l in lines), [l for l in lines if l[-2] != l[-1]])
         self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.undo_log_rows(), len(rows))        # the undo logged each row it changed back
         return rows
+
+    def undo_log_rows(self):
+        n = self.db.run("select count(*), count(distinct run_id) from fix_user_mappings_log where run_id like '%s-undo-%%';"
+                        % self.run_id)[0]
+        if n[0] != '0':
+            self.assertEqual(n[1], '1')
+        return int(n[0])
 
     def as_case1(self):
         csv = self.site.csv_path
@@ -1905,7 +1918,8 @@ class ChangeLogTest(CliBase):
         self.assertEqual(reason[0]['new_value'], actions.REACTIVATED_REASON)
         # the database keeps the real values (for the undo)
         self.assertEqual(self.db.run("select old_value from fix_user_mappings_log where tbl = 'users' and col = "
-                                     "'password' and pk1_val = '3';"), [[fake_site.SITE_PASSWORD_HASH]])
+                                     "'password' and pk1_val = '3' and run_id = '%s';" % self.run_id),
+                         [[fake_site.SITE_PASSWORD_HASH]])
 
     def test_undo_skips_a_row_changed_since_and_reports_it(self):
         self.as_case1()
@@ -1962,6 +1976,59 @@ class ChangeLogTest(CliBase):
         self.assertIn('no change log rows', self.stdout)
         self.assertEqual(self.run_cli('--write-undo', self.run_id, apply=True, confirm=self.database), 2)
         self.assertNoSecrets()
+
+    def test_undo_keeps_a_used_account_and_retires_it(self):
+        """Months later the new account has recorded an encounter: the undo still puts every moved record back on
+        X / P, deletes what the run inserted that nothing uses (provider, roles, properties), keeps the account (and
+        its person, names and phone), retires it, reports it as KEPT and logs all of it."""
+        self.as_case1()
+        S = fake_site.FakeSite
+        before = self.snapshot()
+        self.apply()
+        new_id = self.db.run("select user_id, person_id from users where uuid = '%s';" % S.site_user_uuid)[0]
+        self.db.run("insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, "
+                    "date_created, uuid) values (60, 5, 1, now(), %s, now(), '%s');" % (new_id[0], fake_site.uid('enc-new')))
+        lines, total = self.undo()
+        self.assertEqual([k[0] for k in self.kept], ['users', 'person_attribute', 'person_name', 'person'])
+        self.assertEqual(self.kept[0][1:], [new_id[0], 'still referenced: encounter.creator'])
+        self.assertEqual(self.kept[1][2], 'still referenced: person: users.person_id')
+        self.assertEqual(int(total[0]) - int(total[1]), 4)
+        after = self.snapshot()
+        self.assertEqual(after['users'][(new_id[0],)]['retired'], '1')
+        self.assertEqual(after['users'][(new_id[0],)]['retire_reason'], 'HAI-1349 undo: account kept, still referenced')
+        self.assertEqual(after['users'][(new_id[0],)]['retired_by'], '1')
+        # nothing else differs from before: drop the new encounter and the kept rows
+        del after['encounter'][('60',)]
+        del after['users'][(new_id[0],)]
+        del after['person'][(new_id[1],)]
+        for t in ('person_name', 'person_attribute'):
+            after[t] = {k: v for k, v in after[t].items() if v['person_id'] != new_id[1]}
+        self.assertEqual(after, before)
+        self.assertEqual(self.undo_log_rows(), int(total[1]) + 4)   # changed rows plus the retire's 4 columns
+
+    def test_on_update_timestamps_unchanged(self):
+        """A TIMESTAMP ... ON UPDATE CURRENT_TIMESTAMP column on tables the fix and the undo update (encounter,
+        users) keeps its value: the log holds every change, and the undo restores the exact before state."""
+        self.db.run(fake_site.add_sspe(self.site))
+        for t in ('encounter', 'users'):
+            self.db.run("alter table %s add column ts timestamp not null default current_timestamp on update "
+                        "current_timestamp; update %s set ts = '2020-01-01 00:00:00';" % (t, t))
+        self.check_run(include_case2=True)
+        self.assertEqual(self.db.run("select distinct ts from encounter;"), [['2020-01-01 00:00:00']])
+
+    def test_dry_run_after_an_apply_adds_nothing_to_the_log(self):
+        self.as_case1_with_hsn()
+        self.assertEqual(self.run_cli('--site', 'cange', apply=True, confirm=self.database), 0, self.stdout)
+        state = lambda: self.db.run("select count(*), max(log_id) from fix_user_mappings_log; select auto_increment "
+                                    "from information_schema.tables where table_schema = database() and table_name = "
+                                    "'fix_user_mappings_log';")
+        before = state()
+        self.assertNotEqual(before[0][0], '0')
+        self.assertEqual(self.run_cli('--site', 'hsn'), 0, self.stdout)
+        import re
+        self.assertGreater(int(re.search(r'^change log: (\d+) row\(s\) would be written', self.stdout, re.M).group(1)),
+                           0)
+        self.assertEqual(state(), before)
 
 
 def changelog_columns():

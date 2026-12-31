@@ -115,6 +115,13 @@ def _acting(acting_user: str) -> str:
             + 'SET @fix_now = IFNULL(@fix_now, NOW());\n')
 
 
+def _keep_stamps(schema: Optional[Schema], table: str, alias: str = '', setting: Iterable[str] = ()) -> str:
+    """', <alias><col> = <alias><col>' for each ON UPDATE CURRENT_TIMESTAMP column of the table that the UPDATE does
+    not set: a column set to its own value is not auto-updated, so MySQL changes nothing the log does not hold."""
+    cols = [c for c in (schema.on_update_columns.get(table, []) if schema else []) if c not in set(setting)]
+    return ''.join(', %s%s = %s%s' % (alias, c, alias, c) for c in cols)
+
+
 def _log(log: Optional[ChangeLog], method: str, *args, **kwargs) -> str:
     """The log SQL of a change ('' without a log)."""
     return getattr(log, method)(*args, **kwargs) if log else ''
@@ -219,7 +226,8 @@ def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterab
         if date_col:
             where += date_match(table, date_col, merge_at)
         sql += _log(log, 'update', group_key, table, 't', _join(table), where, [(column, new)])
-        sql += 'UPDATE %s SET t.%s = %s WHERE %s;\n' % (_join(table), column, new, where)
+        sql += 'UPDATE %s SET t.%s = %s%s WHERE %s;\n' % (_join(table), column, new,
+                                                          _keep_stamps(schema, table, 't.', [column]), where)
         sql += _count(group_key, table, column, 'export')
     return sql
 
@@ -441,7 +449,8 @@ def retire_and_wipe_sql(x_id: int, acting_user: str, reason: str, group_key: str
     wipe = 'user_id = %d AND property IN (%s)' % (x_id, ', '.join(_s(p) for p in SECOND_FACTOR_PROPERTIES))
     return (_acting(acting_user)
             + _log(log, 'update', group_key, 'users', 't', 'users t', where, sets)
-            + 'UPDATE users SET %s WHERE %s;\n' % (_sets(sets), where)
+            + 'UPDATE users SET %s%s WHERE %s;\n' % (_sets(sets), _keep_stamps(log and log.schema, 'users', '',
+                                                                                 [c for c, _ in sets]), where)
             + _account(group_key, 'users')
             + _log(log, 'delete', group_key, 'user_property', 't', 'user_property t', wipe, 'property_value')
             + 'DELETE FROM user_property WHERE %s;\n' % wipe
@@ -580,7 +589,8 @@ def since_merge_moves_sql(group_key: str, schema: Schema, x_id: int, p_id: int, 
     def move(table, column, new, old, date_col, dated):
         where = _since_condition(table, column, old, date_col, merge_at, exclude, dated, ' AND %s IS NOT NULL' % new)
         return (_log(log, 'update', group_key, table, 't', '%s t' % table, where, [(column, new)])
-                + 'UPDATE %s t SET t.%s = %s WHERE %s;\n' % (table, column, new, where)
+                + 'UPDATE %s t SET t.%s = %s%s WHERE %s;\n' % (table, column, new,
+                                                              _keep_stamps(schema, table, 't.', [column]), where)
                 + _count(group_key, table, column, 'since-merge'))
 
     sql = encounter_locations_sql(group_key, schema, x_id, merge_at, exclude)
@@ -636,7 +646,10 @@ def swap_sql(x_id: int, original_username: str, central_username: str, acting_us
             ('secret_answer', 'x.secret_answer'), ('changed_by', '@acting'), ('date_changed', '@fix_now')]
     frm = 'users n JOIN users x ON x.user_id = %d' % x_id
     sql += _log(log, 'update', group_key, 'users', 'n', frm, 'n.user_id = @new_user', copy)
-    sql += 'UPDATE %s SET %s WHERE n.user_id = @new_user;\n' % (frm, _sets(copy, 'n.')) + count('users', 'password')
+    schema = log.schema if log else None
+    sql += ('UPDATE %s SET %s%s WHERE n.user_id = @new_user;\n'
+            % (frm, _sets(copy, 'n.'), _keep_stamps(schema, 'users', 'n.', [c for c, _ in copy]))
+            + count('users', 'password'))
     frm = 'user_property n LEFT JOIN user_property x ON x.user_id = %d AND x.property = n.property' % x_id
     where = ("n.user_id = @new_user AND n.property IN (%s) AND (x.user_id IS NOT NULL OR n.property = 'forcePassword')"
              % props)
@@ -657,7 +670,9 @@ def swap_sql(x_id: int, original_username: str, central_username: str, acting_us
 
     def update(sets, where, column):
         return (_log(log, 'update', group_key, 'users', 't', 'users t', where, sets)
-                + 'UPDATE users SET %s WHERE %s;\n' % (_sets(sets), where) + count('users', column))
+                + 'UPDATE users SET %s%s WHERE %s;\n' % (_sets(sets), _keep_stamps(schema, 'users', '',
+                                                                                    [c for c, _ in sets]), where)
+                + count('users', column))
 
     sql += update([('username', _s(central_username)), ('changed_by', '@acting'), ('date_changed', '@fix_now')],
                   'user_id = %d' % x_id, 'username_x')

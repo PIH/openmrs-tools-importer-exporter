@@ -339,6 +339,13 @@ row changed since is skipped and reported (`UNDO` lines, `UNDO-TOTAL`), ending i
 changes it to `COMMIT`. `--write-undo <run id>` rewrites both from the table (read-only). Lock / unlock are not
 logged (their own reversible pair).
 
+Fix round 1 (review rulings): an inserted row is deleted by the undo only if no foreign key references it (checks
+from `information_schema` when the file is written; names and attributes also wait for their person); otherwise a
+`KEPT` line, and a kept users row is retired (`HAI-1349 undo: account kept, still referenced`). The undo logs its
+own changes under `<run id>-undo-<time>` (run_id is VARCHAR(64)). `ON UPDATE CURRENT_TIMESTAMP` columns are set to
+themselves in every UPDATE of the fix and the undo. A move of a primary key column is refused at plan time. After a
+failed or interrupted apply the screen points to `--write-undo`.
+
 ### Lock and unlock users (user's request, 2026-12-29)
 
 `--lock-users --confirm-db <name>` retires every active user except the acting user, `ccIntegrationUser` and the

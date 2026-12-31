@@ -27,6 +27,17 @@ class DbUnitTest(unittest.TestCase):
         self.assertEqual(s.uuid_tables, {'obs'})
         self.assertIn("constraint_name = 'PRIMARY'", run.call_args[0][0])
 
+    def test_discover_references_and_on_update_columns(self):
+        rows = [['db', 'openmrs'], ['ref', 'fk_a', 'obs', 'creator', 'users', 'user_id', '1'],
+                ['ref', 'fk_b', 'x', 'b', 'pair', 'q', '2'], ['ref', 'fk_b', 'x', 'a', 'pair', 'p', '1'],
+                ['onupd', 'chartsearch_history', 'last_searched_at']]
+        with mock.patch.object(db.Mysql, 'run', return_value=rows) as run:
+            s = db.discover_schema(db.Mysql('mysql x'))
+        self.assertEqual(s.references, {'users': [('obs', ('creator',), ('user_id',))],
+                                        'pair': [('x', ('a', 'b'), ('p', 'q'))]})
+        self.assertEqual(s.on_update_columns, {'chartsearch_history': ['last_searched_at']})
+        self.assertIn("extra like '%on_update%'", run.call_args[0][0])
+
 
 if __name__ == '__main__':
     unittest.main()
