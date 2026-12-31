@@ -11,6 +11,7 @@ import argparse
 import csv
 import difflib
 import html
+import importlib.util
 import json
 import os
 import re
@@ -19,9 +20,13 @@ import unicodedata
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 # Most severe first: the order of the review CSV.
 VERDICTS = ['MISMATCH', 'CHECK', 'UNKNOWN', 'NO_SOURCE_FILE', 'NO_TARGET', 'LIKELY', 'SYSTEM', 'OK']
+
+# fix-user-mappings' export walk: site_export_records counts exactly the entries its moves would collect
+FIX_EXPORTS = Path(__file__).resolve().parent.parent / 'fix-user-mappings' / 'exports.py'
 
 SYSTEM_USERNAMES = {'admin', 'daemon', 'scheduler', 'system', 'unknown', 'unknownprovider'}
 SYSTEM_NAME_WORDS = {'unknown', 'super user', 'superuser', 'admin', 'administrator', 'daemon', 'system'}
@@ -423,7 +428,7 @@ COLUMNS = ['kind', 'verdict', 'reasons', 'source_uuid', 'source_label', 'source_
            'target_retired_before_merge', 'target_login_after_merge', 'reactivated_and_logged_in',
            'target_changed_since_merge', 'target_force_password', 'target_site_encounters_before',
            'target_other_encounters_before', 'target_site_encounters_after', 'target_other_encounters_after',
-           'new_account_since_merge', 'also_mapped_from', 'source_file']
+           'new_account_since_merge', 'also_mapped_from', 'site_export_records', 'source_file']
 
 
 def merge_columns(kind, tgt, merge_time, retired_before, site_locations=None, encounters=None, utc_offset=-5,
@@ -552,9 +557,74 @@ def load_retired_log(path):
         return {r['target_uuid'] for r in csv.DictReader(f) if r.get('target_uuid')}
 
 
+def fix_exports():
+    """The fix tool's exports module (tools/fix-user-mappings/exports.py), loaded from its file. Exits with a message
+    when the file is not there."""
+    if not FIX_EXPORTS.is_file():
+        sys.exit(f'{FIX_EXPORTS} not found: site_export_records needs the fix-user-mappings folder next to this one '
+                 '(tools/fix-user-mappings)')
+    spec = importlib.util.spec_from_file_location('fix_user_mappings_exports', FIX_EXPORTS)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def export_person(path):
+    """person.uuid of a <uuid>_user.json / _provider.json export, or None."""
+    if not path:
+        return None
+    try:
+        with open(path, encoding='utf-8') as f:
+            person = json.load(f).get('person')
+    except (OSError, ValueError, AttributeError):
+        return None
+    uuid = person.get('uuid') if isinstance(person, dict) else None
+    return uuid.lower() if isinstance(uuid, str) and uuid else None
+
+
+def export_record_counts(export_dirs, user_people, provider_people, tz):
+    """{site user uuid: its export records} for user_people ({site user uuid: its person uuid or None}): the export
+    entries fix-user-mappings would collect for the user and for every site provider of the same person
+    (provider_people: {site provider uuid: person uuid}). One walk of the exports with the fix tool's own code
+    (exports.collect_entries, then exports.pick_entries per user), so the two tools count the same. tz: the server
+    time zone (the entries' dates; they do not change the count)."""
+    ex = fix_exports()
+    providers_of = {}
+    for prov, person in provider_people.items():
+        if person:
+            providers_of.setdefault(person, set()).add(prov)
+    entries = ex.collect_entries([Path(d) for d in export_dirs], set(user_people), set(provider_people), tz)
+    by_value = {}
+    for e in entries:
+        by_value.setdefault(e.site_value, []).append(e)
+    out = {}
+    for user, person in user_people.items():
+        provs = providers_of.get(person, set()) if person else set()
+        candidates = [e for value in {user} | provs for e in by_value.get(value, [])]
+        out[user] = len(ex.pick_entries(candidates, {user}, provs))
+    return out
+
+
 def check(site, mapping_files, files, target_users, target_providers, meta=None, merge_time=None,
-          retired_before=None, site_locations=None, utc_offset=-5, other_merge_times=(), other_mappings=None):
+          retired_before=None, site_locations=None, utc_offset=-5, other_merge_times=(), other_mappings=None,
+          export_dirs=None, tz=None):
+    """The review rows. With export_dirs (and tz), user rows get site_export_records (export_record_counts; the
+    providers are those of the provider mapping file, by their export's person). The uuids of that count are
+    lowercased, as fix-user-mappings reads its CSVs and mapping files."""
     rows = []
+    records = None
+    if export_dirs is not None:
+        user_people, provider_people = {}, {}
+        for kind, mapping_file in mapping_files:
+            if not mapping_file:
+                continue
+            for s_uuid, label, _t in load_mapping_file(mapping_file):
+                person = export_person(files.get(f'{s_uuid}_{kind}.json'))
+                if kind == 'user':
+                    user_people[s_uuid.lower()] = person
+                elif label != 'UnknownProvider' and person:
+                    provider_people[s_uuid.lower()] = person
+        records = export_record_counts(export_dirs, user_people, provider_people, tz)
     # accounts the merges themselves imported keep their source uuids: never a "new account"
     exported_users = {name[:-len('_user.json')] for name in files if name.endswith('_user.json')}
     src_login_by_person = {}  # source person uuid -> last login of the source user, for the provider rows
@@ -601,6 +671,8 @@ def check(site, mapping_files, files, target_users, target_providers, meta=None,
                     row['new_account_since_merge'] = new_accounts_since_merge(
                         src, target_users, merge_time, exported_users | {t_uuid}, other_merge_times,
                         site_locations, (meta or {}).get('encounters') or None, utc_offset)
+            if kind == 'user' and records is not None:
+                row['site_export_records'] = records.get(s_uuid.lower(), 0)
             also = (other_mappings or {}).get(kind, {}).get(t_uuid)
             if also and row['verdict'] != 'SYSTEM':
                 row['also_mapped_from'] = '; '.join(also)
@@ -636,6 +708,9 @@ def main(argv=None):
                         "repeat for several. With --merge-time: counts the account's encounters there vs elsewhere")
     p.add_argument('--server-utc-offset', type=float, default=-5,
                    help='hours from UTC of the target server clock, for its dates (default -5, Haiti)')
+    p.add_argument('--server-timezone', default='America/New_York',
+                   help="the target server's time zone, as fix-user-mappings' server_timezone (default "
+                        "America/New_York), for the export walk of site_export_records")
     p.add_argument('--other-merge-time', action='append', default=[],
                    help="another merge's --merge-time (repeat): a new account created around then is marked, as "
                         "that merge may have imported the same person from another site")
@@ -647,6 +722,10 @@ def main(argv=None):
     a = p.parse_args(argv)
     if not a.user_mappings and not a.provider_mappings:
         p.error('give --user-mappings and/or --provider-mappings')
+    try:
+        tz = ZoneInfo(a.server_timezone)
+    except Exception:  # unknown zone, bad key, or no tz database
+        p.error(f'--server-timezone {a.server_timezone}: unknown time zone')
 
     merge_time = parse_ts(a.merge_time) if a.merge_time else None
     if a.merge_time and merge_time is None:
@@ -664,7 +743,8 @@ def main(argv=None):
                  target_users, target_providers, meta, merge_time, retired_before, site_locations,
                  a.server_utc_offset, other_merge_times,
                  {'user': load_other_mappings(a.other_user_mappings, 'user'),
-                  'provider': load_other_mappings(a.other_provider_mappings, 'provider')})
+                  'provider': load_other_mappings(a.other_provider_mappings, 'provider')},
+                 a.exports, tz)
     write_csv(a.out, a.site, rows)
 
     counts = Counter((r['kind'], r['verdict']) for r in rows)
@@ -693,6 +773,8 @@ def main(argv=None):
             n = Counter(r['verdict'] for r in rows if r['kind'] == kind and r.get('also_mapped_from'))
             print(f'  {kind}s also mapped from another site, by verdict: '
                   + (', '.join(f'{v} {n[v]}' for v in VERDICTS if n[v]) or 'none'))
+    by_verdict('no export records (nothing to move; no fix needed unless reactivated)',
+               lambda r: r.get('site_export_records') == 0)
     if site_locations is not None:
         print(f'  site locations: {len(site_locations)}')
         by_verdict('encounters at the site since the merge', lambda r: (r.get('target_site_encounters_after') or 0) > 0)

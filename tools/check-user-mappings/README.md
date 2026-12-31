@@ -12,6 +12,8 @@ the ones that look like different people.
 **The review CSV and the target dump hold staff names and emails.** Keep them on your own machine (not in this repo,
 Jira, Confluence, shared drives or AI tools) and delete them when done. The script prints only counts.
 
+To fix the rows the review marks, see [`../fix-user-mappings`](../fix-user-mappings/README.md).
+
 ## Inputs
 
 For each merge:
@@ -46,7 +48,19 @@ Then, for each merge:
   --out cange-user-mapping-review.csv
 ```
 
-Python 3.8 or later, standard library only. `--exports` takes several directories if the files are split up.
+Python 3.9 or later, standard library only. `--exports` takes several directories if the files are split up.
+
+**Export records.** Every user row gets `site_export_records`: how many records of the site's export carry the
+site user (`creator`, `changed_by`) or any site provider of the same person (encounter provider, orderer,
+dispenser, ...). The providers are those in `--provider-mappings` whose `<uuid>_provider.json` names the user's
+person; without `--provider-mappings` the user alone is counted. It is counted with fix-user-mappings' own code
+(`../fix-user-mappings/exports.py`, which must be next to this folder), so it is the same number that tool's moves
+would collect and that its `retire` refusal checks. `0` means nothing imported carries this site user: the row
+needs no fix, unless the merge reactivated the account (`target_retired_before_merge` = `yes`), which
+fix-user-mappings' case `retire` undoes. The screen counts the users with `0` by verdict. This walks every export
+file (patients too), so it takes longer than the rest. `--server-timezone` (default `America/New_York`, as
+fix-user-mappings' `server_timezone`) is the zone the walk converts the export's dates to; it does not change the
+count.
 
 Optional, about what happened to each target user account since the merge (users only; CSV columns, never the
 verdict):
@@ -92,7 +106,7 @@ verdict):
 2. **Names**: every non-voided source name against every non-voided target name, given names (with middle names)
    and family names separately. Accents, case, punctuation and HTML entities are ignored, and given and family
    swapped is allowed. Each part is *same*, *partial* (all of one side's words are in the other: `Marie Carmele` /
-   `Carmele`), *close* (a likely typo), *initial* (`R.` or `Ray` / `Raymond`) or *different*. Sharing one word isn't
+   `Carmele`), *close* (a likely typo), *initial* (`R.` or `Ray` / `Raynaldfake`) or *different*. Sharing one word isn't
    enough: `Jean Robert` / `Jean Claude` is different. A family name match with a different given name, which is
    the HAI-1346 case, is a mismatch. The other way round (given names agree, family names differ) is only CHECK:
    it may be one person whose family name changed, for example at marriage, and the shared username fits that.
