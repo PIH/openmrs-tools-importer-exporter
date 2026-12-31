@@ -880,6 +880,8 @@ class TransactionTest(IntegrationBase):
         hsn_csv = self.site.settings_path.parent / 'hsn.csv'
         hsn_csv.write_text(hsn_csv.read_text().replace(',%s,%s,' % (S.central_user_uuid, S.central_provider_uuid),
                                                        ',%s,%s,' % (S.central_user_uuid, prov2)))
+        maps = self.site.settings_path.parent / 'hsn_provider_mappings.csv'
+        maps.write_text(maps.read_text().replace(S.central_provider_uuid, prov2))
         plans, out = self.fix()
         self.assertEqual(len(plans), 1)
         new_id = self.user_id(S.site_user_uuid)
@@ -1699,10 +1701,13 @@ class VerifyTest(CliBase):
         hsn_csv.write_text(hsn_csv.read_text().replace('rjeanty,2,,', 'rjeanty,1,rjeanty-hsn,'))
         self.apply(include_case2=False)
         self.assertEqual({k: v for k, v in self.verify_rows().items() if v[0] != 'yes'}, {})
+        # a CSV Central provider that provider_mappings does not map the site provider onto: --verify refuses the input
         hsn_csv.write_text(hsn_csv.read_text().replace(S.central_provider_uuid, fake_site.uid('no-such-provider')))
-        checks_ = self.verify_rows(code=1)
-        self.assertEqual(checks_[('hsn', 'export_entries_moved')], ('no', 'central provider not found'))
-        self.assertEqual(checks_[('hsn', 'nothing_left_on_x')], ('no', 'central provider not found'))
+        for old in self.files('fix-verify-') + self.files('fix-problems-'):
+            old.unlink()
+        self.assertEqual(self.run_cli('--verify'), 1, self.stdout)
+        self.assertIn('hsn rjeanty: ' + checks.PROVIDER_NOT_MAPPED, self.files('fix-problems-')[0].read_text())
+        self.assertEqual(self.files('fix-verify-'), [])
 
     def test_verify_with_apply_is_usage_error(self):
         self.assertEqual(self.run_cli('--verify', apply=True, confirm=self.database), 2)
