@@ -350,6 +350,66 @@ afterwards.
 Not logged: `--lock-users` / `--unlock-users` (their own reversible pair: the lock reason marks exactly the users
 they retired), the session temporary table `fix_entry`, and the log table itself.
 
+A run id is at most 40 characters (the time stamp plus `-<site>`), so the undo's `<run id>-undo-<time>` fits the
+log's `run_id` column: an apply whose run id would be longer stops before anything runs (exit 2). `--write-undo`
+refuses an undo's own run id. `--lock-users` / `--unlock-users` keep `ON UPDATE CURRENT_TIMESTAMP` columns of
+`users` as they are, like the fix.
+
+## Trial check
+
+`trial_check.py` proves, on a **trial copy** of ZL Central, that the change log holds exactly what an apply changed
+and that the undo gives back exactly the before state. It refuses (exit 2) unless the connected database is
+`--confirm-db` **and** its name contains `trial` or `test`; never run it on production. It writes only its own
+tables, named `fixcheck_*`, in that database (`drop` removes them); the fix itself ignores them.
+
+```
+./trial_check.py snapshot before settings.ini --mysql "..." --confirm-db zl_fix_trial
+./fix_user_mappings.py --settings settings.ini --mysql "..." --apply --confirm-db zl_fix_trial ...   # note "run id:"
+./trial_check.py snapshot after  settings.ini --mysql "..." --confirm-db zl_fix_trial --run <run id>
+./trial_check.py compare-log     settings.ini --mysql "..." --confirm-db zl_fix_trial --run <run id>
+# run fix-undo-<time>.sql with its last line changed to COMMIT;
+./trial_check.py snapshot undone settings.ini --mysql "..." --confirm-db zl_fix_trial --run <run id>
+./trial_check.py compare-undo    settings.ini --mysql "..." --confirm-db zl_fix_trial --run <run id>
+./trial_check.py drop                         --mysql "..." --confirm-db zl_fix_trial
+```
+
+(`--settings settings.ini` works too.) One apply between `before` and `after`: a second run needs a new `before`
+(`drop`, then start again; `snapshot before` never overwrites one).
+
+What each step does and proves:
+
+- **snapshot before**: copies, for every column with a foreign key to `users` or `provider`, the rows that hold X or
+  P of any CSV row (manual rows too) or an account the run creates or reuses (if it exists already), and the
+  accounts' own rows: `users`, `provider`, `person`, `person_name`, `person_attribute` of those people, and their
+  `user_property` / `user_role`. Each table goes into `fixcheck_before_<table>` (`CREATE TABLE ... LIKE`: all
+  columns, same primary key) with one `INSERT ... SELECT`; the catalog `fixcheck_tables` lists the snapshots.
+  Big tables such as `obs` contribute only the rows of these accounts, but on production that can still be many
+  rows (everything the affected staff created).
+- **snapshot after**: the same row set again (the new accounts now exist), plus every key of the before snapshot
+  and every key the run's log rows name, so inserted and deleted rows are both seen.
+- **compare-log**: after = before + exactly the log, both ways. Every column whose value differs between before
+  and after must end in the run's log rows with that value (a value changed twice has two rows, each old value
+  being the previous new one); every inserted row has an insert row, every deleted row a delete row; and every log
+  row must fit: its old value is the before value (or the previous log row's new value), an insert is of a row that
+  did not exist, the last value logged is the after value. Values are compared as the log stores them (the column
+  converted to utf8mb4 text, byte for byte); a column the fix keeps on purpose (`ON UPDATE` timestamps) simply shows
+  no difference. Per table: rows compared, log rows, differences, explained, unexplained differences, unexplained
+  log rows. Exit 1 if anything is unexplained.
+- **snapshot undone**: the before keys plus every key the run's and the undo's log rows name.
+- **compare-undo**: undone = before, every key and every column. The exception is a row the undo kept (still
+  referenced, `KEPT` in the undo's output): found from the undo's own log rows (`<run id>-undo-<time>`: an insert of
+  the run the undo did not delete). A kept row must equal the after snapshot, except a kept `users` row, which may
+  differ only in `retired`, `retired_by`, `date_retired` and `retire_reason` and must be retired with the undo's
+  reason. Kept rows are counted and listed in the details file; anything else that differs exits 1. Rows that
+  reference a kept account (the reason it was kept) are outside the row set and are not compared. Exit 1 also when
+  the undo has not been committed (no undo log rows).
+
+The screen shows table names and counts only. Each problem (and each kept row) goes to
+`trial-check-<compare-log|compare-undo>-<time>.csv` (mode 600, in the settings folder or `--out`): check, table,
+primary key, column and what does not match (for example `value changed, not in the log`, `log: old value does not
+match`, `row inserted, not in the log`); never a value. Exit codes: 0 everything explained / equal, 1 mismatches,
+2 bad command line or refused database, 4 database error.
+
 ## Output files
 
 All written to `--out` (default: the settings file's folder), mode 600, never overwritten (a name that exists
@@ -370,6 +430,7 @@ is in the name (`fix-plan-cange-<time>.csv`).
 | `fix-error-<time>.txt` | A Python traceback after an unexpected error | keep local |
 | `fix-log-<time>.csv` | After an `--apply`: the run's change log (above), secrets shown as `(secret)`; usernames, uuids and ids of the changed rows | staff names: keep local |
 | `fix-undo-<time>.sql` | After an `--apply`: the undo script, **with password hashes and salts** | **do not share** |
+| `trial-check-<kind>-<time>.csv` | `trial_check.py` only: table, key and column of each problem or kept row (no values) | keep local |
 
 The new-passwords file is written (status `pending`) before the script runs, then replaced atomically with
 `committed` or `not committed` per account. After a mysql failure or a Ctrl-C during the run the tool asks the

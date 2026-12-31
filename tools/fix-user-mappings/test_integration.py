@@ -1,7 +1,7 @@
 """Integration tests against a throwaway MySQL 5.6 (run with tests/run-integration.sh).
 
 FIX_TEST_MYSQL is a mysql command ending in the database name, e.g.
-  docker exec -i hai1309-test-mysql env MYSQL_PWD=pw-9f3k mysql -uroot fixum_db
+  docker exec -i hai1309-test-mysql env MYSQL_PWD=pw-9f3k mysql -uroot fixum_test
 setUp recreates that database through the same command minus its last word (no database selected).
 """
 import json
@@ -2029,6 +2029,231 @@ class ChangeLogTest(CliBase):
         self.assertGreater(int(re.search(r'^change log: (\d+) row\(s\) would be written', self.stdout, re.M).group(1)),
                            0)
         self.assertEqual(state(), before)
+
+
+
+class TrialCheckTest(CliBase):
+    """trial_check.py (Task 15): snapshot before, apply, snapshot after, compare-log; undo, snapshot undone,
+    compare-undo; drop. Through both CLIs, as on the trial copy."""
+
+    def tc(self, *args, run=True):
+        import contextlib
+        import io
+        import trial_check
+        argv = list(args[:1]) + (list(args[1:2]) if args[0] == 'snapshot' else []) + [str(self.site.settings_path)]
+        argv += list(args[2:] if args[0] == 'snapshot' else args[1:])
+        argv += ['--mysql', COMMAND, '--confirm-db', self.database, '--out', str(self.out)]
+        if run and (args[0] != 'snapshot' or args[1] != 'before') and args[0] != 'drop':
+            argv += ['--run', self.run_id]
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+            try:
+                code = trial_check.main(argv)
+            except SystemExit as e:
+                code = e.code
+        self.tc_out = buf.getvalue()
+        return code
+
+    def apply(self, include_case2=False):
+        import re
+        self.assertEqual(self.run_cli(apply=True, confirm=self.database, include_case2=include_case2), 0, self.stdout)
+        self.run_id = re.search(r'^run id: (\S+)$', self.stdout, re.M).group(1)
+
+    def undo(self):
+        files = self.files('fix-undo-')
+        self.assertEqual(len(files), 1)
+        text = files[0].read_text()
+        out = self.db.run(text[:-len('ROLLBACK;\n')] + 'COMMIT;\n')
+        return db.tagged(out, 'KEPT')
+
+    def total(self):
+        """The TOTAL line of a compare, as numbers."""
+        import re
+        return [int(v) for v in re.search(r'^TOTAL\t(.*)$', self.tc_out, re.M).group(1).split('\t')]
+
+    def details(self, kind):
+        files = sorted(self.out.glob('trial-check-%s-*.csv' % kind))
+        if not files:
+            return []
+        self.assertEqual(files[-1].stat().st_mode & 0o777, 0o600)
+        rows = self.read_csv(files[-1])
+        files[-1].unlink()
+        return rows
+
+    def assertNoValues(self):
+        """Screen and detail files: table names and counts / keys only."""
+        texts = [self.tc_out] + [f.read_text(encoding='utf-8-sig') for f in self.out.glob('trial-check-*.csv')]
+        for text in texts:
+            for word in ('rjeanty', 'Rosaline', 'Jeanty', 'wdorvil', 'Wilner', fake_site.SITE_PASSWORD_HASH,
+                         fake_site.SITE_PASSWORD_SALT, '2026-'):
+                self.assertNotIn(word, text)
+
+    def fixcheck_tables(self):
+        return [t for (t,) in self.db.run("select table_name from information_schema.tables where table_schema = "
+                                          "database() and table_name like 'fixcheck%';")]
+
+    def cycle(self, include_case2=False, keep_ts=''):
+        """before, apply, after, compare-log (0); a moved row tampered with: 1 unexplained difference (1); put
+        back; undo with COMMIT, undone, compare-undo (0)."""
+        S = fake_site.FakeSite
+        self.assertEqual(self.tc('snapshot', 'before'), 0, self.tc_out)
+        self.assertIn('snapshot before:', self.tc_out)
+        self.apply(include_case2)
+        self.assertEqual(self.tc('snapshot', 'after'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-log'), 0, self.tc_out)
+        rows, log_rows, diffs, explained, bad_diff, bad_log = self.total()
+        self.assertGreater(log_rows, 20)
+        self.assertGreater(diffs, 10)
+        self.assertEqual((explained, bad_diff, bad_log), (diffs, 0, 0))
+        self.assertEqual(log_rows, int(self.db.run("select count(*) from fix_user_mappings_log where run_id = '%s';"
+                                                   % self.run_id)[0][0]))
+        self.assertEqual(self.details('compare-log'), [])
+        self.assertNoValues()
+        # tamper with one moved row by hand
+        old = self.db.run("select creator from encounter where uuid = '%s';" % S.enc1_uuid)[0][0]
+        self.db.run("update encounter set creator = 4%s where uuid = '%s';" % (keep_ts, S.enc1_uuid))
+        self.assertEqual(self.tc('snapshot', 'after'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-log'), 1, self.tc_out)
+        self.assertEqual(self.total()[4:], [1, 0])
+        self.assertIn('1 unexplained difference(s), 0 unexplained log row(s)', self.tc_out)
+        self.assertNoValues()
+        self.assertEqual([(d['check'], d['table'], d['column'], d['problem']) for d in self.details('compare-log')],
+                         [('compare-log', 'encounter', 'creator', 'value changed, log does not match')])
+        self.db.run("update encounter set creator = %s%s where uuid = '%s';" % (old, keep_ts, S.enc1_uuid))
+        self.assertEqual(self.tc('snapshot', 'after'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-log'), 0, self.tc_out)
+        # undo
+        self.assertEqual(self.tc('compare-undo'), 1, self.tc_out)          # not undone yet
+        self.assertIn('no undo log rows', self.tc_out)
+        self.assertEqual(self.undo(), [])
+        self.assertEqual(self.tc('snapshot', 'undone'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-undo'), 0, self.tc_out)
+        self.assertIn('undone equals before; 0 kept row(s)', self.tc_out)
+        self.assertNoValues()
+        self.assertEqual(self.details('compare-undo'), [])
+
+    def drop_all(self):
+        self.assertTrue(self.fixcheck_tables())
+        self.assertEqual(self.tc('drop', run=False), 0, self.tc_out)
+        self.assertEqual(self.fixcheck_tables(), [])
+        self.assertIn('fix_user_mappings_log', [t for (t,) in self.db.run('show tables;')])
+
+    def test_case1(self):
+        self.site.csv_path.write_text(self.site.csv_path.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        self.cycle()
+        self.drop_all()
+
+    def test_case2_with_swap(self):
+        self.db.run(fake_site.add_sspe(self.site) + "insert into user_property values (3, 'loginAttempts', '4');")
+        self.cycle(include_case2=True)
+        self.drop_all()
+
+    def test_reactivated_case1(self):
+        self.as_case1_with_hsn()
+        self.cycle()
+        self.drop_all()
+
+    def test_kept_account(self):
+        """The new account records an encounter before the undo: the undo keeps it (and its person, name, phone);
+        compare-undo passes and lists the kept rows."""
+        S = fake_site.FakeSite
+        self.site.csv_path.write_text(self.site.csv_path.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        self.assertEqual(self.tc('snapshot', 'before'), 0, self.tc_out)
+        self.apply()
+        self.assertEqual(self.tc('snapshot', 'after'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-log'), 0, self.tc_out)
+        new_id = self.db.run("select user_id from users where uuid = '%s';" % S.site_user_uuid)[0][0]
+        self.db.run("insert into encounter (encounter_id, patient_id, visit_id, encounter_datetime, creator, "
+                    "date_created, uuid) values (60, 5, 1, now(), %s, now(), '%s');" % (new_id, fake_site.uid('enc-new')))
+        self.assertEqual([k[0] for k in self.undo()], ['users', 'person_attribute', 'person_name', 'person'])
+        self.assertEqual(self.tc('snapshot', 'undone'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-undo'), 0, self.tc_out)
+        self.assertIn('undone equals before; 4 kept row(s)', self.tc_out)
+        self.assertNoValues()
+        kept = self.details('compare-undo')
+        self.assertEqual(sorted(d['table'] for d in kept), ['person', 'person_attribute', 'person_name', 'users'])
+        self.assertTrue(all(d['problem'].startswith('kept:') for d in kept))
+        self.assertIn([new_id], [[d['key']] for d in kept if d['table'] == 'users'])
+        # a kept account changed in another column than its retire columns is a difference
+        self.db.run("update users set username = 'other-name' where user_id = %s;" % new_id)
+        self.assertEqual(self.tc('snapshot', 'undone'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-undo'), 1, self.tc_out)
+        bad = [d for d in self.details('compare-undo') if not d['problem'].startswith('kept:')]
+        self.assertEqual([(d['table'], d['column'], d['problem']) for d in bad],
+                         [('users', 'username', 'kept row changed since the apply')])
+        self.drop_all()
+
+    def test_undo_difference_found(self):
+        """A row changed after the undo (or not restored) makes compare-undo fail."""
+        self.site.csv_path.write_text(self.site.csv_path.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        self.assertEqual(self.tc('snapshot', 'before'), 0, self.tc_out)
+        self.apply()
+        self.assertEqual(self.tc('snapshot', 'after'), 0, self.tc_out)
+        self.undo()
+        self.db.run("update encounter set creator = 4 where uuid = '%s';" % fake_site.FakeSite.enc1_uuid)
+        self.assertEqual(self.tc('snapshot', 'undone'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-undo'), 1, self.tc_out)
+        self.assertIn('1 difference(s) from before', self.tc_out)
+        self.assertEqual([(d['table'], d['column'], d['problem']) for d in self.details('compare-undo')],
+                         [('encounter', 'creator', 'value differs from before')])
+
+    def test_unlogged_change_found(self):
+        """A change the log does not hold (a row deleted, a value changed, a row inserted) is found."""
+        self.site.csv_path.write_text(self.site.csv_path.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        self.assertEqual(self.tc('snapshot', 'before'), 0, self.tc_out)
+        self.apply()
+        self.db.run("delete from user_property where user_id = 3 limit 1; update users set changed_by = 4 "
+                    "where user_id = 3; delete from fix_user_mappings_log where run_id = '%s' and tbl = 'users' "
+                    "and action = 'insert';" % self.run_id)
+        self.assertEqual(self.tc('snapshot', 'after'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-log'), 1, self.tc_out)
+        problems = sorted((d['table'], d['column'], d['problem']) for d in self.details('compare-log'))
+        self.assertIn(('user_property', '', 'row deleted, not in the log'), problems)
+        self.assertIn(('users', 'changed_by', 'value changed, not in the log'), problems)
+        self.assertIn(('users', '', 'row inserted, not in the log'), problems)
+
+    def test_log_errors_found(self):
+        """A log row with a wrong old value, and a logged row the before snapshot lacks, are unexplained log rows."""
+        S = fake_site.FakeSite
+        self.site.csv_path.write_text(self.site.csv_path.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        self.assertEqual(self.tc('snapshot', 'before'), 0, self.tc_out)
+        self.apply()
+        enc2 = self.db.run("select encounter_id from encounter where uuid = '%s';" % S.enc2_uuid)[0][0]
+        self.db.run("update fix_user_mappings_log set old_value = '999' where run_id = '%s' and tbl = 'encounter' "
+                    "and col = 'creator' and pk1_val = '1'; delete from fixcheck_before_encounter where encounter_id "
+                    "= %s;" % (self.run_id, enc2))
+        self.assertEqual(self.tc('snapshot', 'after'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-log'), 1, self.tc_out)
+        problems = sorted({(d['table'], d['key'], d['column'], d['problem']) for d in self.details('compare-log')})
+        self.assertIn(('encounter', '1', 'creator', 'log: old value does not match'), problems)
+        self.assertIn(('encounter', enc2, 'creator', 'log: row not in the before snapshot'), problems)
+        self.assertNoValues()
+
+    def test_on_update_timestamps(self):
+        """TIMESTAMP ... ON UPDATE CURRENT_TIMESTAMP columns kept by the fix and the undo show no difference."""
+        self.db.run(fake_site.add_sspe(self.site))
+        for t in ('encounter', 'users'):
+            self.db.run("alter table %s add column ts timestamp not null default current_timestamp on update "
+                        "current_timestamp; update %s set ts = '2020-01-01 00:00:00';" % (t, t))
+        self.cycle(include_case2=True, keep_ts=', ts = ts')
+
+    def test_refusals(self):
+        self.run_id = '20260101-000000'
+        self.assertEqual(self.tc('compare-log'), 2, self.tc_out)            # no snapshots
+        self.assertIn('before snapshot first', self.tc_out)
+        self.assertEqual(self.tc('snapshot', 'before'), 0, self.tc_out)
+        self.assertEqual(self.tc('snapshot', 'before'), 2, self.tc_out)     # never overwritten
+        self.assertIn('drop', self.tc_out)
+        import contextlib
+        import io
+        import trial_check
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            code = trial_check.main(['drop', '--mysql', COMMAND, '--confirm-db', 'zl_fix_trial'])
+        self.assertEqual(code, 2)
+        self.assertIn('does not match', buf.getvalue())
+        self.assertTrue(self.fixcheck_tables())
+        # the fix does not see the snapshots' creator columns as audit columns
+        self.assertFalse([t for t, c in db.discover_schema(self.db).unkeyed_audit_columns if t.startswith('fixcheck')])
 
 
 def changelog_columns():

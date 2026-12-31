@@ -38,6 +38,13 @@ class DbUnitTest(unittest.TestCase):
         self.assertEqual(s.on_update_columns, {'chartsearch_history': ['last_searched_at']})
         self.assertIn("extra like '%on_update%'", run.call_args[0][0])
 
+    def test_trial_check_snapshots_are_not_audit_tables(self):
+        """trial_check.py's snapshot tables (fixcheck_*) copy creator columns without foreign keys: the fix must not
+        report or scan them as unkeyed audit columns."""
+        with mock.patch.object(db.Mysql, 'run', return_value=[['db', 'zl_fix_trial']]) as run:
+            db.discover_schema(db.Mysql('mysql x'))
+        self.assertIn("left(c.table_name, 9) <> 'fixcheck_'", run.call_args[0][0])
+
 
 if __name__ == '__main__':
     unittest.main()

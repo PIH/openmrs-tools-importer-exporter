@@ -92,7 +92,8 @@ def discover_schema(db: Mysql) -> Schema:
         "select 'aud', c.table_name, c.column_name from information_schema.columns c "
         "join information_schema.tables t on t.table_schema = c.table_schema and t.table_name = c.table_name "
         "where c.table_schema = database() and t.table_type = 'BASE TABLE' and c.column_name in "
-        "('creator', 'changed_by', 'voided_by', 'retired_by');"
+        "('creator', 'changed_by', 'voided_by', 'retired_by') "
+        "and left(c.table_name, 9) <> 'fixcheck_';"   # trial_check.py's snapshots
         "select 'pk', table_name, column_name, ordinal_position from information_schema.key_column_usage "
         "where table_schema = database() and constraint_name = 'PRIMARY';"
         "select 'uuid', table_name from information_schema.columns where table_schema = database() "
