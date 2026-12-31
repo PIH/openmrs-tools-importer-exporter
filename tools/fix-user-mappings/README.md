@@ -359,7 +359,8 @@ refuses an undo's own run id. `--lock-users` / `--unlock-users` keep `ON UPDATE 
 
 `trial_check.py` proves, on a **trial copy** of ZL Central, that the change log holds exactly what an apply changed
 and that the undo gives back exactly the before state. It refuses (exit 2) unless the connected database is
-`--confirm-db` **and** its name contains `trial` or `test`; never run it on production. It writes only its own
+`--confirm-db` **and** its name has `trial` or `test` as a word (start or end of the name, or between `_` / `-`:
+`zl_fix_trial`, `fixum_test`; not `latest_prod` or `contest_db`); never run it on production. It writes only its own
 tables, named `fixcheck_*`, in that database (`drop` removes them); the fix itself ignores them.
 
 ```
@@ -384,7 +385,8 @@ What each step does and proves:
   `user_property` / `user_role`. Each table goes into `fixcheck_before_<table>` (`CREATE TABLE ... LIKE`: all
   columns, same primary key) with one `INSERT ... SELECT`; the catalog `fixcheck_tables` lists the snapshots.
   Big tables such as `obs` contribute only the rows of these accounts, but on production that can still be many
-  rows (everything the affected staff created).
+  rows (everything the affected staff created). Disk: `LIKE` copies the indexes too, so allow roughly three times
+  (before, after, undone) the size of those rows with their indexes.
 - **snapshot after**: the same row set again (the new accounts now exist), plus every key of the before snapshot
   and every key the run's log rows name, so inserted and deleted rows are both seen.
 - **compare-log**: after = before + exactly the log, both ways. Every column whose value differs between before
@@ -396,12 +398,15 @@ What each step does and proves:
   no difference. Per table: rows compared, log rows, differences, explained, unexplained differences, unexplained
   log rows. Exit 1 if anything is unexplained.
 - **snapshot undone**: the before keys plus every key the run's and the undo's log rows name.
-- **compare-undo**: undone = before, every key and every column. The exception is a row the undo kept (still
-  referenced, `KEPT` in the undo's output): found from the undo's own log rows (`<run id>-undo-<time>`: an insert of
-  the run the undo did not delete). A kept row must equal the after snapshot, except a kept `users` row, which may
-  differ only in `retired`, `retired_by`, `date_retired` and `retire_reason` and must be retired with the undo's
-  reason. Kept rows are counted and listed in the details file; anything else that differs exits 1. Rows that
-  reference a kept account (the reason it was kept) are outside the row set and are not compared. Exit 1 also when
+- **compare-undo**: undone = before, every key and every column. The exception is an account the undo kept (still
+  referenced, `KEPT` in the undo's output), found from the undo's own log rows (`<run id>-undo-<time>`): a `users`
+  row the run inserted that the undo did not delete and did retire with its KEPT reason, and the rows of that
+  account the run inserted and the undo did not delete (its person, names, attributes, provider, roles,
+  properties). Any other inserted row still there is a difference. A kept row must equal the after snapshot,
+  except the kept `users` row, which may differ only in `retired`, `retired_by`, `date_retired` and
+  `retire_reason`. Kept rows are counted and listed in the details file; anything else that differs exits 1. Rows that
+  reference a kept account (the reason it was kept, for example its new encounters) are outside the row set and
+  are not compared at all. Exit 1 also when
   the undo has not been committed (no undo log rows).
 
 The screen shows table names and counts only. Each problem (and each kept row) goes to

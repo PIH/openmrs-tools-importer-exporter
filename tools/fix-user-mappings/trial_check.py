@@ -30,6 +30,7 @@ Exit codes: 0 all explained / equal, 1 mismatches, 2 bad command line or refused
 """
 import argparse
 import hashlib
+import re
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -54,6 +55,12 @@ ACCOUNT_TABLES = ['users', 'user_property', 'user_role', 'provider'] + list(PERS
 # the columns the undo's retire of a kept account sets
 RETIRE_COLUMNS = ['retired', 'retired_by', 'date_retired', 'retire_reason']
 DETAIL_COLUMNS = ['check', 'table', 'key', 'column', 'problem']
+# trial or test as a whole word of the database name
+TRIAL_NAME = re.compile(r'(^|[_-])(trial|test)([_-]|$)', re.I)
+KEPT_USERS = 'fixcheck_kept_users'
+# the rows an undo may keep with a kept account: table -> its owner column in fixcheck_kept_users
+KEPT_OWNER = {'users': 'user_id', 'user_property': 'user_id', 'user_role': 'user_id', 'person': 'person_id',
+              'person_name': 'person_id', 'person_attribute': 'person_id', 'provider': 'person_id'}
 LOG = changelog.LOG_TABLE
 
 
@@ -90,8 +97,9 @@ def allowed_database(database: Optional[str], confirm: str) -> Optional[str]:
     """None if the tool may run on `database`, else the reason it refuses."""
     if not database or database != confirm:
         return '--confirm-db does not match the connected database'
-    if 'trial' not in database.lower() and 'test' not in database.lower():
-        return "the database name contains neither 'trial' nor 'test': trial_check is for trial copies only"
+    if not TRIAL_NAME.search(database):
+        return ("the database name has no word 'trial' or 'test' (e.g. zl_fix_trial): trial_check is for trial "
+                "copies only")
     return None
 
 
@@ -472,8 +480,11 @@ def compare_log_column_sql(table: str, pk: List[str], col: str, differs: bool, l
 
 def compare_undo_sql(table: str, pk: List[str], cols: List[str], run_id: str, columns: List[Column],
                      with_log: bool) -> str:
-    """Pass 1 of compare-undo for one table: rows missing or left after the undo, kept rows (inserted by the run,
-    not deleted by the undo: read from the undo's own log rows), and the counts (tags N, KEPT, UD, KD)."""
+    """Pass 1 of compare-undo for one table: rows missing or left after the undo, kept rows, and the counts (tags N,
+    KEPT, UD, KD). A kept row was inserted by the run, not deleted by the undo (its own log rows), and belongs to a
+    kept account (fixcheck_kept_users, kept_users_sql): the users row itself, or its person, names, attributes,
+    provider (by person_id), roles or properties (by user_id). Any other row the run inserted that is still there
+    is a difference."""
     B, U, A = (_q(snap_name(k, table)) for k in ('before', 'undone', 'after'))
     L, KK = _q(snap_name('log', table)), _q(snap_name('kk', table))
     on = lambda a, b: _on(pk, a, b)
@@ -482,11 +493,14 @@ def compare_undo_sql(table: str, pk: List[str], cols: List[str], run_id: str, co
     pkc = ', '.join(_q(c) for c in pk)
     mark = run_id + changelog.UNDO_MARK
     sql = 'DROP TABLE IF EXISTS %s;\n' % KK
-    if with_log:
+    owner = KEPT_OWNER.get(table)
+    if with_log and owner:
         sql += log_copy_sql(table, pk, columns, run_id, True)
-        sql += ("CREATE TABLE %s (KEY k (%s)) ENGINE=InnoDB SELECT %s FROM %s GROUP BY %s HAVING "
-                "SUM(run_id = %s AND action = 'insert') > 0 AND SUM(LEFT(run_id, %d) = %s AND action = 'delete') = 0;\n"
-                % (KK, pkc, pkc, L, pkc, _s(run_id), len(mark), _s(mark)))
+        sql += ("CREATE TABLE %s (KEY k (%s)) ENGINE=InnoDB SELECT %s FROM (SELECT %s FROM %s GROUP BY %s HAVING "
+                "SUM(run_id = %s AND action = 'insert') > 0 AND SUM(LEFT(run_id, %d) = %s AND action = 'delete') = 0"
+                ") g JOIN %s u ON %s WHERE u.%s IN (SELECT %s FROM %s);\n"
+                % (KK, pkc, ', '.join('g.%s' % _q(c) for c in pk), pkc, L, pkc, _s(run_id), len(mark), _s(mark),
+                   U, on('u', 'g'), _q(owner), _q(owner), KEPT_USERS))
     else:
         sql += 'CREATE TABLE %s ENGINE=InnoDB SELECT %s FROM %s WHERE 1 = 0;\n' % (KK, pkc, B)
     sql += _bad('compare-undo', table, key('b'), "''", "'row missing after the undo'", 'diff') \
@@ -538,6 +552,21 @@ def compare_undo_column_sql(table: str, pk: List[str], col: str, differs: bool, 
     return sql
 
 
+def kept_users_sql(run_id: str) -> str:
+    """Recreate fixcheck_kept_users (user_id, person_id): the accounts the undo kept. A users row the run inserted,
+    still in the undone snapshot, that the undo's own log (<run id>-undo-<time>) did not delete but retired with
+    the KEPT reason."""
+    mark = run_id + changelog.UNDO_MARK
+    undo = "LEFT(l.run_id, %d) = %s AND l.tbl = 'users' AND l.pk1_val = u.user_id" % (len(mark), _s(mark))
+    return ('DROP TABLE IF EXISTS %s;\nCREATE TABLE %s ENGINE=InnoDB SELECT u.user_id, u.person_id FROM %s u '
+            "WHERE EXISTS (SELECT 1 FROM %s l WHERE l.run_id = %s AND l.tbl = 'users' AND l.action = 'insert' "
+            "AND l.pk1_val = u.user_id) AND NOT EXISTS (SELECT 1 FROM %s l WHERE %s AND l.action = 'delete') "
+            "AND EXISTS (SELECT 1 FROM %s l WHERE %s AND l.action = 'update' AND l.col = 'retire_reason' "
+            "AND BINARY l.new_value = BINARY %s);\n"
+            % (KEPT_USERS, KEPT_USERS, _q(snap_name('undone', 'users')), LOG, _s(run_id), LOG, undo, LOG, undo,
+               _s(changelog.KEPT_REASON)))
+
+
 def _work_drop_sql(table: str) -> str:
     return ''.join('DROP TABLE IF EXISTS %s;\n' % _q(snap_name(k, table)) for k in ('lp', 'kx', 'kc', 'kk'))
 
@@ -573,6 +602,10 @@ def compare(which: str, mysql: db.Mysql, schema: db.Schema, run_id: str) -> Dict
                                           % (LOG, run_filter(run_id, which == 'compare-undo')))}
     mysql.run(bad_table_sql())
     tables = sorted(set(catalog['before']) & set(catalog['after']))
+    if which == 'compare-undo':
+        if 'users' not in catalog['undone']:
+            raise Refused('the undone snapshot has no users table; take it again')
+        mysql.run(kept_users_sql(run_id))
     out: Dict[str, Counts] = {}
     for t in sorted(logged - set(tables)):
         # the log names a table no snapshot holds
@@ -738,7 +771,7 @@ def main(argv=None) -> int:
         print('output file %s exists already; wait a second or use --out' % e)
         return 4
     except db.MysqlError as e:
-        print('stopped: %s' % e.message)
+        print('stopped: %s' % db._redact(e.message))   # values in an error line are hidden
         return 4
 
 

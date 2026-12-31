@@ -2183,6 +2183,46 @@ class TrialCheckTest(CliBase):
                          [('users', 'username', 'kept row changed since the apply')])
         self.drop_all()
 
+    def test_undo_leaving_a_row_of_a_non_kept_account_found(self):
+        """An undo that does not delete an inserted person_name (and so keeps its person) of an account it did not
+        keep: those rows are differences, not kept rows."""
+        self.site.csv_path.write_text(self.site.csv_path.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        self.assertEqual(self.tc('snapshot', 'before'), 0, self.tc_out)
+        self.apply()
+        self.assertEqual(self.tc('snapshot', 'after'), 0, self.tc_out)
+        path = self.files('fix-undo-')[0]
+        lines = path.read_text().split('\n')
+        kept = [l for l in lines if not ('DELETE FROM `person_name`' in l or (
+            l.startswith('INSERT INTO fix_user_mappings_log') and "'delete', 'person_name'" in l))]
+        self.assertEqual(len(lines) - len(kept), 2)
+        out = self.db.run('\n'.join(kept).replace('ROLLBACK;', 'COMMIT;'))
+        self.assertEqual([k[0] for k in db.tagged(out, 'KEPT')], ['person'])   # held by the name left behind
+        self.assertEqual(self.tc('snapshot', 'undone'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-undo'), 1, self.tc_out)
+        self.assertIn('0 kept row(s)', self.tc_out)
+        self.assertEqual(sorted((d['table'], d['problem']) for d in self.details('compare-undo')),
+                         [('person', 'row left after the undo'), ('person_name', 'row left after the undo')])
+
+    def test_reinserted_property_value_checked(self):
+        """The swap deletes and re-inserts the new account's properties: a copied value changed by hand after the
+        apply is found."""
+        self.db.run(fake_site.add_sspe(self.site) + "insert into user_property values (3, 'loginAttempts', '4');")
+        self.assertEqual(self.tc('snapshot', 'before'), 0, self.tc_out)
+        self.apply(include_case2=True)
+        inserted = self.db.run("select pk1_val, pk2_val from fix_user_mappings_log where run_id = '%s' and tbl = "
+                               "'user_property' and action = 'insert' and pk1_val <> '3' order by log_id;" % self.run_id)
+        self.assertTrue(inserted)
+        uid, prop = inserted[0]
+        self.db.run("update user_property set property_value = 'changed-by-hand' where user_id = %s and property = "
+                    "'%s';" % (uid, prop))
+        self.assertEqual(self.tc('snapshot', 'after'), 0, self.tc_out)
+        self.assertEqual(self.tc('compare-log'), 1, self.tc_out)
+        found = [(d['table'], d['key'], d['column'], d['problem']) for d in self.details('compare-log')]
+        self.assertEqual(len(found), 1, found)
+        self.assertEqual(found[0][:3], ('user_property', '%s,%s' % (uid, prop), 'property_value'))
+        self.assertIn(found[0][3], ('value changed, log does not match', 'log: last value is not the after value'))
+        self.assertNoValues()
+
     def test_undo_difference_found(self):
         """A row changed after the undo (or not restored) makes compare-undo fail."""
         self.site.csv_path.write_text(self.site.csv_path.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))

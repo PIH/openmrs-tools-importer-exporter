@@ -40,6 +40,26 @@ class SafetyTest(unittest.TestCase):
         self.assertIn('does not match', trial_check.allowed_database(None, 'x_trial'))
         self.assertIn('trial copies only', trial_check.allowed_database('openmrs', 'openmrs'))
 
+    def test_name_rule_is_a_whole_word(self):
+        for name in ('zl_fix_trial', 'fixum_test', 'TRIAL-zl', 'test'):
+            self.assertIsNone(trial_check.allowed_database(name, name), name)
+        for name in ('latest_prod', 'contest_db', 'trials', 'openmrs'):
+            self.assertIn('trial copies only', trial_check.allowed_database(name, name), name)
+
+    def test_mysql_error_text_is_redacted(self):
+        proc = mock.Mock(returncode=1, stdout='',
+                         stderr="ERROR 1062 (23000): Duplicate entry 'rjeanty' for key 'users_username'\n")
+        out = io.StringIO()
+        with mock.patch('subprocess.run', return_value=proc), contextlib.redirect_stdout(out):
+            self.assertEqual(trial_check.main(['drop', '--mysql', 'm', '--confirm-db', 'x_trial']), 4)
+        self.assertIn('1062', out.getvalue())
+        self.assertNotIn('rjeanty', out.getvalue())
+        out = io.StringIO()
+        with mock.patch.object(db.Mysql, 'run', side_effect=db.MysqlError("Duplicate entry 'wdorvil'", [])), \
+                contextlib.redirect_stdout(out):
+            self.assertEqual(trial_check.main(['drop', '--mysql', 'm', '--confirm-db', 'x_trial']), 4)
+        self.assertNotIn('wdorvil', out.getvalue())
+
     def test_refuses_wrong_database_before_anything(self):
         for db_name, confirm in (('zl_fix_trial', 'zl_fix_other_trial'), ('openmrs', 'openmrs')):
             for cmd in (['snapshot', 'before', 'x.ini'], ['drop'], ['compare-log', 'x.ini', '--run', 'r1']):
@@ -141,6 +161,29 @@ class CompareSqlTest(unittest.TestCase):
         self.assertNotIn('retire', kd)
         self.assertIn("'kept account not retired by the undo'", sql)
         self.assertIn("HAI-1349 undo: account kept, still referenced", sql)
+
+
+class KeptTest(unittest.TestCase):
+    def test_kept_rows_only_of_kept_accounts(self):
+        cols = [trial_check.Column('person_name_id', 'int(11)', None, None)]
+        sql = trial_check.compare_undo_sql('person_name', ['person_name_id'], ['person_id'], 'r1', cols, True)
+        self.assertIn('WHERE u.`person_id` IN (SELECT `person_id` FROM fixcheck_kept_users)', sql)
+        sql = trial_check.compare_undo_sql('user_role', ['user_id', 'role'], [], 'r1', cols[:0] + [
+            trial_check.Column('user_id', 'int(11)', None, None), trial_check.Column('role', 'varchar(50)', 'utf8',
+                                                                                   'utf8_general_ci')], True)
+        self.assertIn('WHERE u.`user_id` IN (SELECT `user_id` FROM fixcheck_kept_users)', sql)
+        # any other table: nothing can be kept
+        sql = trial_check.compare_undo_sql('encounter', ['encounter_id'], ['creator'], 'r1',
+                                           [trial_check.Column('encounter_id', 'int(11)', None, None)], True)
+        self.assertIn('WHERE 1 = 0', sql)
+
+    def test_kept_users_need_the_undo_retire(self):
+        sql = trial_check.kept_users_sql('r1')
+        self.assertIn("l.run_id = 'r1' AND l.tbl = 'users' AND l.action = 'insert'", sql)
+        self.assertIn("LEFT(l.run_id, 8) = 'r1-undo-' AND l.tbl = 'users' AND l.pk1_val = u.user_id AND "
+                      "l.action = 'delete'", sql)
+        self.assertIn("l.col = 'retire_reason' AND BINARY l.new_value = BINARY 'HAI-1349 undo: account kept, "
+                      "still referenced'", sql)
 
 
 class DetailsTest(unittest.TestCase):
