@@ -59,7 +59,7 @@ def export_sql(label: str, schema: Schema, entries: List[Entry], merge_at: str) 
     its paired date equal to the entry's (within a second; creator on a uuid-keyed table or patient is still on X
     whatever its date, so a creator move apply missed is a failure, never 'changed after the merge'), a provider
     column by record. encounter_provider (provider_id and creator) matches date_created by the window, as apply:
-    at or before merge_at (the row's site merge time, server-local) + actions.EP_WINDOW_DAYS. Moved: the column
+    at or before merge_at (the row's site merge time, server-local) + actions.EP_WINDOW_HOURS. Moved: the column
     holds the new account, or any provider of its person. An entry with any row still on X / P counts as still, even
     if another of its rows was moved (like actions.clinical_left_sql, which counts any row still on P); it counts as
     moved only when none of its rows is still on X / P and one holds the new account or provider."""

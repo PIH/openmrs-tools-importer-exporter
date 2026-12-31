@@ -37,11 +37,11 @@ class SettingsTest(unittest.TestCase):
             p.write_text(
                 '[general]\nserver_timezone = America/New_York\n\n'
                 '[sspe]\ncsv = sspe.csv\nexports = a.json, b.json\n'
-                'merge_time = 2026-12-21T23:54Z\nfacility = F3\nprovider_mappings = p.csv\n\n'
+                'merge_time = 2026-12-21T23:54Z\nfacility = F3\nprovider_mappings = p.csv\nretired_log = none\n\n'
                 '[cange]\ncsv = cange.csv\nexports = c.json\n'
                 'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\nretired_log = r.log\n\n'
                 '[hsn]\ncsv = hsn.csv\nexports = h.json\n'
-                'merge_time = 2026-12-10T02:18Z\nfacility = F2\nprovider_mappings = p.csv\n')
+                'merge_time = 2026-12-10T02:18Z\nfacility = F2\nprovider_mappings = p.csv\nretired_log = none\n')
             s = inputs.load_settings(p)
             self.assertEqual(list(s.sites), ['cange', 'hsn', 'sspe'])
             self.assertEqual(s.sites['hsn'].merge_time,
@@ -57,8 +57,8 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
             p.write_text('[cange]\ncsv = c.csv\nexports = c.json\nmerge_time = 2026-10-22T21:47Z\nfacility = F1\n'
-                         'user_mappings = maps/user_mappings.csv\nprovider_mappings = maps/p.csv\n\n'
-                         '[hsn]\ncsv = h.csv\nexports = h.json\nmerge_time = 2026-12-10T02:18Z\nfacility = F2\nprovider_mappings = p.csv\n')
+                         'user_mappings = maps/user_mappings.csv\nprovider_mappings = maps/p.csv\nretired_log = none\n\n'
+                         '[hsn]\ncsv = h.csv\nexports = h.json\nmerge_time = 2026-12-10T02:18Z\nfacility = F2\nprovider_mappings = p.csv\nretired_log = none\n')
             s = inputs.load_settings(p)
             self.assertEqual(s.sites['cange'].user_mappings, Path(d) / 'maps' / 'user_mappings.csv')
             self.assertIsNone(s.sites['hsn'].user_mappings)
@@ -72,14 +72,14 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
             p.write_text('[cange]\ncsv = c.csv\nexports = c.json\n'
-                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\n')
+                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\nretired_log = none\n')
             s = inputs.load_settings(p)
             self.assertEqual(s.server_timezone.key, 'America/New_York')
             self.assertEqual(s.acting_user, 'admin')
             self.assertEqual(s.merges, [])
 
     def test_merges(self):
-        site = '[%s]\ncsv = c.csv\nexports = c.json\nmerge_time = %s\nfacility = F1\nprovider_mappings = p.csv\n\n'
+        site = '[%s]\ncsv = c.csv\nexports = c.json\nmerge_time = %s\nfacility = F1\nprovider_mappings = p.csv\nretired_log = none\n\n'
         body = site % ('cange', '2026-10-22T21:47Z') + site % ('sspe', '2026-12-21T23:54Z')
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
@@ -95,7 +95,7 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
             p.write_text('[general]\nmerge = cange\n\n[cange]\ncsv = c.csv\nexports = c.json\n'
-                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\n')
+                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\nretired_log = none\n')
             with self.assertRaises(SystemExit) as cm:
                 inputs.load_settings(p)
             self.assertIn('[general] has unknown key(s): merge', str(cm.exception))
@@ -104,7 +104,7 @@ class SettingsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
             p.write_text('[general]\nserver_timezone = Mars/Olympus\n\n[cange]\ncsv = c.csv\nexports = c.json\n'
-                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\n')
+                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\nretired_log = none\n')
             with self.assertRaises(SystemExit):
                 inputs.load_settings(p)
 
@@ -117,11 +117,24 @@ class SettingsTest(unittest.TestCase):
                 inputs.load_settings(p)
             self.assertIn('section [cange] is missing provider_mappings', str(cm.exception))
 
+    def test_retired_log_required_none_allowed(self):
+        """Every site names its retired_log, or says none (a merge that reactivated no accounts, like Cange)."""
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 's.ini'
+            base = '[hsn]\ncsv = c.csv\nexports = c.json\nmerge_time = 2026-12-10T02:18Z\nfacility = F1\n' \
+                   'provider_mappings = p.csv\n'
+            p.write_text(base)
+            with self.assertRaises(SystemExit) as cm:
+                inputs.load_settings(p)
+            self.assertIn('section [hsn] is missing retired_log', str(cm.exception))
+            p.write_text(base + 'retired_log = None\n')
+            self.assertIsNone(inputs.load_settings(p).sites['hsn'].retired_log)
+
     def test_unknown_key_is_an_error(self):
         with tempfile.TemporaryDirectory() as d:
             p = Path(d) / 's.ini'
             p.write_text('[cange]\ncsv = c.csv\nexports = c.json\nbogus = 1\n'
-                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\n')
+                         'merge_time = 2026-10-22T21:47Z\nfacility = F1\nprovider_mappings = p.csv\nretired_log = none\n')
             with self.assertRaises(SystemExit):
                 inputs.load_settings(p)
 

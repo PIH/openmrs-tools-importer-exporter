@@ -23,7 +23,7 @@ Python 3.9 or later (for `zoneinfo`), standard library only. MySQL 5.6 SQL only.
 
 | `case` | Meaning | What the tool does |
 | --- | --- | --- |
-| `1` | The site person did not use X afterwards. | Creates the site person's own account (username `new_username`, the site's user, person and provider uuids, a random password, forced to change at first login), or reuses one (below). Moves the site's records from X / P to it, **only where the site's export says the record held the site user / provider**. `changed_by`, `voided_by` and `retired_by` move only where the record's matching date still equals the export's (1 second tolerance), so a later edit by the ZL Central person stays; so do addresses, which have no uuid in the export. Encounter providers (no uuid in the export either) match by encounter, role and a **window**: created no later than the site's merge time + 1 day (server-local), so a date the import shifted (DST, a stripped time) still moves, and a provider someone added on ZL Central to the same encounter later stays. An imported encounter provider that ZL Central changed after the merge (OpenMRS voids the old row and adds a new one) still moves: it is the site person's history, and the new row stays. `creator` (and `date_created`) never change after the import, so a `creator` moves by its record alone, even if the import shifted its date. If the merge had reactivated X (it is in the site's `retired_log`), X is retired again and its password, salt, secret question and second factor are wiped (they were copied from the site person). |
+| `1` | The site person did not use X afterwards. | Creates the site person's own account (username `new_username`, the site's user, person and provider uuids, a random password, forced to change at first login), or reuses one (below). Moves the site's records from X / P to it, **only where the site's export says the record held the site user / provider**. `changed_by`, `voided_by` and `retired_by` move only where the record's matching date still equals the export's (1 second tolerance), so a later edit by the ZL Central person stays; so do addresses, which have no uuid in the export. Encounter providers (no uuid in the export either) match by encounter, role and a **window**: created no later than the site's merge time + 12 hours (server-local), so a date the import shifted (DST, a stripped time) still moves, and a provider someone added on ZL Central to the same encounter later stays. An imported encounter provider that ZL Central changed after the merge (OpenMRS voids the old row and adds a new one) still moves: it is the site person's history, and the new row stays. `creator` (and `date_created`) never change after the import, so a `creator` moves by its record alone, even if the import shifted its date. If the merge had reactivated X (it is in the site's `retired_log`), X is retired again and its password, salt, secret question and second factor are wiped (they were copied from the site person). |
 | `2` | The site person has been logging in as X since the merge. | Does case 1's work, then **swaps the logins**: the new account gets the original username and X's current password, salt and second factor (the site person logs in as before); X is renamed `<username>-central` and loses them (retired again if it was retired before, otherwise given a random password with a forced change). Also moves what X / P did after the merge (see Case 2 safety). |
 | `manual` | Not decided by the rules. | Listed and skipped. Fix by hand. |
 | empty or anything else | Not reviewed. | A problem: nothing runs until every row has a case. |
@@ -80,7 +80,7 @@ the window (`EPAMBIG`, all moved; should be about 0): summary columns `encounter
 export's encounter providers left on P because their only row on P was created after the window (`EPLATE`,
 summary column `encounter_providers_after_window`). Above 0 is treated like `CLINLEFT`: a `WARNING` naming the sites
 (printed after the `CLINLEFT` one) and exit 1. These are almost always the site's: that site's import did not finish
-within 1 day of its `merge_time`, or `merge_time` is wrong (below); only rarely did ZL Central add them later (a
+within 12 hours of its `merge_time`, or `merge_time` is wrong (below); only rarely did ZL Central add them later (a
 change on ZL Central leaves the voided imported row inside the window, which moves).
 
 CLINLEFT = 0 means the moves did what they were told, not that attribution is right: the real coverage check is
@@ -107,6 +107,8 @@ csv = <cleanup>/cange-user-mapping-review.csv
 exports = <archive>/cange/exports
 merge_time = 2026-10-22T21:47Z
 facility = 328f68e4-0370-102d-b0e3-001ec94a0cc1
+; Cange ran before HAI-1321, so its merge reactivated no accounts
+retired_log = none
 ; step 08's mapping files (Cange's were rebuilt with ../check-user-mappings/rebuild_mappings.py)
 user_mappings = <archive>/cange/mappings/user_mappings.csv
 provider_mappings = <archive>/cange/mappings/provider_mappings.csv
@@ -132,14 +134,17 @@ provider_mappings = <archive>/sspe/mappings/provider_mappings.csv
 
 - Per site, required: `csv`, `exports` (several directories separated by commas), `merge_time` (UTC,
   `YYYY-MM-DDTHH:MMZ`; the time the merge imported the users, also the "since the merge" boundary for case 2.
-  Encounter providers match only when created no later than `merge_time` + 1 day, so the site's whole import must
+  Encounter providers match only when created no later than `merge_time` + 12 hours, so the site's whole import must
   finish within that window; the real merges each took under 8 hours, so it covers them), `facility` (the site's facility location uuid; the new account gets it as its allowed visit
-  location), `provider_mappings` (below). Optional: `retired_log`, `user_mappings`. An unknown key stops the run.
+  location), `provider_mappings` and `retired_log` (both below). Optional: `user_mappings`. An unknown key stops the run.
 - `retired_log`: the merge's `logs/mapped-users-retired-on-target-<Site>.csv` (needs a `target_uuid` column). It
-  says which accounts the merge reactivated. Cange has none (it ran before HAI-1321).
+  says which accounts the merge reactivated. Required, so a forgotten file cannot leave a reactivated account
+  holding the site person's password; write `retired_log = none` for a merge that reactivated none (Cange, which ran
+  before HAI-1321).
 - `user_mappings` and `provider_mappings`: step 08's files with the `*.manual.csv` lines merged in.
   `provider_mappings` is required for every site: it gives each row's provider set (above); a file that is missing
-  is the problem `<site>: provider_mappings not found`. Both are needed for **every site merged after a case 2 row's
+  is the problem `<site>: provider_mappings not found`. Each row's `site_provider_uuid` must be mapped onto its own
+  `central_provider_uuid` there, or the row is a problem (a uuid mistyped or copied from another row). Both are needed for **every site merged after a case 2 row's
   site**, as are that site's `exports`: case 2 must not move the records a later site imported under X / P.
 - `[general] merges` must list every site section, in merge order. `[general]` knows only `server_timezone`,
   `acting_user` and `merges`; an unknown key stops the run.
@@ -274,7 +279,7 @@ A case 2 swap changes who owns an account that people use today, so it is slow t
   columns equal to P on rows created after the merge, in any table. It **excludes the records that later sites
   imported** (that is why later sites' mappings and exports are required), matched as the export moves match: a
   later site's encounter provider by encounter, role and that site's own window (created no later than its merge
-  time + 1 day; the cutoff is loaded in place of the entry's date, so the entries file shows it).
+  time + 12 hours; the cutoff is loaded in place of the entry's date, so the entries file shows it).
 - Provider columns move only where they mean "who did it" or "booked for": `encounter_provider.provider_id`,
   `orders.orderer`, `medication_dispense.dispenser`, `fhir_diagnostic_report_performers.provider_id`,
   `appointmentscheduling_appointment_request.requested_by`, and appointments booked since the merge:
@@ -299,7 +304,7 @@ A case 2 swap changes who owns an account that people use today, so it is slow t
 - Two site providers that were both mapped onto P, on the same encounter and role, cannot be told apart on ZL
   Central: both rows move to the row's new provider (very rare; such encounters are counted in `EPAMBIG`). The
   providers of a row's provider set all move to the one new provider (`site_provider_uuid`).
-- A replacement encounter provider that ZL Central added within 1 day of the merge falls inside the window and
+- A replacement encounter provider that ZL Central added within 12 hours of the merge falls inside the window and
   moves with the imported row.
 - verify, like CLINLEFT, counts an export entry as still on X / P when any row of it inside the window still holds
   X / P, even if another of its rows was moved; it counts it as moved only when none is left and one holds the new

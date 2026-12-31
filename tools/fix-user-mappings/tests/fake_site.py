@@ -163,7 +163,7 @@ def build(tmp: Path) -> FakeSite:
                                                                          S.central_provider_uuid))
     (tmp / 'settings.ini').write_text(
         '[general]\nserver_timezone = America/New_York\nacting_user = admin\nmerges = cange\n\n'
-        '[cange]\ncsv = cange.csv\nexports = export\nmerge_time = 2026-10-22T21:47Z\nfacility = Test Clinic\n'
+        '[cange]\nretired_log = none\ncsv = cange.csv\nexports = export\nmerge_time = 2026-10-22T21:47Z\nfacility = Test Clinic\n'
         'provider_mappings = cange_provider_mappings.csv\n')
 
     seed = """
@@ -319,7 +319,7 @@ def add_hsn(site: FakeSite, same_person: bool = True) -> str:
     (tmp / 'hsn_provider_mappings.csv').write_text('%s rjeanty,%s\n' % (S.hsn_provider_uuid,
                                                                        S.central_provider_uuid))
     with open(site.settings_path, 'a') as f:
-        f.write('\n[hsn]\ncsv = hsn.csv\nexports = export-hsn\nmerge_time = 2026-12-10T02:18Z\nfacility = Test Clinic\n'
+        f.write('\n[hsn]\nretired_log = none\ncsv = hsn.csv\nexports = export-hsn\nmerge_time = 2026-12-10T02:18Z\nfacility = Test Clinic\n'
                 'user_mappings = hsn_user_mappings.csv\nprovider_mappings = hsn_provider_mappings.csv\n')
     _add_merge(site, 'hsn')
     return """
@@ -404,7 +404,7 @@ def add_sspe(site: FakeSite):
     (tmp / 'sspe_provider_mappings.csv').write_text('%s rjeanty,%s\n' % (S.sspe_provider_uuid,
                                                                         S.central_provider_uuid))
     with open(site.settings_path, 'a') as f:
-        f.write('\n[sspe]\ncsv = sspe.csv\nexports = export-sspe\nmerge_time = 2026-12-21T23:54Z\n'
+        f.write('\n[sspe]\nretired_log = none\ncsv = sspe.csv\nexports = export-sspe\nmerge_time = 2026-12-21T23:54Z\n'
                 'facility = Other Clinic\nuser_mappings = sspe_user_mappings.csv\n'
                 'provider_mappings = sspe_provider_mappings.csv\n')
     _add_merge(site, 'sspe')

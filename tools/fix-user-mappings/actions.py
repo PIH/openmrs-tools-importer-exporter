@@ -71,7 +71,7 @@ DATE_KEYED_TABLES = {'person_address', 'encounter_provider'}
 # encounter_provider (no uuid in the export) matches date_created by a window instead of the export's date: at or
 # before the row's site merge time + this many days. Imported rows keep their source dates or are stamped during
 # the merge (also when the import shifted them, e.g. DST); a provider added on ZL Central later stays.
-EP_WINDOW_DAYS = 1
+EP_WINDOW_HOURS = 12
 # The clinical provider columns an export holds: who was the provider, who ordered, who dispensed (CLINLEFT)
 CLINICAL_COLUMNS = (('encounter_provider', 'provider_id'), ('orders', 'orderer'), ('medication_dispense', 'dispenser'))
 
@@ -89,10 +89,10 @@ def match_date(table: str, column: str) -> bool:
 
 def date_match(table: str, date_col: str, merge_at: str, entry_date: str = 'e.dt') -> str:
     """' AND ...' matching a target row's date (alias t) to its export entry: encounter_provider date_created
-    within the window (at or before merge_at + EP_WINDOW_DAYS; merge_at is the row's site merge time, server-local,
+    within the window (at or before merge_at + EP_WINDOW_HOURS; merge_at is the row's site merge time, server-local,
     see merge_local), otherwise equal to entry_date within a second."""
     if table == 'encounter_provider' and date_col == 'date_created':
-        return ' AND t.date_created <= DATE_ADD(%s, INTERVAL %d DAY)' % (_s(merge_at), EP_WINDOW_DAYS)
+        return ' AND t.date_created <= DATE_ADD(%s, INTERVAL %d HOUR)' % (_s(merge_at), EP_WINDOW_HOURS)
     return ' AND ABS(TIMESTAMPDIFF(SECOND, t.%s, %s)) <= %d' % (date_col, entry_date, TOLERANCE_S)
 
 
@@ -202,7 +202,7 @@ def export_moves_sql(group_key: str, schema: Schema, x_id, p_id, entries: Iterab
     otherwise (creator on a uuid-keyed table or patient), its paired date still equals the entry's date (within a
     second). A provider column moves from p_id to @new_provider where the record is the entry's.
     encounter_provider (no uuid in the export) matches date_created by the window instead (see date_match:
-    at or before merge_at + EP_WINDOW_DAYS), for provider_id and creator, so a provider added on ZL Central to
+    at or before merge_at + EP_WINDOW_HOURS), for provider_id and creator, so a provider added on ZL Central to
     the same encounter and role after the merge stays. A (table, column) that is not a user column
     with a date or a provider column on the target is not moved and is reported with SELECT 'SKIP', ...
     x_id / p_id: an id, or a SQL variable holding one (e.g. '@row_x' for a later same_person_as row).
@@ -270,14 +270,14 @@ def ep_report_sql(label: str, schema: Schema, p_id, merge_at: str) -> str:
 def ep_late_sql(label: str, schema: Schema, p_id, merge_at: str) -> str:
     """SELECT 'EPLATE', label, COUNT(*): the label's encounter_provider entries with a row of the entry's role on
     p_id created after the window and none inside it on p_id or @new_provider (where the moves put the in-window
-    row). Such references may be the site's but are left because their date falls after merge + EP_WINDOW_DAYS
+    row). Such references may be the site's but are left because their date falls after merge + EP_WINDOW_HOURS
     (the import did not finish within the window, or merge_time is wrong), or are a later edit on ZL Central. Not an
     error in the script; the CLI warns and exits 1, as for CLINLEFT. Run after the moves, with clinical_left_sql.
     '' without encounter_provider.provider_id."""
     if ('encounter_provider', 'provider_id') not in set(schema.provider_columns):
         return ''
     frm, key = record_match('encounter_provider')
-    end = 'DATE_ADD(%s, INTERVAL %d DAY)' % (_s(merge_at), EP_WINDOW_DAYS)
+    end = 'DATE_ADD(%s, INTERVAL %d HOUR)' % (_s(merge_at), EP_WINDOW_HOURS)
     return ("SELECT 'EPLATE', %s, COUNT(*) FROM fix_entry e WHERE e.grp = %s AND e.tbl = 'encounter_provider' "
             "AND e.col = 'provider_id' AND EXISTS (SELECT 1 FROM %s WHERE %s AND t.provider_id = %s "
             "AND t.date_created > %s) AND NOT EXISTS (SELECT 1 FROM %s WHERE %s "
@@ -494,10 +494,10 @@ def later_sources(settings: Settings, site: str, central_user_uuid: str, central
 def exclude_entries(entries: List[Entry], merge_time_utc: datetime, tz: ZoneInfo) -> List[Entry]:
     """A later site's entries as the case 2 exclusion loads them: encounter_provider entries of columns paired
     with date_created (provider_id, creator) carry, instead of the export's date, that site's cutoff: its merge time
-    (server-local) + EP_WINDOW_DAYS, so _not_imported matches them by the window rule as export_moves_sql would.
+    (server-local) + EP_WINDOW_HOURS, so _not_imported matches them by the window rule as export_moves_sql would.
     Other entries are unchanged."""
     cutoff = (datetime.strptime(merge_local(merge_time_utc, tz), '%Y-%m-%d %H:%M:%S')
-              + timedelta(days=EP_WINDOW_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
+              + timedelta(hours=EP_WINDOW_HOURS)).strftime('%Y-%m-%d %H:%M:%S')
     return [replace(e, date=cutoff) if e.table == 'encounter_provider' and e.column in ('provider_id', 'creator')
             else e for e in entries]
 
@@ -521,7 +521,7 @@ def _not_imported(exclude: str, table: str, column: str, date_col: Optional[str]
     `exclude`), matched as export_moves_sql matches: by uuid, by person uuid (patient; person_address with its
     date_created), by encounter uuid and role (encounter_provider), and, when date_col is given, the paired date
     (within a second; an entry without a date matches any). encounter_provider's date_created uses the window
-    instead: at or before the entry's dt, which exclude_entries set to its own site's cutoff (merge + 1 day).
+    instead: at or before the entry's dt, which exclude_entries set to its own site's cutoff (merge + 12 hours).
     Uses fix_entry's (grp, tbl, col, k1) key."""
     if table == 'patient':
         key = 'e.k1 = (SELECT uuid FROM person WHERE person_id = t.patient_id)'

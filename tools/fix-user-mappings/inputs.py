@@ -23,7 +23,7 @@ REQUIRED_IDS = {'central_user_uuid', 'central_provider_uuid', 'site_user_uuid',
 SITE_KEYS = {'csv', 'exports', 'merge_time', 'facility', 'retired_log', 'user_mappings', 'provider_mappings'}
 # provider_mappings: each row's other site providers mapped onto its Central provider are moved too
 # (checks.provider_set_problems)
-REQUIRED_SITE_KEYS = ['csv', 'exports', 'merge_time', 'facility', 'provider_mappings']
+REQUIRED_SITE_KEYS = ['csv', 'exports', 'merge_time', 'facility', 'provider_mappings', 'retired_log']
 GENERAL_KEYS = {'server_timezone', 'acting_user', 'merges'}
 
 
@@ -112,7 +112,7 @@ def load_settings(path: Path) -> Settings:
             exports=[base / e.strip() for e in sec['exports'].split(',') if e.strip()],
             merge_time=merge_time,
             facility=sec['facility'].strip(),
-            retired_log=base / retired if retired else None,
+            retired_log=None if retired.lower() == 'none' else base / retired,
             user_mappings=base / mappings if mappings else None,
             provider_mappings=base / provider_mappings if provider_mappings else None))
     sites.sort(key=lambda s: s.merge_time)

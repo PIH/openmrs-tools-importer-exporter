@@ -233,6 +233,8 @@ def _export_person(path: Path) -> Optional[str]:
 
 OTHER_PROVIDER_MAPPED = ('another site provider is mapped onto the same Central provider; mark manual or fix the '
                          'mapping')
+PROVIDER_NOT_MAPPED = ('provider_mappings does not map site_provider_uuid onto central_provider_uuid; check both '
+                       'uuids in the CSV')
 
 
 def provider_set_problems(rows: List[Row], settings: Settings, site: Optional[str] = None) -> List[str]:
@@ -265,6 +267,10 @@ def provider_set_problems(rows: List[Row], settings: Settings, site: Optional[st
         if maps[r.site] is None:
             continue
         mapped = sorted({src for src, tgt in maps[r.site] if tgt == r.central_provider_uuid})
+        if r.site_provider_uuid and r.site_provider_uuid not in mapped:
+            if site in (None, r.site):
+                problems.append('%s %s: %s' % (r.site, r.username, PROVIDER_NOT_MAPPED))
+            continue
         mine = []
         for prov in mapped:
             if prov == r.site_provider_uuid or prov in site_providers.get(r.site, ()):

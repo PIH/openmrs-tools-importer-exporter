@@ -179,7 +179,7 @@ Per row (`X` = the ZL Central account, `P` = its provider):
    only where the export shows the site user in it. `changed_by` (and any audit column of an address, which has no
    uuid in the export) also needs the record's matching date to still equal the export's (within the importer's 1
    second audit-date tolerance). An encounter provider (no uuid in the export) matches by encounter, role and a
-   window instead (2026-12-30; narrowed from 2 days to 1 on 2026-12-31): `date_created` no later than its site's merge time + 1 day, server-local, for
+   window instead (2026-12-30; narrowed from 2 days to 12 hours on 2026-12-31): `date_created` no later than its site's merge time + 12 hours, server-local, for
    `provider_id` and `creator` (`changed_by` keeps the 1 second date). Imported rows keep their source dates or are
    stamped during the merge, so a date the import shifted still moves; one added on ZL Central later stays. Changing
    an encounter's provider in OpenMRS voids the old row and adds a new one: an imported row voided on ZL Central
@@ -232,7 +232,7 @@ When another site's merge copied its own person's password onto `X`, that does n
    - not the records any later merge imported under `X` / `P`: found from each later site's `user_mappings` /
      `provider_mappings` (its users and providers mapped onto `X` / `P`) and its exports, matched as step 2 matches
      (a `creator` by record alone; an encounter provider by encounter, role and that later site's own window,
-     its merge time + 1 day, 2026-12-30). No location filter (offered, not chosen).
+     its merge time + 12 hours, 2026-12-30). No location filter (offered, not chosen).
    - Reported, never moved (`NODATE` / `SKIP` / `NOFK` lines): user columns with no matching date, provider columns
      not on the allowlist, and audit columns with no foreign key.
    - Before the moves, the encounters that will move are counted by location (`ENCLOC`), for the reviewer to check
@@ -403,7 +403,7 @@ line per check, and exits non-zero on any failure. Then rerun `check_user_mappin
 The tool's README is the reference for these; in short:
 
 - **Encounter provider window** (Task 13): encounter providers have no uuid in the export, so they match by encounter,
-  role and a window (created no later than the row's site `merge_time` + 1 day, server-local), not by the export's
+  role and a window (created no later than the row's site `merge_time` + 12 hours, server-local), not by the export's
   date. A date the import shifted still moves; a provider ZL Central added later stays. Case 2's exclusion of later
   sites' records uses each later site's own cutoff.
 - **Clinical counts** (Task 13): after each row's moves, `CLINLEFT` counts the export's encounter providers, orderers

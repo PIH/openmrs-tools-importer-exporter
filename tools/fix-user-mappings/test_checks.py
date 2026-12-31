@@ -220,6 +220,18 @@ class ProviderSetTest(unittest.TestCase):
         self.assertEqual(self.row.other_providers, (self.S2,))
         self.assertEqual(checks.row_providers(self.row), {self.S1, self.S2})
 
+    def test_single_provider_is_the_whole_set(self):
+        self.maps.write_text('%s a,%s\n' % (self.S1, self.P))
+        self.assertEqual(checks.provider_set_problems([self.row], self.st), [])
+        self.assertEqual(checks.row_providers(self.row), {self.S1})
+
+    def test_site_provider_not_mapped_onto_its_central_provider_is_a_problem(self):
+        """The CSV pairs S1 with a Central provider that provider_mappings maps another site provider onto."""
+        row = Row('cange', 'rjeanty', '1', 'rjeanty-x', '', '', X, '55555555-0000-0000-0000-000000000000',
+                  SITE_CANGE, self.PERSON, self.S1)
+        self.assertEqual(checks.provider_set_problems([row], self.st),
+                         ['cange rjeanty: ' + checks.PROVIDER_NOT_MAPPED])
+
     def test_provider_of_another_person_is_a_problem(self):
         self.provider_file(self.OTHER)
         self.assertEqual(checks.provider_set_problems([self.row], self.st),

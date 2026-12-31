@@ -263,7 +263,7 @@ class ChecksTest(IntegrationBase):
 
     def test_retired_log_missing_or_malformed(self):
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        ini.write_text(ini.read_text().replace('[cange]\nretired_log = none\n', '[cange]\nretired_log = retired.csv\n'))
         self.assertEqual(self.problems(), ['cange: retired_log not found'])
         (ini.parent / 'retired.csv').write_text('uuid,name\n')
         self.assertEqual(self.problems(), ['cange: retired_log has no target_uuid column'])
@@ -279,7 +279,7 @@ class ChecksTest(IntegrationBase):
         the Cange merge. A case 1 group looks at its own sites' logs only and is not refused."""
         self.db.run(fake_site.add_sspe(self.site))
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[sspe]\n', '[sspe]\nretired_log = retired-sspe.csv\n'))
+        ini.write_text(ini.read_text().replace('[sspe]\nretired_log = none\n', '[sspe]\nretired_log = retired-sspe.csv\n'))
         (ini.parent / 'retired-sspe.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                      % self.site.central_user_uuid)
         self.assertEqual(self.problems(), [REACTIVATED % ('cange', 'sspe')])
@@ -296,7 +296,7 @@ class ChecksTest(IntegrationBase):
         swap retires X), refused for a Cange row of another person (unlinked HSN row)."""
         fake_site.add_hsn(self.site)
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[hsn]\n', '[hsn]\nretired_log = retired-hsn.csv\n'))
+        ini.write_text(ini.read_text().replace('[hsn]\nretired_log = none\n', '[hsn]\nretired_log = retired-hsn.csv\n'))
         (ini.parent / 'retired-hsn.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                     % self.site.central_user_uuid)
         self.assertEqual(self.problems(), [])
@@ -436,7 +436,7 @@ class Case1Test(CaseBase):
 
     def test_encounter_provider_added_after_the_window_stays(self):
         """A provider someone added on ZL Central to the same imported encounter and role after the window
-        (merge + 1 day) is the Central person's: it stays on P and is not counted as left behind."""
+        (merge + 12 hours) is the Central person's: it stays on P and is not counted as left behind."""
         added = fake_site.uid('ep-added-on-central')
         self.db.run("insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, "
                     "date_created, uuid) values (1, 1, 1, 3, date_add('%s', interval 49 hour), '%s');"
@@ -450,7 +450,7 @@ class Case1Test(CaseBase):
 
     def test_encounter_provider_only_after_the_window_is_reported(self):
         """An export encounter provider whose only row on P was created after the window (e.g. an import stamped
-        later than merge_time + 1 day) stays on P, and EPLATE counts it (report only)."""
+        later than merge_time + 12 hours) stays on P, and EPLATE counts it (report only)."""
         ep1 = fake_site.uid('ep-1')
         self.db.run("update encounter_provider set date_created = date_add('%s', interval 3 day) where uuid = '%s';"
                     % (self.merge_at, ep1))
@@ -537,7 +537,7 @@ class Case2Test(CaseBase):
     def state(self, retired_before):
         if retired_before:
             ini = self.site.settings_path
-            ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+            ini.write_text(ini.read_text().replace('[cange]\nretired_log = none\n', '[cange]\nretired_log = retired.csv\n'))
             (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                     % self.site.central_user_uuid)
             self.st = inputs.load_settings(self.site.settings_path)
@@ -671,7 +671,7 @@ class Case2Test(CaseBase):
     def test_later_site_encounter_provider_excluded_when_its_date_shifted(self):
         """The SSPE import's encounter provider (created after the Cange merge, under P) stays on P even when the
         import shifted its date_created by an hour: the exclusion matches it by encounter, role and SSPE's own
-        cutoff (SSPE merge + 1 day), not the export's date. P's own post-merge provider rows still move."""
+        cutoff (SSPE merge + 12 hours), not the export's date. P's own post-merge provider rows still move."""
         S = fake_site.FakeSite
         self.db.run("update encounter_provider set date_created = date_add(date_created, interval 1 hour) "
                     "where uuid = '%s';" % S.sspe_ep_uuid)
@@ -824,7 +824,7 @@ class TransactionTest(IntegrationBase):
         self.db.run(fake_site.add_hsn(self.site, same_person=False))
         self.as_case1(hsn='rjeanty-hsn')
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        ini.write_text(ini.read_text().replace('[cange]\nretired_log = none\n', '[cange]\nretired_log = retired.csv\n'))
         (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                 % S.central_user_uuid)
         with self.assertRaises(db.MysqlError) as cm:
@@ -898,7 +898,7 @@ class TransactionTest(IntegrationBase):
         hsn_csv = self.site.settings_path.parent / 'hsn.csv'
         hsn_csv.write_text(hsn_csv.read_text().replace('rjeanty,2,,', 'rjeanty,1,rjeanty-hsn,'))
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        ini.write_text(ini.read_text().replace('[cange]\nretired_log = none\n', '[cange]\nretired_log = retired.csv\n'))
         (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                 % S.central_user_uuid)
         passwords = {}
@@ -1003,7 +1003,7 @@ class CliBase(IntegrationBase):
         p = self.site.settings_path.parent / 'hsn.csv'
         p.write_text(p.read_text().replace('rjeanty,2,,', 'rjeanty,1,rjeanty-hsn,'))
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        ini.write_text(ini.read_text().replace('[cange]\nretired_log = none\n', '[cange]\nretired_log = retired.csv\n'))
         (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                 % S.central_user_uuid)
 
@@ -1119,7 +1119,7 @@ class CliTest(CliBase):
         self.assertEqual(self.read_csv(self.files('fix-summary-')[0])[0]['encounter_providers_after_window'], '1')
         self.assertIn('WARNING: 1 encounter provider(s) from the site exports are still on the wrong provider because '
                       'their row was created after the merge window; check merge_time for cange and whether its '
-                      'import finished within 1 day of it (see README)', self.stdout)
+                      'import finished within 12 hours of it (see README)', self.stdout)
         self.assertNotIn('NOTE:', self.stdout)
         self.assertIn('dry run: 1 group(s) rolled back', self.stdout)
         self.assertNoSecrets()
@@ -1483,7 +1483,7 @@ class VerifyTest(CliBase):
         """verify refuses the input --apply refuses: a case 2 row whose X another site's merge reactivated."""
         self.db.run(fake_site.add_sspe(self.site))
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[sspe]\n', '[sspe]\nretired_log = retired-sspe.csv\n'))
+        ini.write_text(ini.read_text().replace('[sspe]\nretired_log = none\n', '[sspe]\nretired_log = retired-sspe.csv\n'))
         (ini.parent / 'retired-sspe.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                      % fake_site.FakeSite.central_user_uuid)
         self.assertEqual(self.run_cli('--verify'), 1, self.stdout)
@@ -1559,7 +1559,7 @@ class VerifyTest(CliBase):
         hsn_csv = self.site.settings_path.parent / 'hsn.csv'
         hsn_csv.write_text(hsn_csv.read_text().replace('rjeanty,2,,', 'rjeanty,1,rjeanty-hsn,'))
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        ini.write_text(ini.read_text().replace('[cange]\nretired_log = none\n', '[cange]\nretired_log = retired.csv\n'))
         (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                 % S.central_user_uuid)
         self.apply('--site', 'hsn', include_case2=False)
@@ -1631,7 +1631,7 @@ class VerifyTest(CliBase):
         S = fake_site.FakeSite
         self.db.run(fake_site.add_hsn(self.site))
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        ini.write_text(ini.read_text().replace('[cange]\nretired_log = none\n', '[cange]\nretired_log = retired.csv\n'))
         (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                 % S.central_user_uuid)
         self.apply()
@@ -1794,7 +1794,7 @@ class LockTest(CliBase):
         hsn_csv = self.site.settings_path.parent / 'hsn.csv'
         hsn_csv.write_text(hsn_csv.read_text().replace('rjeanty,2,,', 'rjeanty,1,rjeanty-hsn,'))
         ini = self.site.settings_path
-        ini.write_text(ini.read_text().replace('[cange]\n', '[cange]\nretired_log = retired.csv\n'))
+        ini.write_text(ini.read_text().replace('[cange]\nretired_log = none\n', '[cange]\nretired_log = retired.csv\n'))
         (ini.parent / 'retired.csv').write_text('target_uuid,target_username,retire_reason\n%s,x,y\n'
                                                 % fake_site.FakeSite.central_user_uuid)
         self.assertEqual(self.lock(), 0, self.stdout)
