@@ -245,6 +245,23 @@ def ep_report_sql(label: str, schema: Schema, p_id, merge_at: str) -> str:
               "HAVING COUNT(DISTINCT t.encounter_provider_id) > 1) a;\n" % (_s(label), frm, where))
 
 
+def ep_late_sql(label: str, schema: Schema, p_id, merge_at: str) -> str:
+    """SELECT 'EPLATE', label, COUNT(*): the label's encounter_provider entries with a row of the entry's role on
+    p_id created after the window and none inside it on p_id or @new_provider (where the moves put the in-window
+    row). Such references may be the site's but are left because their date falls after merge + EP_WINDOW_DAYS
+    (the import did not finish within the window, or merge_time is wrong), or are a later edit on ZL Central. Report only; run after
+    the moves, with clinical_left_sql. '' without encounter_provider.provider_id."""
+    if ('encounter_provider', 'provider_id') not in set(schema.provider_columns):
+        return ''
+    frm, key = record_match('encounter_provider')
+    end = 'DATE_ADD(%s, INTERVAL %d DAY)' % (_s(merge_at), EP_WINDOW_DAYS)
+    return ("SELECT 'EPLATE', %s, COUNT(*) FROM fix_entry e WHERE e.grp = %s AND e.tbl = 'encounter_provider' "
+            "AND e.col = 'provider_id' AND EXISTS (SELECT 1 FROM %s WHERE %s AND t.provider_id = %s "
+            "AND t.date_created > %s) AND NOT EXISTS (SELECT 1 FROM %s WHERE %s "
+            "AND t.provider_id IN (%s, @new_provider) AND t.date_created <= %s);\n"
+            % (_s(label), _s(label), frm, key, p_id, end, frm, key, p_id, end))
+
+
 def clinical_left_sql(label: str, schema: Schema, p_id, merge_at: str) -> str:
     """SELECT 'CLINLEFT', label, table, column, COUNT(*) per CLINICAL_COLUMNS pair in the schema's provider
     columns: the label's export entries whose record still holds p_id (encounter_provider: only rows within the
@@ -680,7 +697,7 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
     Central user and provider (@row_x / @row_p, looked up by uuid; the script fails if either is missing) onto
     the owner's account, looked up by the owner's site user uuid (or reuse uuid) when the owner's row is not
     planned. Each row's export moves use its own site's merge time (encounter provider window), are preceded by
-    ep_report_sql and followed by clinical_left_sql (case 2 owner: after the since-merge moves). Case 1 ends by retiring and wiping X again if a merge reactivated it, unless x_has_case2 (another
+    ep_report_sql and followed by clinical_left_sql and ep_late_sql (case 2 owner: after the since-merge moves). Case 1 ends by retiring and wiping X again if a merge reactivated it, unless x_has_case2 (another
     group on X is case 2: its swap decides X's final state, and must still find X's password).
 
     entries_by_site needs each planned row's site and, for a case 2 owner whose swap is not done, every later
@@ -719,7 +736,8 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
         plan.sql += ep_report_sql(key, schema, p, merge_at(o.site))
         plan.sql += export_moves_sql(key, schema, x, p, own, merge_at(o.site))
         if o.case != '2' or state.swap_done:
-            plan.sql += clinical_left_sql(key, schema, p, merge_at(o.site))
+            plan.sql += clinical_left_sql(key, schema, p, merge_at(o.site)) + ep_late_sql(key, schema, p,
+                                                                                          merge_at(o.site))
         else:
             exclude = exclude_key(key)
             for name, users, providers in later_sources(settings, o.site, o.central_user_uuid,
@@ -732,7 +750,8 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                 plan.entries += [(exclude, e) for e in picked]
                 plan.sql += "SELECT 'LATER', %s, %s, %d;\n" % (_s(key), _s(name), len(picked))
             plan.sql += since_merge_moves_sql(key, schema, x, p, merge_at(o.site), exclude)
-            plan.sql += clinical_left_sql(key, schema, p, merge_at(o.site))
+            plan.sql += clinical_left_sql(key, schema, p, merge_at(o.site)) + ep_late_sql(key, schema, p,
+                                                                                          merge_at(o.site))
             reset = None
             if not state.retired_before_merge:
                 password, salt = random_password(), new_salt()
@@ -756,7 +775,8 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                      + _guard('@row_x IS NULL OR @row_p IS NULL'))
         plan.sql += ep_report_sql(label, schema, '@row_p', merge_at(r.site))
         plan.sql += export_moves_sql(label, schema, '@row_x', '@row_p', own, merge_at(r.site))
-        plan.sql += clinical_left_sql(label, schema, '@row_p', merge_at(r.site))
+        plan.sql += (clinical_left_sql(label, schema, '@row_p', merge_at(r.site))
+                     + ep_late_sql(label, schema, '@row_p', merge_at(r.site)))
     if o.case == '1' and state.retired_before_merge and not x_has_case2:
         plan.sql += retire_and_wipe_sql(x, acting, REACTIVATED_REASON, key)
     return plan
@@ -818,17 +838,18 @@ class Details:
     encounters the since-merge moves), later_sites ('LATER': site, entries excluded), reports ('SKIP', 'NODATE', 'NOFK': tag, table,
     column, rows not moved). clinical_left, per label (group key or row_label): ('CLINLEFT': table, column,
     export entries still on the wrong provider); ep_changed ('EPCHANGED') and ep_ambiguous ('EPAMBIG'), per label:
-    the counts of ep_report_sql."""
+    the counts of ep_report_sql; ep_late ('EPLATE'), per label: the count of ep_late_sql."""
     encounter_locations: Dict[str, List[Tuple[str, int]]]
     later_sites: Dict[str, List[Tuple[str, int]]]
     reports: Dict[str, List[Tuple[str, str, str, int]]]
     clinical_left: Dict[str, List[Tuple[str, str, int]]] = field(default_factory=dict)
     ep_changed: Dict[str, int] = field(default_factory=dict)
     ep_ambiguous: Dict[str, int] = field(default_factory=dict)
+    ep_late: Dict[str, int] = field(default_factory=dict)
 
 
 def parse_details(rows: List[List[Optional[str]]]) -> Details:
-    """The ENCLOC, LATER, SKIP, NODATE, NOFK, CLINLEFT, EPCHANGED and EPAMBIG lines of run_script's output."""
+    """The ENCLOC, LATER, SKIP, NODATE, NOFK, CLINLEFT, EPCHANGED, EPAMBIG and EPLATE lines of run_script's output."""
     d = Details({}, {}, {})
     for r in rows:
         if not r:
@@ -841,6 +862,6 @@ def parse_details(rows: List[List[Optional[str]]]) -> Details:
             d.reports.setdefault(r[1], []).append((r[0], r[2], r[3], int(r[4])))
         elif r[0] == 'CLINLEFT' and len(r) == 5:
             d.clinical_left.setdefault(r[1], []).append((r[2], r[3], int(r[4])))
-        elif r[0] in ('EPCHANGED', 'EPAMBIG') and len(r) == 3:
-            (d.ep_changed if r[0] == 'EPCHANGED' else d.ep_ambiguous)[r[1]] = int(r[2])
+        elif r[0] in ('EPCHANGED', 'EPAMBIG', 'EPLATE') and len(r) == 3:
+            {'EPCHANGED': d.ep_changed, 'EPAMBIG': d.ep_ambiguous, 'EPLATE': d.ep_late}[r[0]][r[1]] = int(r[2])
     return d

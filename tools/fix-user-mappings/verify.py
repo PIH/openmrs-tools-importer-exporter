@@ -58,7 +58,8 @@ def export_sql(label: str, schema: Schema, entries: List[Entry], merge_at: str) 
     whatever its date, so a creator move apply missed is a failure, never 'changed after the merge'), a provider
     column by record. encounter_provider (provider_id and creator) matches date_created by the window, as apply:
     at or before merge_at (the row's site merge time, server-local) + actions.EP_WINDOW_DAYS. Moved: the column
-    holds the new account, or any provider of its person."""
+    holds the new account, or any provider of its person. An entry with a moved row counts as moved even if another
+    of its rows is still on X / P (unlike actions.clinical_left_sql, which counts any row still on P)."""
     users, providers = set(schema.user_columns), set(schema.provider_columns)
     sql = ''
     skipped = 0

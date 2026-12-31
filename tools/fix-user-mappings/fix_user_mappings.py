@@ -125,7 +125,7 @@ def plan_lines(plans, counts) -> List[list]:
 
 def summary_rows(plans, counts, details: Optional[actions.Details] = None) -> List[list]:
     """One line per row: site, username, case, then per kind <kind>_export and <kind>_since_merge (case 2 only),
-    then the EP_REPORTS counts (EPCHANGED, EPAMBIG), then per CLINICAL_LEFT column the row's export entries still
+    then the EP_REPORTS counts (EPCHANGED, EPAMBIG, EPLATE), then per CLINICAL_LEFT column the row's export entries still
     on the wrong provider after its moves (blank when the run reported none, e.g. the column is not in the schema).
     details: parse_details of the run. Case 2 rows first."""
     details = details or actions.Details({}, {}, {})
@@ -144,7 +144,8 @@ def summary_rows(plans, counts, details: Optional[actions.Details] = None) -> Li
             line = [row.site, row.username, row.case]
             for k in KIND_NAMES:
                 line += [export[k], since[k] if row.case == '2' else '']
-            line += [details.ep_changed.get(label, ''), details.ep_ambiguous.get(label, '')]
+            line += [details.ep_changed.get(label, ''), details.ep_ambiguous.get(label, ''),
+                     details.ep_late.get(label, '')]
             line += [left.get(tc, '') for tc in actions.CLINICAL_COLUMNS]
             out.append(line)
     out.sort(key=lambda l: l[2] != '2')   # stable: case 2 first
@@ -155,8 +156,10 @@ def summary_rows(plans, counts, details: Optional[actions.Details] = None) -> Li
 # wrong provider after the run (should be 0)
 CLINICAL_LEFT = ['clinical_left_encounter_provider', 'clinical_left_orderer', 'clinical_left_dispenser']
 # EPCHANGED / EPAMBIG (actions.ep_report_sql): imported encounter provider rows voided on ZL Central since the
-# merge (moved with their history), and encounters with more than one matching provider row (all moved)
-EP_REPORTS = ['encounter_providers_voided_since_merge', 'encounters_with_several_provider_rows']
+# merge (moved with their history), encounters with more than one matching provider row (all moved), and
+# EPLATE (actions.ep_late_sql): export encounter providers left on P because their row is after the merge window
+EP_REPORTS = ['encounter_providers_voided_since_merge', 'encounters_with_several_provider_rows',
+              'encounter_providers_after_window']
 SUMMARY_HEADER = (['site', 'username', 'case'] + [c for k in KIND_NAMES for c in (k + '_export', k + '_since_merge')]
                   + EP_REPORTS + CLINICAL_LEFT)
 
@@ -166,7 +169,7 @@ def clinical_left_total(summary: List[list]) -> int:
     return sum(v for l in summary for v in l[-len(CLINICAL_LEFT):] if v != '')
 
 
-def ep_report_totals(summary: List[list]) -> Tuple[int, int]:
+def ep_report_totals(summary: List[list]) -> Tuple[int, ...]:
     """The sums of the EP_REPORTS columns of summary_rows."""
     i = len(SUMMARY_HEADER) - len(CLINICAL_LEFT) - len(EP_REPORTS)
     return tuple(sum(l[i + j] for l in summary if l[i + j] != '') for j in range(len(EP_REPORTS)))
@@ -436,9 +439,15 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
     _print_summary(summary, finished, sum(1 for r in rows if r.case == 'manual'))
     if skipped:
         print('%d case 2 group(s) skipped (use --include-case2 to run them)' % len(skipped))
-    voided, several = ep_report_totals(summary)
+    voided, several, late = ep_report_totals(summary)
     print('encounter providers: %d voided on ZL Central since the merge (moved with their history), '
           '%d encounter(s) with more than one matching provider row' % (voided, several))
+    if late:
+        i = SUMMARY_HEADER.index('encounter_providers_after_window')
+        sites = sorted({l[0] for l in summary if l[i] not in ('', 0)}, key=list(settings.sites).index)
+        print('NOTE: %d encounter provider(s) from the site exports are on the wrong provider but were created '
+              'after the merge window; check merge_time for %s and whether its import finished within 2 days of '
+              'it (see README)' % (late, ', '.join(sites)))
     clinical_left = clinical_left_total(summary)
     if clinical_left:
         print('WARNING: %d clinical provider reference(s) from the site exports are still on the wrong provider '

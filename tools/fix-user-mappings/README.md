@@ -60,7 +60,14 @@ file (`clinical_left_*` columns), the screen shows a `WARNING` with the count, a
 still run). It also counts, before the moves, imported encounter providers voided on ZL Central since the merge
 (`EPCHANGED`, moved with their history) and encounters with more than one matching provider row of the role inside
 the window (`EPAMBIG`, all moved; should be about 0): summary columns `encounter_providers_voided_since_merge` and
-`encounters_with_several_provider_rows`, and one screen line. Neither is an error.
+`encounters_with_several_provider_rows`, and one screen line. Neither is an error. After the moves it counts the
+export's encounter providers left on P because their only row on P was created after the window (`EPLATE`,
+summary column `encounter_providers_after_window`, and a `NOTE` naming the sites when above 0; the exit code is
+unchanged). These may be the site's: above 0 means that site's import did not finish within 2 days of its
+`merge_time`, or `merge_time` is wrong (below); otherwise ZL Central added them later.
+
+CLINLEFT = 0 means the moves did what they were told, not that attribution is right: the real coverage check is
+`--verify` (`export_entries_moved` with its `not_found` / `changed_after_merge` counts) together with `EPLATE`.
 
 ## Settings file
 
@@ -107,7 +114,9 @@ provider_mappings = <archive>/sspe/mappings/provider_mappings.csv
 ```
 
 - Per site, required: `csv`, `exports` (several directories separated by commas), `merge_time` (UTC,
-  `YYYY-MM-DDTHH:MMZ`), `facility` (the site's facility location uuid; the new account gets it as its allowed visit
+  `YYYY-MM-DDTHH:MMZ`; the time the merge imported the users, also the "since the merge" boundary for case 2.
+  Encounter providers match only when created no later than `merge_time` + 2 days, so the site's whole import must
+  finish within that window; the real merges each took under 8 hours, so it covers them), `facility` (the site's facility location uuid; the new account gets it as its allowed visit
   location). Optional: `retired_log`, `user_mappings`, `provider_mappings`. An unknown key stops the run.
 - `retired_log`: the merge's `logs/mapped-users-retired-on-target-<Site>.csv` (needs a `target_uuid` column). It
   says which accounts the merge reactivated. Cange has none (it ran before HAI-1321).
@@ -272,6 +281,8 @@ A case 2 swap changes who owns an account that people use today, so it is slow t
   Central: both rows move to the row's new provider (very rare; such encounters are counted in `EPAMBIG`).
 - A replacement encounter provider that ZL Central added within 2 days of the merge falls inside the window and
   moves with the imported row.
+- verify counts an export entry as still on P only when no row of it was moved, while CLINLEFT counts any row
+  inside the window still on P; after an apply the two agree, because the move takes every such row.
 
 ## Output files
 
@@ -306,7 +317,7 @@ person by a private channel and delete the file afterwards.
 | Code | Meaning |
 | --- | --- |
 | 0 | Done (dry run, apply, verify with every check passed, lock, unlock) |
-| 1 | Problems found, nothing changed (see the problems file), or clinical references left on the wrong provider after a dry run or apply (`WARNING` on screen, `clinical_left_*` in the summary; every group still ran, and an apply committed them), or a `--verify` check failed, or a lock problem (bad name, unknown acting user, users left unlocked) |
+| 1 | Problems found, nothing changed (see the problems file), or clinical references left on the wrong provider after a dry run or apply (`WARNING` on screen, `clinical_left_*` in the summary; every group still ran, and an apply committed them). The two look the same to a script: a problems file with no summary file means nothing changed, a summary file with the `WARNING` means the run finished. Also used when a `--verify` check failed, and for a lock problem (bad name, unknown acting user, users left unlocked) |
 | 2 | Bad command line, or `--confirm-db` is not the connected database |
 | 3 | The mysql command failed part way or the run was interrupted after the passwords file existed: groups that finished are committed (see the problems file and the passwords file's `status`) |
 | 4 | Database or unexpected error, or an output file exists already (`fix-error-<time>.txt` has the details) |

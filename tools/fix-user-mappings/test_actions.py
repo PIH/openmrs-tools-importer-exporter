@@ -109,6 +109,21 @@ class ActionsTest(unittest.TestCase):
                           for l in sql.split('\n') if l], ['encounter_provider', 'orders', 'medication_dispense'])
         self.assertIn('t.dispenser = @row_p', sql)
 
+    def test_encounter_provider_after_window_report(self):
+        """EPLATE: entries with a row of the role on P created after the window and none inside it on P or the new
+        provider (the in-window row was moved there). Report only; '' without encounter_provider.provider_id."""
+        sql = actions.ep_late_sql(GRP, schema(), 7, MERGE_AT)
+        self.assertTrue(sql.startswith("SELECT 'EPLATE', '%s', COUNT(*) FROM fix_entry e WHERE e.grp = '%s' "
+                                       "AND e.tbl = 'encounter_provider' AND e.col = 'provider_id'" % (GRP, GRP)), sql)
+        late, inside = sql.split('NOT EXISTS')
+        self.assertIn("t.provider_id = 7 AND t.date_created > DATE_ADD('%s', INTERVAL 2 DAY)" % MERGE_AT, late)
+        self.assertIn("t.provider_id IN (7, @new_provider) AND t.date_created <= DATE_ADD('%s', INTERVAL 2 DAY)"
+                      % MERGE_AT, inside)
+        self.assertIn('r.uuid = e.k3', inside)
+        s = schema()
+        s.provider_columns = [('orders', 'orderer')]
+        self.assertEqual(actions.ep_late_sql(GRP, s, 7, MERGE_AT), '')
+
     def test_encounter_provider_reports(self):
         """EPCHANGED: imported encounter provider rows (P, window) voided after the merge; EPAMBIG: encounters with
         more than one non-voided row of the same role on P in the window. Only when the schema has the column."""
@@ -445,6 +460,8 @@ class PlanTest(unittest.TestCase):
         self.assertLess(sql.index("SELECT 'EPCHANGED', '%s'" % key), sql.index('UPDATE fix_entry e STRAIGHT_JOIN'))
         self.assertLess(sql.index("SELECT 'EPAMBIG', '%s'" % key), sql.index('UPDATE fix_entry e STRAIGHT_JOIN'))
         self.assertIn("DATE_ADD('2026-10-22 17:47:00', INTERVAL 2 DAY)", sql[clin:])
+        self.assertLess(clin, sql.index("SELECT 'EPLATE', '%s'" % key))
+        self.assertLess(sql.index("SELECT 'EPLATE', '%s'" % key), sql.index("SET username = 'rjeanty-central'"))
         self.assertIn("'rjeanty-fixtmp'", sql)
         self.assertIn("'%s'" % passwords.luhn_system_id(7), sql)
         self.assertEqual(next(self.ids), 8)
@@ -536,6 +553,8 @@ class PlanTest(unittest.TestCase):
         self.assertLess(moves.index("SELECT 'EPCHANGED', '%s'" % label), moves.index('UPDATE fix_entry e'))
         self.assertIn('t.provider_id = @row_p', moves[moves.index("SELECT 'EPCHANGED'"):moves.index('UPDATE fix_entry')])
         self.assertIn("INTERVAL 2 DAY) AND t.provider_id = @row_p);", moves[moves.index("SELECT 'CLINLEFT'"):])
+        self.assertIn("SELECT 'EPLATE', '%s'" % label, moves)
+        self.assertIn('t.provider_id IN (@row_p, @new_provider)', moves)
 
     def test_both_rows_one_plan(self):
         g = self.load(add_hsn=True)
@@ -603,9 +622,11 @@ class RunScriptTest(unittest.TestCase):
                           'k1:hsn': [('medication_dispense', 'dispenser', 1)]})
 
     def test_parse_encounter_provider_reports(self):
-        d = actions.parse_details([['EPCHANGED', 'k1', '2'], ['EPAMBIG', 'k1', '0'], ['EPCHANGED', 'k1:hsn', '1']])
+        d = actions.parse_details([['EPCHANGED', 'k1', '2'], ['EPAMBIG', 'k1', '0'], ['EPCHANGED', 'k1:hsn', '1'],
+                                   ['EPLATE', 'k1', '3']])
         self.assertEqual(d.ep_changed, {'k1': 2, 'k1:hsn': 1})
         self.assertEqual(d.ep_ambiguous, {'k1': 0})
+        self.assertEqual(d.ep_late, {'k1': 3})
 
 
 if __name__ == '__main__':

@@ -444,6 +444,19 @@ class Case1Test(CaseBase):
         self.assertEqual(self.counts(out)[('encounter_provider', 'provider_id')], 1)   # ep-1 only
         self.assertEqual(set(self.clinical_left(out).values()), {0})
 
+    def test_encounter_provider_only_after_the_window_is_reported(self):
+        """An export encounter provider whose only row on P was created after the window (e.g. an import stamped
+        later than merge_time + 2 days) stays on P, and EPLATE counts it (report only)."""
+        ep1 = fake_site.uid('ep-1')
+        self.db.run("update encounter_provider set date_created = date_add('%s', interval 3 day) where uuid = '%s';"
+                    % (self.merge_at, ep1))
+        out = self.db.run(self.create() + self.moves()
+                          + actions.clinical_left_sql(self.key, self.schema, 1, self.merge_at)
+                          + actions.ep_late_sql(self.key, self.schema, 1, self.merge_at))
+        self.assertEqual(self.one("select provider_id from encounter_provider where uuid = '%s';" % ep1), '1')
+        self.assertEqual(db.tagged(out, 'EPLATE'), [[self.key, '1']])
+        self.assertEqual(set(self.clinical_left(out).values()), {0})
+
     def test_case1_locked(self):
         self.db.run(self.create(lock_reason='Temp - HAI-1349 user fix'))
         self.assertEqual(self.db.run("select retired, retire_reason, retired_by from users where uuid = '%s';"
@@ -1073,6 +1086,8 @@ class CliTest(CliBase):
                           summary['encounters_with_several_provider_rows']), ('1', '0'))
         self.assertIn('encounter providers: 1 voided on ZL Central since the merge (moved with their history), '
                       '0 encounter(s) with more than one matching provider row', self.stdout)
+        self.assertEqual(summary['encounter_providers_after_window'], '0')   # ep-1 was in the window
+        self.assertNotIn('NOTE:', self.stdout)
         self.assertNoSecrets()
         # EPAMBIG: two non-voided imported rows of the same role on P (the report SQL alone)
         self.db.run("update encounter_provider set provider_id = 1, voided = 0 where uuid = '%s';"
@@ -1086,6 +1101,20 @@ class CliTest(CliBase):
                           + actions.ep_report_sql('k', db.discover_schema(self.db), 1, '2026-10-22 17:47:00'))
         self.assertEqual(db.tagged(out, 'EPAMBIG'), [['k', '1']])
         self.assertEqual(db.tagged(out, 'EPCHANGED'), [['k', '0']])
+
+    def test_cli_encounter_provider_after_window_note(self):
+        """Case 1 dry run: the imported encounter provider's row was created 3 days after the merge (outside the
+        window): it is left on P, EPLATE goes to the summary and a NOTE to the screen; the exit code stays 0."""
+        csv = self.site.csv_path
+        csv.write_text(csv.read_text().replace('rjeanty,2,,,', 'rjeanty,1,rjeanty-cange,,'))
+        self.db.run("update encounter_provider set date_created = '2026-10-25 18:00:00' where uuid = '%s';"
+                    % fake_site.uid('ep-1'))
+        self.assertEqual(self.run_cli(), 0, self.stdout)
+        self.assertEqual(self.read_csv(self.files('fix-summary-')[0])[0]['encounter_providers_after_window'], '1')
+        self.assertIn('NOTE: 1 encounter provider(s) from the site exports are on the wrong provider but were created '
+                      'after the merge window; check merge_time for cange and whether its import finished within '
+                      '2 days of it (see README)', self.stdout)
+        self.assertNoSecrets()
 
     def test_cli_case2_file(self):
         self.db.run(fake_site.add_sspe(self.site))
