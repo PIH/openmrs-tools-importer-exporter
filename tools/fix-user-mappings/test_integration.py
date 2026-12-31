@@ -436,7 +436,7 @@ class Case1Test(CaseBase):
 
     def test_encounter_provider_added_after_the_window_stays(self):
         """A provider someone added on ZL Central to the same imported encounter and role after the window
-        (merge + 2 days) is the Central person's: it stays on P and is not counted as left behind."""
+        (merge + 1 day) is the Central person's: it stays on P and is not counted as left behind."""
         added = fake_site.uid('ep-added-on-central')
         self.db.run("insert into encounter_provider (encounter_id, provider_id, encounter_role_id, creator, "
                     "date_created, uuid) values (1, 1, 1, 3, date_add('%s', interval 49 hour), '%s');"
@@ -450,7 +450,7 @@ class Case1Test(CaseBase):
 
     def test_encounter_provider_only_after_the_window_is_reported(self):
         """An export encounter provider whose only row on P was created after the window (e.g. an import stamped
-        later than merge_time + 2 days) stays on P, and EPLATE counts it (report only)."""
+        later than merge_time + 1 day) stays on P, and EPLATE counts it (report only)."""
         ep1 = fake_site.uid('ep-1')
         self.db.run("update encounter_provider set date_created = date_add('%s', interval 3 day) where uuid = '%s';"
                     % (self.merge_at, ep1))
@@ -671,7 +671,7 @@ class Case2Test(CaseBase):
     def test_later_site_encounter_provider_excluded_when_its_date_shifted(self):
         """The SSPE import's encounter provider (created after the Cange merge, under P) stays on P even when the
         import shifted its date_created by an hour: the exclusion matches it by encounter, role and SSPE's own
-        cutoff (SSPE merge + 2 days), not the export's date. P's own post-merge provider rows still move."""
+        cutoff (SSPE merge + 1 day), not the export's date. P's own post-merge provider rows still move."""
         S = fake_site.FakeSite
         self.db.run("update encounter_provider set date_created = date_add(date_created, interval 1 hour) "
                     "where uuid = '%s';" % S.sspe_ep_uuid)
@@ -1119,7 +1119,7 @@ class CliTest(CliBase):
         self.assertEqual(self.read_csv(self.files('fix-summary-')[0])[0]['encounter_providers_after_window'], '1')
         self.assertIn('WARNING: 1 encounter provider(s) from the site exports are still on the wrong provider because '
                       'their row was created after the merge window; check merge_time for cange and whether its '
-                      'import finished within 2 days of it (see README)', self.stdout)
+                      'import finished within 1 day of it (see README)', self.stdout)
         self.assertNotIn('NOTE:', self.stdout)
         self.assertIn('dry run: 1 group(s) rolled back', self.stdout)
         self.assertNoSecrets()

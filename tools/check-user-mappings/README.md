@@ -94,7 +94,7 @@ verdict):
 2. **Names**: every non-voided source name against every non-voided target name, given names (with middle names)
    and family names separately. Accents, case, punctuation and HTML entities are ignored, and given and family
    swapped is allowed. Each part is *same*, *partial* (all of one side's words are in the other: `Marie Carmele` /
-   `Carmele`), *close* (a likely typo), *initial* (`R.` or `Ray` / `Raymond`) or *different*. Sharing one word isn't
+   `Carmele`), *close* (a likely typo), *initial* (`R.` or `Ray` / `Raynaldfake`) or *different*. Sharing one word isn't
    enough: `Jean Robert` / `Jean Claude` is different. A family name match with a different given name, which is
    the HAI-1346 case, is a mismatch. The other way round (given names agree, family names differ) is only CHECK:
    it may be one person whose family name changed, for example at marriage, and the shared username fits that.

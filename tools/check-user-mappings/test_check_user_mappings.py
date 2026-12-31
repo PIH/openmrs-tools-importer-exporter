@@ -27,11 +27,11 @@ class ComparePartTest(unittest.TestCase):
         self.assertEqual(self.t('Marie-Carmèle', 'marie carmele'), 'same')
         self.assertEqual(self.t('Marie Carmele', 'Carmele'), 'partial')
         self.assertEqual(self.t('Fabiola', 'Fabiolla'), 'close')
-        self.assertEqual(self.t('R.', 'Raymond'), 'initial')
-        self.assertEqual(self.t('Ray', 'Raymond'), 'initial')
-        self.assertEqual(self.t('Rosaline', 'Raymond'), 'different')
+        self.assertEqual(self.t('R.', 'Raynaldfake'), 'initial')
+        self.assertEqual(self.t('Ray', 'Raynaldfake'), 'initial')
+        self.assertEqual(self.t('Rosaline', 'Raynaldfake'), 'different')
         self.assertEqual(self.t('Jean Robert', 'Jean Claude'), 'different')
-        self.assertIsNone(self.t('', 'Raymond'))
+        self.assertIsNone(self.t('', 'Raynaldfake'))
 
     def test_html_entities_decoded(self):
         self.assertEqual(self.t('Ren&eacute;', 'René'), 'same')
@@ -40,7 +40,7 @@ class ComparePartTest(unittest.TestCase):
 class ClassifyTest(unittest.TestCase):
     def test_same_family_same_initial_is_mismatch(self):
         src = rec(names=[name('Rosaline', 'Jeanty')], gender='F')
-        tgt = rec(uuid='t1', person='p2', names=[name('Raymond', 'Jeanty')], gender='M')
+        tgt = rec(uuid='t1', person='p2', names=[name('Raynaldfake', 'Jeanty')], gender='M')
         self.assertEqual(c.classify(src, tgt)[0], 'MISMATCH')
 
     def test_family_name_changed_is_check(self):
@@ -118,7 +118,7 @@ class PhoneAndRoleTest(unittest.TestCase):
     def test_same_phone_turns_different_names_into_check(self):
         src = rec(names=[name('Rosaline', 'Jeanty')], gender='F')
         src['phones'] = ['+509 3712 3456']
-        tgt = rec(uuid='t1', person='p2', names=[name('Raymond', 'Jeanty')], gender='M')
+        tgt = rec(uuid='t1', person='p2', names=[name('Raynaldfake', 'Jeanty')], gender='M')
         tgt['phones'] = ['37123456']
         self.assertEqual(c.classify(src, tgt)[0], 'CHECK')
 
@@ -257,7 +257,7 @@ class LastLoginTest(unittest.TestCase):
             return {'uuid': uuid, 'username': username, 'names': list(names), 'phones': list(phones),
                     'email': email, 'retired': retired, 'date_created': created, 'last_login': None}
         users = {u['uuid']: u for u in [
-            user('t-mapped', 'rjeanty', [name('Raymond', 'Jeanty')], created='2019-03-01 08:00:00'),
+            user('t-mapped', 'rjeanty', [name('Raynaldfake', 'Jeanty')], created='2019-03-01 08:00:00'),
             user('n-name', 'rosaline.j', [name('Rosaline', 'Jeanty')]),                 # names same
             user('n-phone', 'rjhsn', [name('Rosa', 'Pierre')], phones=['+509 3712-3456']),  # phone same
             user('n-variant', 'rjeanty2'),                                               # no names: username only
@@ -358,7 +358,7 @@ class EndToEndTest(unittest.TestCase):
                 'U\ttu1\trjeanty\tNULL\t0\ttu1-p\tM',
                 'U\ttu2\twdorvil\tNULL\t0\ttu2-p\tM',
                 'P\ttp1\tPRV9\tNULL\t0\ttu2-p\tM\tNULL',
-                'N\ttu1-p\tRaymond\tNULL\tJeanty\tNULL',
+                'N\ttu1-p\tRaynaldfake\tNULL\tJeanty\tNULL',
                 'N\ttu2-p\tWilner\\tX\tNULL\tDorvil\tNULL',  # escaped tab inside a value
                 'N\ttu2-p\tWilner\tNULL\tDorvil\tNULL',
                 'L\ttu1\t2026-12-15T19:30:00Z',

@@ -71,7 +71,7 @@ DATE_KEYED_TABLES = {'person_address', 'encounter_provider'}
 # encounter_provider (no uuid in the export) matches date_created by a window instead of the export's date: at or
 # before the row's site merge time + this many days. Imported rows keep their source dates or are stamped during
 # the merge (also when the import shifted them, e.g. DST); a provider added on ZL Central later stays.
-EP_WINDOW_DAYS = 2
+EP_WINDOW_DAYS = 1
 # The clinical provider columns an export holds: who was the provider, who ordered, who dispensed (CLINLEFT)
 CLINICAL_COLUMNS = (('encounter_provider', 'provider_id'), ('orders', 'orderer'), ('medication_dispense', 'dispenser'))
 
@@ -521,7 +521,7 @@ def _not_imported(exclude: str, table: str, column: str, date_col: Optional[str]
     `exclude`), matched as export_moves_sql matches: by uuid, by person uuid (patient; person_address with its
     date_created), by encounter uuid and role (encounter_provider), and, when date_col is given, the paired date
     (within a second; an entry without a date matches any). encounter_provider's date_created uses the window
-    instead: at or before the entry's dt, which exclude_entries set to its own site's cutoff (merge + 2 days).
+    instead: at or before the entry's dt, which exclude_entries set to its own site's cutoff (merge + 1 day).
     Uses fix_entry's (grp, tbl, col, k1) key."""
     if table == 'patient':
         key = 'e.k1 = (SELECT uuid FROM person WHERE person_id = t.patient_id)'
