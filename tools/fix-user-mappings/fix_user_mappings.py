@@ -511,7 +511,7 @@ def _run(ap, args, out_dir: Path, stamp: str, state: Dict[str, bool]) -> int:
         sites = sorted({l[0] for l in summary if l[i] not in ('', 0)}, key=list(settings.sites).index)
         print('WARNING: %d encounter provider(s) from the site exports are still on the wrong provider because their '
               'row was created after the merge window; check merge_time for %s and whether its import finished '
-              'within 12 hours of it (see README)' % (late, ', '.join(sites)))
+              'within 10 hours of it (see README)' % (late, ', '.join(sites)))
     print('files: %s' % ', '.join(written))
     for label, secs in timings.items():
         print('%s: %.1f s' % (label, secs))

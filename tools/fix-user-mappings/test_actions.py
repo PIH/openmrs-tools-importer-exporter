@@ -73,10 +73,10 @@ class ActionsTest(unittest.TestCase):
         sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry('person_address', ('person', 'p1', L))],
                                        MERGE_AT)
         self.assertIn('ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.dt)) <= 1', sql)
-        # encounter_provider: date_created within the window (merge + 12 hours), not the export's date
+        # encounter_provider: date_created within the window (merge + 10 hours), not the export's date
         sql = actions.export_moves_sql(GRP, schema(), 3, 1, [entry('encounter_provider', ('encounter', 'e1', SP,
                                                                                           'r1'))], MERGE_AT)
-        self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 12 HOUR)" % MERGE_AT, sql)
+        self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 10 HOUR)" % MERGE_AT, sql)
         self.assertNotIn('TIMESTAMPDIFF(SECOND, t.date_created', sql)
 
     def test_provider_moves(self):
@@ -88,10 +88,10 @@ class ActionsTest(unittest.TestCase):
         self.assertIn('@new_provider IS NOT NULL', sql)
         ep = sql[sql.index('STRAIGHT_JOIN encounter_provider'):]
         self.assertIn('t.provider_id = 7', ep)
-        self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 12 HOUR)" % MERGE_AT, ep)
+        self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 10 HOUR)" % MERGE_AT, ep)
         self.assertNotIn('TIMESTAMPDIFF', ep)
         other = actions.export_moves_sql(GRP, schema(), 3, 7, entries, '2026-12-09 21:18:00')
-        self.assertIn("DATE_ADD('2026-12-09 21:18:00', INTERVAL 12 HOUR)", other)
+        self.assertIn("DATE_ADD('2026-12-09 21:18:00', INTERVAL 10 HOUR)", other)
         self.assertNotIn(MERGE_AT, other)
 
     def test_clinical_left_lines(self):
@@ -105,7 +105,7 @@ class ActionsTest(unittest.TestCase):
                                       "FROM fix_entry e WHERE e.grp = '%s'" % (GRP, GRP)), ep)
         self.assertIn('t.provider_id = 7', ep)
         self.assertIn("r.uuid = e.k3", ep)
-        self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 12 HOUR)" % MERGE_AT, ep)
+        self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 10 HOUR)" % MERGE_AT, ep)
         self.assertIn("'orders', 'orderer'", orders)
         self.assertIn('t.uuid = e.k1 AND t.orderer = 7', orders)
         s = schema()
@@ -123,8 +123,8 @@ class ActionsTest(unittest.TestCase):
         self.assertTrue(sql.startswith("SELECT 'EPLATE', '%s', COUNT(*) FROM fix_entry e WHERE e.grp = '%s' "
                                        "AND e.tbl = 'encounter_provider' AND e.col = 'provider_id'" % (GRP, GRP)), sql)
         late, inside = sql.split('NOT EXISTS')
-        self.assertIn("t.provider_id = 7 AND t.date_created > DATE_ADD('%s', INTERVAL 12 HOUR)" % MERGE_AT, late)
-        self.assertIn("t.provider_id IN (7, @new_provider) AND t.date_created <= DATE_ADD('%s', INTERVAL 12 HOUR)"
+        self.assertIn("t.provider_id = 7 AND t.date_created > DATE_ADD('%s', INTERVAL 10 HOUR)" % MERGE_AT, late)
+        self.assertIn("t.provider_id IN (7, @new_provider) AND t.date_created <= DATE_ADD('%s', INTERVAL 10 HOUR)"
                       % MERGE_AT, inside)
         self.assertIn('r.uuid = e.k3', inside)
         s = schema()
@@ -136,7 +136,7 @@ class ActionsTest(unittest.TestCase):
         more than one non-voided row of the same role on P in the window. Only when the schema has the column."""
         sql = actions.ep_report_sql(GRP, schema(), 7, MERGE_AT)
         changed, ambig = [l for l in sql.split('\n') if l]
-        window = "t.date_created <= DATE_ADD('%s', INTERVAL 12 HOUR)" % MERGE_AT
+        window = "t.date_created <= DATE_ADD('%s', INTERVAL 10 HOUR)" % MERGE_AT
         self.assertTrue(changed.startswith("SELECT 'EPCHANGED', '%s', COUNT(DISTINCT t.encounter_provider_id) "
                                            "FROM fix_entry e " % GRP), changed)
         for part in ("e.grp = '%s'" % GRP, "e.tbl = 'encounter_provider'", "e.col = 'provider_id'",
@@ -343,8 +343,8 @@ class SinceMergeTest(unittest.TestCase):
                    entry('obs', ('o1',))]
         out = actions.exclude_entries(entries, datetime(2026, 12, 21, 23, 54, tzinfo=timezone.utc),
                                       ZoneInfo('America/New_York'))
-        # 2026-12-21T23:54Z = 18:54 local (EST); + 12 hours
-        self.assertEqual([e.date for e in out], ['2026-12-22 06:54:00', '2026-12-22 06:54:00', L, L])
+        # 2026-12-21T23:54Z = 18:54 local (EST); + 10 hours
+        self.assertEqual([e.date for e in out], ['2026-12-22 04:54:00', '2026-12-22 04:54:00', L, L])
         self.assertEqual([(e.table, e.column, e.key) for e in out], [(e.table, e.column, e.key) for e in entries])
 
     def test_exclude_key_fits_fix_entry(self):
@@ -374,7 +374,7 @@ class VerifySqlTest(unittest.TestCase):
                                 MERGE_AT)
         prov, creator = [l for l in sql.split('\n') if l.startswith("SELECT 'EXP'")]
         for line in (prov, creator):
-            self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 12 HOUR)" % MERGE_AT, line)
+            self.assertIn("t.date_created <= DATE_ADD('%s', INTERVAL 10 HOUR)" % MERGE_AT, line)
             self.assertNotIn('TIMESTAMPDIFF', line)
         sql = verify.export_sql(GRP, schema(), [entry('person_address', ('person', 'p1', L))], MERGE_AT)
         self.assertIn('ABS(TIMESTAMPDIFF(SECOND, t.date_created, e.k2)) <= 1', sql)
@@ -490,7 +490,7 @@ class PlanTest(unittest.TestCase):
         # the encounter provider reports come before the export moves
         self.assertLess(sql.index("SELECT 'EPCHANGED', '%s'" % key), sql.index('UPDATE fix_entry e STRAIGHT_JOIN'))
         self.assertLess(sql.index("SELECT 'EPAMBIG', '%s'" % key), sql.index('UPDATE fix_entry e STRAIGHT_JOIN'))
-        self.assertIn("DATE_ADD('2026-10-22 17:47:00', INTERVAL 12 HOUR)", sql[clin:])
+        self.assertIn("DATE_ADD('2026-10-22 17:47:00', INTERVAL 10 HOUR)", sql[clin:])
         self.assertLess(clin, sql.index("SELECT 'EPLATE', '%s'" % key))
         self.assertLess(sql.index("SELECT 'EPLATE', '%s'" % key), sql.index("SET username = 'rjeanty-central'"))
         self.assertIn("'rjeanty-fixtmp'", sql)
@@ -590,12 +590,12 @@ class PlanTest(unittest.TestCase):
         self.assertIn('t.provider_id = @row_p AND', moves)
         self.assertNotIn('t.provider_id = 1 AND', moves)
         # the later row's own merge time (HSN, 2026-12-10T02:18Z = 2026-12-09 21:18 local) and provider
-        self.assertIn("DATE_ADD('2026-12-09 21:18:00', INTERVAL 12 HOUR)", moves)
+        self.assertIn("DATE_ADD('2026-12-09 21:18:00', INTERVAL 10 HOUR)", moves)
         self.assertNotIn('2026-10-22 17:47:00', moves)
         self.assertIn("SELECT 'CLINLEFT', '%s', 'encounter_provider'" % label, moves)
         self.assertLess(moves.index("SELECT 'EPCHANGED', '%s'" % label), moves.index('UPDATE fix_entry e'))
         self.assertIn('t.provider_id = @row_p', moves[moves.index("SELECT 'EPCHANGED'"):moves.index('UPDATE fix_entry')])
-        self.assertIn("INTERVAL 12 HOUR) AND t.provider_id = @row_p);", moves[moves.index("SELECT 'CLINLEFT'"):])
+        self.assertIn("INTERVAL 10 HOUR) AND t.provider_id = @row_p);", moves[moves.index("SELECT 'CLINLEFT'"):])
         self.assertIn("SELECT 'EPLATE', '%s'" % label, moves)
         self.assertIn('t.provider_id IN (@row_p, @new_provider)', moves)
 
