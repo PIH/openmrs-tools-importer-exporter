@@ -306,6 +306,25 @@ class SinceMergeTest(unittest.TestCase):
         self.assertIn('t.date_changed, e.dt', pa)
         self.assertNotIn('NOT EXISTS', line('UPDATE concept t SET t.creator'))   # concepts are not exported
 
+    def test_since_merge_exclusion_encounter_provider_window(self):
+        """A later site's encounter provider is excluded by encounter, role and its own site's cutoff (merge + 2
+        days, carried in fix_entry.dt), not by the export's date within a second."""
+        sql = actions.since_merge_moves_sql(GRP, account_schema(), 3, 7, MERGE, EXCL)
+        ep = [l for l in sql.split('\n') if l.startswith('UPDATE encounter_provider t SET t.provider_id')][0]
+        self.assertIn('(e.dt IS NULL OR t.date_created <= e.dt)', ep)
+        self.assertNotIn('TIMESTAMPDIFF(SECOND, t.date_created, e.dt)', ep)
+
+    def test_exclude_entries_carry_the_site_cutoff(self):
+        entries = [entry('encounter_provider', ('encounter', 'e1', SP, 'r1'), 'provider_id', SP),
+                   entry('encounter_provider', ('encounter', 'e1', SP, 'r1')),
+                   entry('encounter_provider', ('encounter', 'e1', SP, 'r1'), 'changed_by'),
+                   entry('obs', ('o1',))]
+        out = actions.exclude_entries(entries, datetime(2026, 12, 21, 23, 54, tzinfo=timezone.utc),
+                                      ZoneInfo('America/New_York'))
+        # 2026-12-21T23:54Z = 18:54 local (EST); + 2 days
+        self.assertEqual([e.date for e in out], ['2026-12-23 18:54:00', '2026-12-23 18:54:00', L, L])
+        self.assertEqual([(e.table, e.column, e.key) for e in out], [(e.table, e.column, e.key) for e in entries])
+
     def test_exclude_key_fits_fix_entry(self):
         self.assertEqual(actions.exclude_key(GRP), EXCL)
         self.assertIn('grp VARCHAR(64)', actions.load_entries_sql([], EXCL))

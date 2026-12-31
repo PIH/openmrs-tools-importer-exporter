@@ -651,6 +651,20 @@ class Case2Test(CaseBase):
         new_id = self.one("select user_id from users where uuid = '%s';" % S.site_user_uuid)
         self.assertEqual(self.one("select creator from encounter where uuid = '%s';" % S.late_enc_uuid), new_id)
 
+    def test_later_site_encounter_provider_excluded_when_its_date_shifted(self):
+        """The SSPE import's encounter provider (created after the Cange merge, under P) stays on P even when the
+        import shifted its date_created by an hour: the exclusion matches it by encounter, role and SSPE's own
+        cutoff (SSPE merge + 2 days), not the export's date. P's own post-merge provider rows still move."""
+        S = fake_site.FakeSite
+        self.db.run("update encounter_provider set date_created = date_add(date_created, interval 1 hour) "
+                    "where uuid = '%s';" % S.sspe_ep_uuid)
+        self.apply(False)
+        self.assertEqual(self.db.run("select provider_id, creator from encounter_provider where uuid = '%s';"
+                                     % S.sspe_ep_uuid), [['1', '3']])
+        new_prov = self.one("select provider_id from provider where uuid = '%s';" % S.site_provider_uuid)
+        self.assertEqual(self.one("select provider_id from encounter_provider where uuid = '%s';"
+                                  % S.late_enc_ep_uuid), new_prov)
+
     def test_case2_central_active_gets_reset(self):
         self.db.run("insert into user_property values (3, 'loginAttempts', '4'), (3, 'lockoutTimestamp', '1');")
         self.apply(False)
@@ -1333,6 +1347,18 @@ class VerifyTest(CliBase):
                          ('yes', 'encounter_provider=0 orders=0 medication_dispense=0'))
         self.assertIn('reset', checks_[('cange', 'retired_and_wiped')][1])
         self.assertIn('passed', self.stdout)
+
+    def test_verify_later_site_encounter_provider_shifted(self):
+        """verify's since_merge_moved uses the same exclusion: a later site's encounter provider whose date the
+        import shifted stays on P and is not counted as left on P."""
+        self.db.run(fake_site.add_sspe(self.site))
+        self.db.run("update encounter_provider set date_created = date_add(date_created, interval 1 hour) "
+                    "where uuid = '%s';" % fake_site.FakeSite.sspe_ep_uuid)
+        self.apply()
+        checks_ = self.verify_rows()
+        self.assertEqual(checks_[('cange', 'since_merge_moved')], ('yes', 'left_on_x=0'))
+        self.assertEqual(self.db.run("select provider_id from encounter_provider where uuid = '%s';"
+                                     % fake_site.FakeSite.sspe_ep_uuid), [['1']])
 
     def test_verify_clinical_after_shifted_encounter_provider(self):
         """An encounter provider whose date the import shifted by an hour is moved by --apply and verify agrees;

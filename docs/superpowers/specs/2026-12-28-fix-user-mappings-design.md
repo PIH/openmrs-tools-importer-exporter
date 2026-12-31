@@ -231,7 +231,8 @@ When another site's merge copied its own person's password onto `X`, that does n
    - not the account tables (`users`, `user_property`, `user_role`, `provider`): the swap handles the accounts;
    - not the records any later merge imported under `X` / `P`: found from each later site's `user_mappings` /
      `provider_mappings` (its users and providers mapped onto `X` / `P`) and its exports, matched as step 2 matches
-     (a `creator` by record alone). No location filter (offered, not chosen).
+     (a `creator` by record alone; an encounter provider by encounter, role and that later site's own window,
+     its merge time + 2 days, 2026-12-30). No location filter (offered, not chosen).
    - Reported, never moved (`NODATE` / `SKIP` / `NOFK` lines): user columns with no matching date, provider columns
      not on the allowlist, and audit columns with no foreign key.
    - Before the moves, the encounters that will move are counted by location (`ENCLOC`), for the reviewer to check

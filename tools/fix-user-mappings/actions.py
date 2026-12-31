@@ -11,8 +11,8 @@ in its own transaction (COMMIT with --apply, ROLLBACK for a dry run), and parse_
 output back.
 """
 import json
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from itertools import count
 from pathlib import Path
 from typing import Dict, Iterable, Iterator, List, Optional, Set, Tuple
@@ -413,6 +413,17 @@ def later_sources(settings: Settings, site: str, central_user_uuid: str, central
     return out
 
 
+def exclude_entries(entries: List[Entry], merge_time_utc: datetime, tz: ZoneInfo) -> List[Entry]:
+    """A later site's entries as the case 2 exclusion loads them: encounter_provider entries of columns paired
+    with date_created (provider_id, creator) carry, instead of the export's date, that site's cutoff: its merge time
+    (server-local) + EP_WINDOW_DAYS, so _not_imported matches them by the window rule as export_moves_sql would.
+    Other entries are unchanged."""
+    cutoff = (datetime.strptime(merge_local(merge_time_utc, tz), '%Y-%m-%d %H:%M:%S')
+              + timedelta(days=EP_WINDOW_DAYS)).strftime('%Y-%m-%d %H:%M:%S')
+    return [replace(e, date=cutoff) if e.table == 'encounter_provider' and e.column in ('provider_id', 'creator')
+            else e for e in entries]
+
+
 def later_site_entries(settings: Settings, site: str, central_user_uuid: str,
                        central_provider_uuid: str) -> List[Entry]:
     """Export entries of the sites merged after `site` whose user / provider was mapped onto X / P: the records
@@ -421,7 +432,9 @@ def later_site_entries(settings: Settings, site: str, central_user_uuid: str,
     out: List[Entry] = []
     for name, users, providers in later_sources(settings, site, central_user_uuid, central_provider_uuid):
         if users or providers:
-            out += collect_entries(settings.sites[name].exports, users, providers, settings.server_timezone)
+            out += exclude_entries(collect_entries(settings.sites[name].exports, users, providers,
+                                                   settings.server_timezone),
+                                   settings.sites[name].merge_time, settings.server_timezone)
     return out
 
 
@@ -429,7 +442,9 @@ def _not_imported(exclude: str, table: str, column: str, date_col: Optional[str]
     """' AND NOT EXISTS (...)': the row's column is not one a later site's import set (fix_entry group
     `exclude`), matched as export_moves_sql matches: by uuid, by person uuid (patient; person_address with its
     date_created), by encounter uuid and role (encounter_provider), and, when date_col is given, the paired date
-    (within a second; an entry without a date matches any). Uses fix_entry's (grp, tbl, col, k1) key."""
+    (within a second; an entry without a date matches any). encounter_provider's date_created uses the window
+    instead: at or before the entry's dt, which exclude_entries set to its own site's cutoff (merge + 2 days).
+    Uses fix_entry's (grp, tbl, col, k1) key."""
     if table == 'patient':
         key = 'e.k1 = (SELECT uuid FROM person WHERE person_id = t.patient_id)'
     elif table == 'person_address':
@@ -440,7 +455,9 @@ def _not_imported(exclude: str, table: str, column: str, date_col: Optional[str]
                'AND e.k3 = (SELECT uuid FROM encounter_role WHERE encounter_role_id = t.encounter_role_id)')
     else:
         key = 'e.k1 = t.uuid'
-    if date_col:
+    if date_col and table == 'encounter_provider' and date_col == 'date_created':
+        key += ' AND (e.dt IS NULL OR t.date_created <= e.dt)'
+    elif date_col:
         key += ' AND (e.dt IS NULL OR ABS(TIMESTAMPDIFF(SECOND, t.%s, e.dt)) <= %d)' % (date_col, TOLERANCE_S)
     return (' AND NOT EXISTS (SELECT 1 FROM fix_entry e WHERE e.grp = %s AND e.tbl = %s AND e.col = %s AND %s)'
             % (_s(exclude), _s(table), _s(column), key))
@@ -709,7 +726,8 @@ def plan_group(group: Group, state: TargetState, settings: Settings, schema: Sch
                                                         o.central_provider_uuid):
                 if name not in entries_by_site:
                     raise ValueError('%s: no entries collected for later site %s' % (o.site, name))
-                picked = _pick(entries_by_site[name], users, providers)
+                picked = exclude_entries(_pick(entries_by_site[name], users, providers),
+                                         settings.sites[name].merge_time, settings.server_timezone)
                 plan.later_sites.append(name)
                 plan.entries += [(exclude, e) for e in picked]
                 plan.sql += "SELECT 'LATER', %s, %s, %d;\n" % (_s(key), _s(name), len(picked))

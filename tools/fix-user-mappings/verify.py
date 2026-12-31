@@ -167,7 +167,8 @@ def _group_sql(group: Group, rows: List[Row], state: Optional[checks.TargetState
                                                             o.central_provider_uuid):
             if name not in entries_by_site:
                 raise ValueError('%s: no entries collected for later site %s' % (o.site, name))
-            later += actions._pick(entries_by_site[name], users, providers)
+            later += actions.exclude_entries(actions._pick(entries_by_site[name], users, providers),
+                                             settings.sites[name].merge_time, settings.server_timezone)
         # the swap time: X's date_changed (the rename sets it), or the new account's if earlier (the swap
         # sets both; either may change later, so the earlier one is the closer bound)
         sql += ('SET @v_swap = (SELECT LEAST(x.date_changed, IFNULL(n.date_changed, x.date_changed)) FROM users x '

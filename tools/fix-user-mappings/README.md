@@ -244,7 +244,9 @@ A case 2 swap changes who owns an account that people use today, so it is slow t
 - What case 2 moves, besides the export-driven records: user columns equal to X (`creator`, `changed_by`,
   `voided_by`, `retired_by`) on rows whose matching date is after the merge, and provider
   columns equal to P on rows created after the merge, in any table. It **excludes the records that later sites
-  imported** (that is why later sites' mappings and exports are required).
+  imported** (that is why later sites' mappings and exports are required), matched as the export moves match: a
+  later site's encounter provider by encounter, role and that site's own window (created no later than its merge
+  time + 2 days; the cutoff is loaded in place of the entry's date, so the entries file shows it).
 - Provider columns move only where they mean "who did it" or "booked for": `encounter_provider.provider_id`,
   `orders.orderer`, `medication_dispense.dispenser`, `fhir_diagnostic_report_performers.provider_id`,
   `appointmentscheduling_appointment_request.requested_by`, and appointments booked since the merge:
@@ -263,6 +265,13 @@ A case 2 swap changes who owns an account that people use today, so it is slow t
 - **One ZL Central account mapped from several sites**: at most one case 2 group per account; another case 2 row
   on it must be linked with `same_person_as` or marked `manual`. Case 1 rows on the same account are fine: the swap
   decides the account's end state, and those case 1 rows keep X untouched.
+
+## Limits
+
+- Two site providers that were both mapped onto P, on the same encounter and role, cannot be told apart on ZL
+  Central: both rows move to the row's new provider (very rare; such encounters are counted in `EPAMBIG`).
+- A replacement encounter provider that ZL Central added within 2 days of the merge falls inside the window and
+  moves with the imported row.
 
 ## Output files
 
